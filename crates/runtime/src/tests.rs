@@ -22,18 +22,42 @@ guest_import! {
 
 const FAKE_THUNK: u32 = 0x82FF_FFF0;
 const EMPTY_SLOT: u32 = 0x82FF_FFE0;
+/// Where the test's own "guest" function goes in the function table. The
+/// runtime links the real game (guest-index), so tests don't rely on the
+/// guest crate's entry point behaving any particular way.
+const TEST_ENTRY: u32 = 0x82FF_FE00;
+
+/// Like guest-stub's entry: `*r3 = 0x1234` (if r3), then `bctrl` to r4 (if
+/// r4), and return 0.
+unsafe extern "C-unwind" fn test_entry(ctx: &mut abi::PpcContext) {
+    let p = ctx.r[3] as u32;
+    if p != 0 {
+        unsafe { abi::mem::st32(p, 0x1234) };
+    }
+    let f = ctx.r[4] as u32;
+    if f != 0 {
+        ctx.ctr = f as u64;
+        ctx.lr = TEST_ENTRY as u64 + 0x10;
+        unsafe { abi::call_indirect(ctx, f) };
+    }
+    ctx.r[3] = 0;
+}
+
+fn install_test_entry() {
+    unsafe { *abi::table_slot(TEST_ENTRY).unwrap() = Some(test_entry) };
+}
 
 #[test]
 fn import_through_function_table() {
     runtime::test_init();
     unsafe { *abi::table_slot(FAKE_THUNK).unwrap() = Some(TestImport) };
+    install_test_entry();
     let out = heap::alloc(4);
     let code = std::thread::Builder::new()
         .stack_size(thread::HOST_STACK_SIZE)
         .spawn(move || {
             thread::run_on_guest_context(0, |ctx| {
-                // guest-stub's entry: *r3 = 0x1234, then bctrl r4.
-                thread::call_guest(ctx, guest::ENTRY_POINT, &[out as u64, FAKE_THUNK as u64]) as u32
+                thread::call_guest(ctx, TEST_ENTRY, &[out as u64, FAKE_THUNK as u64]) as u32
             })
         })
         .unwrap()
@@ -48,9 +72,10 @@ fn import_through_function_table() {
 #[test]
 fn unmapped_call_is_reported() {
     runtime::test_init();
+    install_test_entry();
     let r = std::thread::spawn(|| {
         thread::run_on_guest_context(0, |ctx| {
-            thread::call_guest(ctx, guest::ENTRY_POINT, &[0, EMPTY_SLOT as u64]);
+            thread::call_guest(ctx, TEST_ENTRY, &[0, EMPTY_SLOT as u64]);
             0
         })
     })

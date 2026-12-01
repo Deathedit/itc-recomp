@@ -58,6 +58,7 @@ pub struct GuestThread {
     pub stack_size: u32,
     pub exit_code: AtomicU32,
     pub suspend_count: AtomicI32,
+    pub suspend_warned: std::sync::atomic::AtomicBool,
     pub priority: AtomicI32,
     pub affinity: AtomicU32,
     /// The KTHREAD/TEB block (guest address); never freed, so a pointer to
@@ -103,6 +104,7 @@ impl GuestThread {
             stack_size,
             exit_code: AtomicU32::new(0),
             suspend_count: AtomicI32::new(0),
+            suspend_warned: std::sync::atomic::AtomicBool::new(false),
             priority: AtomicI32::new(0),
             affinity: AtomicU32::new(0x3F),
             kthread,

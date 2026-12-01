@@ -267,17 +267,29 @@ guest_import! {
 }
 
 guest_import! {
-    /// Only a thread that hasn't started can be held; a running one is
-    /// left running (logged).
+    /// A thread suspending itself blocks until another thread resumes it
+    /// (the movie decoder threads idle this way). Another *running* thread
+    /// can't be stopped mid-guest-code: its count is raised (so resume
+    /// counts stay right) and that's logged once.
     pub fn NtSuspendThread(handle: u32, count_ptr: u32) -> u32 {
         let Some(t) = objects::get_as::<GuestThread>(handle) else { return status::INVALID_HANDLE };
-        let prev = t.suspend_count.fetch_add(1, Ordering::AcqRel);
-        if !t.ctx.load(Ordering::Acquire).is_null() {
-            tracing::warn!("[thread] NtSuspendThread on running thread {}: not suspended", t.id);
-            t.suspend_count.fetch_sub(1, Ordering::AcqRel);
-        }
-        if count_ptr != 0 {
-            unsafe { st32(count_ptr, prev as u32) };
+        let me = thread::current();
+        let prev;
+        {
+            let mut g = dispatch::lock();
+            prev = t.suspend_count.fetch_add(1, Ordering::AcqRel);
+            if count_ptr != 0 {
+                unsafe { st32(count_ptr, prev as u32) };
+            }
+            if Arc::ptr_eq(&t, &me) {
+                while t.suspend_count.load(Ordering::Acquire) > 0 {
+                    dispatch::block(&mut g, None);
+                }
+            } else if !t.ctx.load(Ordering::Acquire).is_null()
+                && !t.suspend_warned.swap(true, Ordering::Relaxed)
+            {
+                tracing::warn!("[thread] NtSuspendThread on running thread {} from thread {}: not stopped", t.id, me.id);
+            }
         }
         status::SUCCESS
     }
