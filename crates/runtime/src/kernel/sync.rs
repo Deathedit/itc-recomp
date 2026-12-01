@@ -195,6 +195,28 @@ guest_import! {
     }
 }
 
+/// Releases a mutant held by the calling thread; the previous recursion count.
+pub fn release_mutant(d: &DObj) -> Result<u32, u32> {
+    let tid = thread::current_id();
+    let mut g = dispatch::lock();
+    let r = d.state.with(&mut g, |s| match s {
+        DState::Mutant { owner, recursion } if *owner == tid && *recursion > 0 => {
+            let prev = *recursion;
+            *recursion -= 1;
+            if *recursion == 0 {
+                *owner = 0;
+            }
+            Ok(prev)
+        }
+        DState::Mutant { .. } => Err(status::MUTANT_NOT_OWNED),
+        _ => Err(status::OBJECT_TYPE_MISMATCH),
+    });
+    if r.is_ok() {
+        d.notify(&mut g);
+    }
+    r
+}
+
 // ---- threads ----
 
 const CREATE_SUSPENDED: u32 = 1;

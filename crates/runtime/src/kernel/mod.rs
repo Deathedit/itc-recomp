@@ -50,3 +50,6 @@ pub mod status {
 
 /// `CURRENT_THREAD` pseudo-handle (NtCurrentThread()).
 pub const CURRENT_THREAD_HANDLE: u32 = 0xFFFF_FFFE;
+
+#[cfg(test)]
+mod sync_tests;
