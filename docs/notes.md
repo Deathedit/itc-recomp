@@ -51,3 +51,11 @@
   - Q/E: shoulders
   - WASD: left stick; IJKL: right stick
   - LShift: right trigger; LCtrl: left trigger
+
+## C++ exceptions / SEH (checked 2026-12-01)
+- Only 5 RTTI type descriptors (`.?AV`) in the image; the `lis rX,0xE06D` ('msc' exception code) sites are all in
+  the CRT/library range (0x825ADB98, 0x825B4CE8, 0x825B514C, 0x825B53EC, 0x825B5C1C, 0x825B5FFC).
+  So C++ throws exist only as library support (bad_alloc etc.); game code doesn't appear to use them.
+- Thunks: RtlRaiseException 0x825DB964, RtlUnwind 0x825DBF64, RtlCaptureContext 0x825DBF74,
+  __C_specific_handler 0x825DB844 (SEH, only reached on a raised exception).
+- Decision: the runtime logs and stops on RtlRaiseException (as now). Revisit only if a run hits it.
