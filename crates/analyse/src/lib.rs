@@ -16,6 +16,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub use config::Config;
 
+/// What the analysis needs from the executable.
+pub struct RawImage {
+    /// Load address of `bytes`.
+    pub base: u32,
+    pub bytes: Vec<u8>,
+    /// Executable ranges `[start, end)`.
+    pub code: Vec<(u32, u32)>,
+    pub entry: u32,
+    /// .pdata: (begin, size in bytes).
+    pub pdata: Vec<(u32, u32)>,
+    /// Import thunks: address -> "lib::name".
+    pub thunks: BTreeMap<u32, String>,
+}
+
 /// The guest image: base address and bytes.
 pub struct Image {
     pub base: u32,
@@ -153,20 +167,32 @@ impl Analysis {
     }
 
     pub fn run(xex: &xex::Xex, cfg: &Config) -> Result<Analysis> {
-        let image = Image { base: xex.base, bytes: xex.image.clone(), code: xex
-            .code_ranges()
-            .into_iter()
-            .map(|(s, n)| (s, s + n))
-            .collect() };
-        let thunks: BTreeMap<u32, String> =
-            xex.thunks().map(|(t, l, i)| (t, format!("{}::{}", l.name.trim_end_matches(".xex").trim_end_matches(".exe"), i.display_name()))).collect();
+        let raw = RawImage {
+            base: xex.base,
+            bytes: xex.image.clone(),
+            code: xex.code_ranges().into_iter().map(|(s, n)| (s, s + n)).collect(),
+            entry: xex.entry,
+            pdata: xex.pdata.iter().map(|p| (p.begin, p.size)).collect(),
+            thunks: xex
+                .thunks()
+                .map(|(t, l, i)| {
+                    (t, format!("{}::{}", l.name.trim_end_matches(".xex").trim_end_matches(".exe"), i.display_name()))
+                })
+                .collect(),
+        };
+        Analysis::run_raw(raw, cfg)
+    }
+
+    /// The analysis of a bare image (the XEX's, or a synthetic one in tests).
+    pub fn run_raw(raw: RawImage, cfg: &Config) -> Result<Analysis> {
+        let image = Image { base: raw.base, bytes: raw.bytes, code: raw.code };
         let mut a = Analysis {
             image,
-            entry: xex.entry,
-            pdata_count: xex.pdata.len(),
+            entry: raw.entry,
+            pdata_count: raw.pdata.len(),
             functions: Vec::new(),
             helpers: Vec::new(),
-            thunks,
+            thunks: raw.thunks,
             jump_tables: BTreeMap::new(),
             setjmp: None,
             longjmp: None,
@@ -179,7 +205,7 @@ impl Analysis {
             invalid_ranges: cfg.invalid_instructions.iter().map(|r| (r.start, r.end)).collect(),
         };
         a.find_helpers();
-        a.find_functions(xex, cfg);
+        a.find_functions(&raw.pdata, raw.entry, cfg);
         a.find_setjmp();
         a.find_tables_and_labels(cfg);
         a.check_labels();
@@ -266,13 +292,13 @@ impl Analysis {
         self.helper_at(a).is_some() || self.thunks.range(..=a).next_back().is_some_and(|(&t, _)| a < t + 16)
     }
 
-    fn find_functions(&mut self, xex: &xex::Xex, cfg: &Config) {
+    fn find_functions(&mut self, pdata: &[(u32, u32)], entry: u32, cfg: &Config) {
         let mut funcs: BTreeMap<u32, (u32, Source)> = BTreeMap::new();
-        for p in &xex.pdata {
-            if self.helper_at(p.begin).is_some() || p.size == 0 {
+        for &(begin, size) in pdata {
+            if self.helper_at(begin).is_some() || size == 0 {
                 continue;
             }
-            funcs.insert(p.begin, (p.begin + p.size, Source::Pdata));
+            funcs.insert(begin, (begin + size, Source::Pdata));
         }
         for o in &cfg.functions {
             // An override replaces whatever it overlaps.
@@ -288,7 +314,7 @@ impl Analysis {
             funcs.insert(o.address, (end, Source::Config));
         }
         let fixed: BTreeSet<u32> = cfg.functions.iter().map(|o| o.address).collect();
-        let mut pending: Vec<u32> = vec![xex.entry];
+        let mut pending: Vec<u32> = vec![entry];
         let mut scanned: BTreeSet<u32> = BTreeSet::new();
         loop {
             // Scan every not-yet-scanned function for call / tail targets.
