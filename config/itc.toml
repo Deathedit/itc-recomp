@@ -14,3 +14,21 @@ functions = []
 
 # Jump tables the analysis misses: [{ bctr, targets = [...] }].
 switch_overrides = []
+
+# Found by pattern every run and checked against these (a mismatch is an
+# error). Calls to the helpers are inlined.
+[helpers]
+savegprlr_14 = 0x825A6E50
+restgprlr_14 = 0x825A6EA0
+savefpr_14 = 0x825A78E0
+restfpr_14 = 0x825A792C
+savevmx_14 = 0x825A7980
+savevmx_64 = 0x825A7A14
+restvmx_14 = 0x825A7C18
+restvmx_64 = 0x825A7CAC
+
+# setjmp (mfcr r4; stfd f14,0(r3)) and longjmp: each setjmp call site gets a
+# catch_unwind frame; longjmp becomes abi::guest_longjmp.
+[setjmp]
+setjmp = 0x825AC4B0
+longjmp = 0x825AC390

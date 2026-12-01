@@ -184,7 +184,46 @@ impl Analysis {
         a.find_tables_and_labels(cfg);
         a.check_labels();
         a.find_uncovered();
+        a.check_config(cfg)?;
         Ok(a)
+    }
+
+    /// The helper and setjmp addresses recorded in itc.toml must match what
+    /// was detected (they document the binary; a mismatch means the pattern
+    /// search or the config is wrong).
+    fn check_config(&self, cfg: &Config) -> Result<()> {
+        let mut bad = Vec::new();
+        if let Some(h) = &cfg.helpers {
+            let want = [
+                (h.savegprlr_14, HelperKind::SaveGprLr, 14),
+                (h.restgprlr_14, HelperKind::RestGprLr, 14),
+                (h.savefpr_14, HelperKind::SaveFpr, 14),
+                (h.restfpr_14, HelperKind::RestFpr, 14),
+                (h.savevmx_14, HelperKind::SaveVmx, 14),
+                (h.restvmx_14, HelperKind::RestVmx, 14),
+                (h.savevmx_64, HelperKind::SaveVmx, 64),
+                (h.restvmx_64, HelperKind::RestVmx, 64),
+            ];
+            for (addr, kind, first) in want {
+                let Some(addr) = addr else { continue };
+                let found = self.helpers.iter().find(|x| x.kind == kind && x.first_reg == first).map(|x| x.start);
+                if found != Some(addr) {
+                    bad.push(format!("helper {kind:?} {first}: config {addr:08X}, detected {found:08X?}"));
+                }
+            }
+        }
+        if let Some(sj) = &cfg.setjmp {
+            if sj.setjmp.is_some() && sj.setjmp != self.setjmp {
+                bad.push(format!("setjmp: config {:08X?}, detected {:08X?}", sj.setjmp, self.setjmp));
+            }
+            if sj.longjmp.is_some() && sj.longjmp != self.longjmp {
+                bad.push(format!("longjmp: config {:08X?}, detected {:08X?}", sj.longjmp, self.longjmp));
+            }
+        }
+        if !bad.is_empty() {
+            anyhow::bail!("itc.toml does not match the binary:\n  {}", bad.join("\n  "));
+        }
+        Ok(())
     }
 
     fn find_helpers(&mut self) {
