@@ -10,13 +10,31 @@ pub fn compile(src: &str) -> Result<Vec<u32>> {
     let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
         .validate(&module)
         .map_err(|e| anyhow!("WGSL validation: {}", e.emit_to_string(src)))?;
-    let opts = naga::back::spv::Options {
+    let mut opts = naga::back::spv::Options {
         lang_version: (1, 3),
         flags: naga::back::spv::WriterFlags::empty(),
         ..Default::default()
     };
+    // naga rejects a texture and a sampler sharing a binding, which is how a
+    // combined image sampler descriptor is reached from separate variables:
+    // samplers are declared at TEX_SET binding SAMPLER_BINDING_OFFSET + b and
+    // remapped to b here.
+    for (_, g) in module.global_variables.iter() {
+        if let Some(rb) = g.binding
+            && rb.group == xenos::binding::TEX_SET
+            && rb.binding >= SAMPLER_BINDING_OFFSET
+        {
+            opts.binding_map.insert(
+                rb,
+                naga::back::spv::BindingInfo { descriptor_set: rb.group, binding: rb.binding - SAMPLER_BINDING_OFFSET, binding_array_size: None },
+            );
+        }
+    }
     naga::back::spv::write_vec(&module, &info, &opts, None).map_err(|e| anyhow!("SPIR-V: {e}"))
 }
+
+/// WGSL binding of the sampler half of combined image sampler b.
+pub const SAMPLER_BINDING_OFFSET: u32 = 128;
 
 const COMMON: &str = r#"
 struct System {
@@ -83,6 +101,45 @@ fn main(i: FIn) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// Textured test draws: a quad over (0..1)^2 from the vertex index alone
+/// (6-vertex list or 4-vertex strip, `sys.test.x` = 1 for the strip), mapped
+/// to the screen by ndc_scale/offset; uv in location 0.
+const TEXTURED_VS: &str = r#"
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) o0: vec4<f32>, @location(1) o1: vec4<f32>, @location(2) o2: vec4<f32>, @location(3) o3: vec4<f32>,
+    @location(4) o4: vec4<f32>, @location(5) o5: vec4<f32>, @location(6) o6: vec4<f32>, @location(7) o7: vec4<f32>,
+    @location(8) o8: vec4<f32>, @location(9) o9: vec4<f32>, @location(10) o10: vec4<f32>, @location(11) o11: vec4<f32>,
+    @location(12) o12: vec4<f32>, @location(13) o13: vec4<f32>, @location(14) o14: vec4<f32>, @location(15) o15: vec4<f32>,
+}
+@vertex
+fn main(@builtin(vertex_index) vi: u32) -> VOut {
+    var list = array<vec2<f32>, 6>(vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0));
+    var strip = array<vec2<f32>, 4>(vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0));
+    var p = list[vi % 6u];
+    if (sys.test.x > 0.5) { p = strip[vi % 4u]; }
+    var o: VOut;
+    o.pos = vec4<f32>(p * sys.ndc_scale.xy + sys.ndc_offset.xy, 0.0, 1.0);
+    o.o0 = vec4<f32>(p, 0.0, 1.0);
+    return o;
+}
+"#;
+
+/// Samples texture slot 0 (a combined image sampler at set 1 binding 0,
+/// reached through a texture and a sampler sharing the binding).
+/// `sys.test.y` = 1: single-channel texture, shown grey.
+const TEXTURED_PS: &str = r#"
+@group(1) @binding(0) var t0: texture_2d<f32>;
+@group(1) @binding(128) var s0: sampler;
+struct FIn { @location(0) uv: vec4<f32> }
+@fragment
+fn main(i: FIn) -> @location(0) vec4<f32> {
+    let c = textureSample(t0, s0, i.uv.xy);
+    if (sys.test.y > 0.5) { return vec4<f32>(c.rrr, 1.0); }
+    return vec4<f32>(c.rgb, 1.0);
+}
+"#;
+
 pub fn test_vs() -> Result<Vec<u32>> {
     compile(&format!("{COMMON}{TEST_VS}"))
 }
@@ -91,13 +148,20 @@ pub fn test_ps() -> Result<Vec<u32>> {
     compile(&format!("{COMMON}{TEST_PS}"))
 }
 
+pub fn textured_vs() -> Result<Vec<u32>> {
+    compile(&format!("{COMMON}{TEXTURED_VS}"))
+}
+
+pub fn textured_ps() -> Result<Vec<u32>> {
+    compile(&format!("{COMMON}{TEXTURED_PS}"))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn test_shaders_compile() {
-        let vs = super::test_vs().unwrap();
-        let ps = super::test_ps().unwrap();
-        assert_eq!(vs[0], 0x0723_0203);
-        assert_eq!(ps[0], 0x0723_0203);
+        for s in [super::test_vs(), super::test_ps(), super::textured_vs(), super::textured_ps()] {
+            assert_eq!(s.unwrap()[0], 0x0723_0203);
+        }
     }
 }

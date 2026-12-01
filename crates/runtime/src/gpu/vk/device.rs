@@ -8,7 +8,7 @@ use std::ffi::CStr;
 pub struct Gpu {
     _entry: ash::Entry,
     pub instance: ash::Instance,
-    pub physical: vk::PhysicalDevice,
+    pub _physical: vk::PhysicalDevice,
     pub device: ash::Device,
     pub queue: vk::Queue,
     pub family: u32,
@@ -106,7 +106,7 @@ impl Gpu {
             Ok(Gpu {
                 _entry: entry,
                 instance,
-                physical,
+                _physical: physical,
                 device,
                 queue,
                 family,

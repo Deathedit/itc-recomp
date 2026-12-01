@@ -62,7 +62,7 @@ struct Texture {
     host: HostFormat,
     hash: u64,
     checked_frame: u64,
-    range: (u32, u32),
+    _range: (u32, u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -88,6 +88,7 @@ struct SamplerKey {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum ShaderId {
     Test,
+    TestTextured,
     Xenos(u64, xenos::Options),
 }
 
@@ -174,7 +175,8 @@ pub struct Renderer {
     layout: vk::PipelineLayout,
     set0: vk::DescriptorSet,
     gs: vk::ShaderModule,
-    test_modules: Option<(vk::ShaderModule, vk::ShaderModule)>,
+    /// ITC_TEST_SHADERS: clear VS/PS, textured VS/PS.
+    test_modules: Option<[vk::ShaderModule; 4]>,
     translations: TranslationCache,
     modules: HashMap<(ShaderId, bool), vk::ShaderModule>,
     infos: HashMap<ShaderId, xenos::ShaderInfo>,
@@ -427,8 +429,10 @@ impl Renderer {
             let test_modules = if std::env::var("ITC_TEST_SHADERS").is_ok_and(|v| v != "0") {
                 let vs = gpu.shader_module(&host_shaders::test_vs()?)?;
                 let ps = gpu.shader_module(&host_shaders::test_ps()?)?;
+                let tvs = gpu.shader_module(&host_shaders::textured_vs()?)?;
+                let tps = gpu.shader_module(&host_shaders::textured_ps()?)?;
                 tracing::info!("[vk] ITC_TEST_SHADERS: built-in test shaders replace every translated shader");
-                Some((vs, ps))
+                Some([vs, ps, tvs, tps])
             } else {
                 None
             };
@@ -927,7 +931,7 @@ impl Renderer {
             )?;
             unsafe { self.gpu.device.destroy_image_view(view, None) };
             self.to_general(image, vk::ImageAspectFlags::COLOR, 1);
-            self.textures.insert(key, Texture { image, memory, views: HashMap::new(), host, hash, checked_frame: 0, range });
+            self.textures.insert(key, Texture { image, memory, views: HashMap::new(), host, hash, checked_frame: 0, _range: range });
         }
         let tex = self.textures.get_mut(&key).unwrap();
         tex.hash = hash;
@@ -1008,8 +1012,13 @@ impl Renderer {
             self.frame_stats.skipped_shader += 1;
             return Ok(false);
         };
-        let (vs_id, ps_id, vs_mod, ps_mod, ps_info) = if let Some((tv, tp)) = self.test_modules {
-            (ShaderId::Test, ShaderId::Test, tv, tp, None)
+        let textured_test = packet.initiator.prim_type != regs::prim::RECTANGLE_LIST;
+        let (vs_id, ps_id, vs_mod, ps_mod, ps_info) = if let Some([cv, cp, tv, tp]) = self.test_modules {
+            if textured_test {
+                (ShaderId::TestTextured, ShaderId::TestTextured, tv, tp, None)
+            } else {
+                (ShaderId::Test, ShaderId::Test, cv, cp, None)
+            }
         } else {
             let vs_c = self.translations.get(&vs_m, vs_opts);
             let ps_c = self.translations.get(&ps_m, ps_opts);
@@ -1103,6 +1112,11 @@ impl Renderer {
                     }
                 }
             }
+            None if textured_test => {
+                if let Some((v, s)) = self.texture(regs, 0)? {
+                    tex_bindings.push((0, v, s));
+                }
+            }
             None => {
                 let (a, _, s) = regs::vertex_fetch(regs, 0);
                 self.mirror_range(a, s);
@@ -1118,6 +1132,9 @@ impl Renderer {
                 self.set1(&tex_bindings)?
             }
         };
+
+        // Texture uploads may have submitted (a pending resolve was read).
+        self.begin()?;
 
         // Pipeline.
         let pkey = PipelineKey { vs: vs_id, ps: ps_id, topology, colors, masks, blend, depth: depth_format };
@@ -1142,7 +1159,17 @@ impl Renderer {
             _pad: [0.0; 2],
         };
         if self.test_modules.is_some() {
-            sys._pad = [stride as f32, if stride >= 7 { 0.0 } else { 1.0 }];
+            if textured_test {
+                // The unit quad over the window scissor; single-channel textures grey.
+                let (_, _, sw, sh, _) = regs::scissor(regs[regs::PA_SC_WINDOW_SCISSOR_TL as usize], regs[regs::PA_SC_WINDOW_SCISSOR_BR as usize]);
+                sys.ndc_scale = [2.0 * sw as f32 / tw as f32, 2.0 * sh as f32 / th as f32, 1.0, 1.0];
+                sys.ndc_offset = [-1.0, -1.0, 0.0, 0.0];
+                let t = TextureFetch::decode(&regs[regs::SHADER_CONSTANT_FETCH_00_0 as usize..][..6]);
+                let single = texture::format_info(t.format).is_some_and(|i| matches!(i.host, HostFormat::R8 | HostFormat::R16 | HostFormat::R16f | HostFormat::R32f));
+                sys._pad = [if topology == Topology::TriangleStrip { 1.0 } else { 0.0 }, if single { 1.0 } else { 0.0 }];
+            } else {
+                sys._pad = [stride as f32, if stride >= 7 { 0.0 } else { 1.0 }];
+            }
         }
         let words = |r: std::ops::Range<u32>| -> Vec<u8> { regs[r.start as usize..r.end as usize].iter().flat_map(|w| w.to_le_bytes()).collect() };
         let mut floats = words(0x4000..0x4800);
@@ -1429,9 +1456,8 @@ impl Drop for Renderer {
             for (_, m) in self.modules.drain() {
                 d.destroy_shader_module(m, None);
             }
-            if let Some((a, b)) = self.test_modules.take() {
-                d.destroy_shader_module(a, None);
-                d.destroy_shader_module(b, None);
+            for m in self.test_modules.take().into_iter().flatten() {
+                d.destroy_shader_module(m, None);
             }
             d.destroy_shader_module(self.gs, None);
             for (_, rt) in self.rts.drain() {
