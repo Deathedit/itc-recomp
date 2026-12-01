@@ -53,6 +53,7 @@ in
     git
     python3
     pkg-config
+    spirv-tools # spirv-val/spirv-dis for crates/xenos tests and debugging
   ];
 
   buildInputs = runtimeLibraries ++ (with pkgs; [
