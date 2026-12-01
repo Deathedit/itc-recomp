@@ -15,3 +15,39 @@
   Notable: RtlRaiseException, RtlUnwind, RtlCaptureContext (C++ exceptions/SEH likely used),
   VdSwap, VdInitializeRingBuffer, VdEnableRingBufferRPtrWriteBack, VdIsHSIOTrainingSucceeded,
   VdRetrainEDRAM(Worker), VdInitializeScalerCommandBuffer, VdGetSystemCommandBuffer, KeLockL2/KeUnlockL2.
+
+## Runtime (stream B, 2026-12-01)
+- Plan and layout: `docs/plans/runtime.md`. 47 unit tests (`cargo test -p itc-runtime`).
+- `itc --dump-imports`: 198 imports bind; the 18 stubs left are Winsock/XNet (no network),
+  RtlCaptureContext, RtlUnwind and __C_specific_handler.
+- **SEH is not implemented.** RtlRaiseException logs and stops the run. If the game throws C++
+  exceptions (it imports all three), unwinding needs a runtime design (hooks on the CRT's
+  `__CxxThrowException`, or `.pdata`-driven unwinding).
+- Critical sections are used as XAPI lays them out (big-endian): LockCount +0x10 (-1 = free),
+  RecursionCount +0x14, OwningThread +0x18 = the owner's KTHREAD. If the XDK inlines the
+  uncontended path of EnterCriticalSection (an interlocked increment of LockCount), the runtime
+  must stay compatible with it. Watch for hangs in RtlEnterCriticalSection.
+- Timebase 49.875 MHz: `mftb` in the recompiled code must use the same rate.
+- Guesses for XDK 2.0.3215, to check against the first real calls (`[vd]` lines log each Vd
+  import's r3–r10 once):
+  - VdSwap (pointer vs value width/height)
+  - VdGetSystemCommandBuffer
+  - VdInitializeScalerCommandBuffer (dest/count on the stack)
+  - XamUserGetXUID (with or without the type argument)
+  - XamShowDeviceSelectorUI
+- XamUserReadProfileSettings answers every setting with source 0 (default), so the game uses its
+  own defaults.
+- Content packages are folders, `USER/content/<type:08X>/<file name>`. A package is mounted as
+  `<root>:` until XamContentClose. Saves go there, `cache:` goes to `USER/`.
+- The GPU skips draws, so the first frames show only clears: resolves fill their destination with
+  RB_COLOR_CLEAR. A black or flat-colour window with "draws skipped: N" in `itc.log` is the
+  expected I4 result.
+- Interrupt callbacks run on host threads: the vblank thread (source 0, cpu 2) and the CP thread
+  for PM4 INTERRUPT (source 1). Each writes the cpu number to PCR+0x10C before the call.
+- Window keys:
+  - arrows: d-pad
+  - Enter: Start; Backspace: Back
+  - Space/Z: A; X/Esc: B; C: X; V: Y
+  - Q/E: shoulders
+  - WASD: left stick; IJKL: right stick
+  - LShift: right trigger; LCtrl: left trigger
