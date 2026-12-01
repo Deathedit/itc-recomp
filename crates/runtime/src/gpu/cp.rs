@@ -349,6 +349,18 @@ impl Cp {
             _ => {
                 let opcode = (packet >> 8) & 0x7F;
                 let count = ((packet >> 16) & 0x3FFF) + 1;
+                if packet & 1 != 0 {
+                    // ITC_TRACE_PREDICATION=frame: every predicated packet of that frame.
+                    static TRACE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+                    if *TRACE.get_or_init(|| std::env::var("ITC_TRACE_PREDICATION").ok().and_then(|v| v.parse().ok())) == Some(self.frames + 1) {
+                        tracing::info!(
+                            "[gpu] predicated opcode {opcode:#x} ({count} dwords) mask {:016x} select {:016x}: {}",
+                            self.bin_mask,
+                            self.bin_select,
+                            if self.bin_mask & self.bin_select == 0 { "skipped" } else { "run" }
+                        );
+                    }
+                }
                 if packet & 1 != 0 && self.bin_mask & self.bin_select == 0 {
                     self.predicated_skips += 1;
                     r.skip(count);

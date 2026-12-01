@@ -7,7 +7,8 @@ use anyhow::{Result, anyhow};
 /// Resolve: one invocation per destination texel; reads the render target,
 /// applies the exponent bias and red/blue swap, packs the destination
 /// format, tiles and endian-swaps, and writes guest physical memory (the
-/// imported buffer). 32 and 64 bpp formats; the rest go through the CPU.
+/// imported buffer). 8, 16, 32 and 64 bpp formats (`resolve_cs_log_bpp`);
+/// the rest go through the CPU.
 const RESOLVE_CS: &str = r#"
 struct Params {
     src: vec2<i32>,
@@ -52,36 +53,91 @@ fn to_unorm(v: f32, bits: u32) -> u32 {
     return u32(clamp(v, 0.0, 1.0) * m + 0.5);
 }
 
+// The 10-bit 7e3 float of k_2_10_10_10_FLOAT (as resolve.rs packs it).
+fn to_7e3(v: f32) -> u32 {
+    let f = select(clamp(v, 0.0, 31.875), 0.0, !(v > 0.0));
+    if (f < 0.25) { return u32(f * 512.0 + 0.5); }
+    let b = bitcast<u32>(f);
+    let e = ((b >> 23u) & 0xFFu) - 124u;
+    return min((e << 7u) + (((b & 0x7FFFFFu) + 0x8000u) >> 16u), 0x3FFu);
+}
+
+// The destination texel (its low 32 bits).
+fn pack_lo(c: vec4<f32>) -> u32 {
+    switch p.format {
+        case 2u: { return to_unorm(c.x, 8u); }
+        case 10u: { return to_unorm(c.x, 8u) | (to_unorm(c.y, 8u) << 8u); }
+        case 4u: { return to_unorm(c.x, 5u) | (to_unorm(c.y, 6u) << 5u) | (to_unorm(c.z, 5u) << 11u); }
+        case 3u: { return to_unorm(c.x, 5u) | (to_unorm(c.y, 5u) << 5u) | (to_unorm(c.z, 5u) << 10u) | (to_unorm(c.w, 1u) << 15u); }
+        case 15u: { return to_unorm(c.x, 4u) | (to_unorm(c.y, 4u) << 4u) | (to_unorm(c.z, 4u) << 8u) | (to_unorm(c.w, 4u) << 12u); }
+        case 24u: { return to_unorm(c.x, 16u); }
+        case 30u: { return pack2x16float(vec2<f32>(c.x, 0.0)) & 0xFFFFu; }
+        case 7u, 54u: { return to_unorm(c.x, 10u) | (to_unorm(c.y, 10u) << 10u) | (to_unorm(c.z, 10u) << 20u) | (to_unorm(c.w, 2u) << 30u); }
+        case 63u: { return to_7e3(c.x) | (to_7e3(c.y) << 10u) | (to_7e3(c.z) << 20u) | (to_unorm(c.w, 2u) << 30u); }
+        case 16u, 55u: { return to_unorm(c.x, 11u) | (to_unorm(c.y, 11u) << 11u) | (to_unorm(c.z, 10u) << 22u); }
+        case 17u, 56u: { return to_unorm(c.x, 10u) | (to_unorm(c.y, 11u) << 10u) | (to_unorm(c.z, 11u) << 21u); }
+        case 25u, 26u: { return pack2x16unorm(c.xy); }
+        case 31u, 32u: { return pack2x16float(c.xy); }
+        case 36u, 37u: { return bitcast<u32>(c.x); }
+        default: { return to_unorm(c.x, 8u) | (to_unorm(c.y, 8u) << 8u) | (to_unorm(c.z, 8u) << 16u) | (to_unorm(c.w, 8u) << 24u); }
+    }
+}
+
+// The high 32 bits of a 64 bpp texel.
+fn pack_hi(c: vec4<f32>) -> u32 {
+    switch p.format {
+        case 26u: { return pack2x16unorm(c.zw); }
+        case 32u: { return pack2x16float(c.zw); }
+        case 37u: { return bitcast<u32>(c.y); }
+        default: { return 0u; }
+    }
+}
+
+fn texel(at: vec2<i32>) -> vec4<f32> {
+    var c = textureLoad(src_image, at, 0) * p.scale;
+    if (p.swap != 0u) { c = c.zyxw; }
+    return c;
+}
+
+fn element(x: u32, y: u32) -> u32 {
+    if (p.tiled != 0u) { return u32(tiled_offset(i32(x), i32(y), i32(p.pitch), p.log_bpp)); }
+    return y * p.pitch + x;
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= p.size.x || id.y >= p.size.y) { return; }
-    var c = textureLoad(src_image, p.src + vec2<i32>(id.xy), 0) * p.scale;
-    if (p.swap != 0u) { c = c.zyxw; }
-    var w0 = 0u;
-    var w1 = 0u;
-    switch p.format {
-        case 7u, 54u: { w0 = to_unorm(c.x, 10u) | (to_unorm(c.y, 10u) << 10u) | (to_unorm(c.z, 10u) << 20u) | (to_unorm(c.w, 2u) << 30u); }
-        case 25u: { w0 = pack2x16unorm(c.xy); }
-        case 31u: { w0 = pack2x16float(c.xy); }
-        case 36u: { w0 = bitcast<u32>(c.x); }
-        case 26u: { w0 = pack2x16unorm(c.xy); w1 = pack2x16unorm(c.zw); }
-        case 32u: { w0 = pack2x16float(c.xy); w1 = pack2x16float(c.zw); }
-        case 37u: { w0 = bitcast<u32>(c.x); w1 = bitcast<u32>(c.y); }
-        default: { w0 = to_unorm(c.x, 8u) | (to_unorm(c.y, 8u) << 8u) | (to_unorm(c.z, 8u) << 16u) | (to_unorm(c.w, 8u) << 24u); }
+    if (id.y >= p.size.y) { return; }
+    let y = p.dst.y + id.y;
+    if (p.log_bpp >= 2u) {
+        // One texel (one or two words) per invocation.
+        if (id.x >= p.size.x) { return; }
+        let c = texel(p.src + vec2<i32>(id.xy));
+        let word = p.dest_word + (element(p.dst.x + id.x, y) << (p.log_bpp - 2u));
+        mem[word] = swap_endian(pack_lo(c), p.endian);
+        if (p.log_bpp == 3u) {
+            mem[word + 1u] = swap_endian(pack_hi(c), p.endian);
+        }
+        return;
     }
-    let x = i32(p.dst.x + id.x);
-    let y = i32(p.dst.y + id.y);
-    var block: u32;
-    if (p.tiled != 0u) {
-        block = u32(tiled_offset(x, y, i32(p.pitch), p.log_bpp));
-    } else {
-        block = u32(y) * p.pitch + u32(x);
+    // 8/16 bpp: one invocation per word (an aligned group of 4 or 2 texels in
+    // a row, which share a word tiled or linear with an aligned pitch);
+    // texels outside the rectangle keep their bits.
+    let per_word = 4u >> p.log_bpp;
+    let x0 = (p.dst.x & ~(per_word - 1u)) + id.x * per_word;
+    let x_end = p.dst.x + p.size.x;
+    if (x0 >= x_end) { return; }
+    let word = p.dest_word + ((element(x0, y) << p.log_bpp) >> 2u);
+    var w = swap_endian(mem[word], p.endian);
+    let bits = 8u << p.log_bpp;
+    let mask = (1u << bits) - 1u;
+    for (var k = 0u; k < per_word; k = k + 1u) {
+        let x = x0 + k;
+        if (x < p.dst.x || x >= x_end) { continue; }
+        let c = texel(p.src + vec2<i32>(i32(x - p.dst.x), i32(id.y)));
+        let shift = ((element(x, y) << p.log_bpp) & 3u) * 8u;
+        w = (w & ~(mask << shift)) | ((pack_lo(c) & mask) << shift);
     }
-    let word = p.dest_word + (block << (p.log_bpp - 2u));
-    mem[word] = swap_endian(w0, p.endian);
-    if (p.log_bpp == 3u) {
-        mem[word + 1u] = swap_endian(w1, p.endian);
-    }
+    mem[word] = swap_endian(w, p.endian);
 }
 "#;
 
@@ -245,7 +301,9 @@ pub fn untile_cs() -> Result<Vec<u32>> {
 /// Destination formats the resolve compute shader packs, with log2 bytes.
 pub fn resolve_cs_log_bpp(format: u32) -> Option<u32> {
     match format {
-        6 | 14 | 50 | 62 | 7 | 54 | 25 | 31 | 36 => Some(2),
+        2 => Some(0),
+        3 | 4 | 10 | 15 | 24 | 30 => Some(1),
+        6 | 14 | 50 | 62 | 7 | 54 | 63 | 16 | 55 | 17 | 56 | 25 | 31 | 36 => Some(2),
         26 | 32 | 37 => Some(3),
         _ => None,
     }

@@ -2045,7 +2045,12 @@ impl Renderer {
         let (w, h) = ((x1 - x0).max(0) as u32, (y1 - y0).max(0) as u32);
         let depth = src_key.is_depth();
         // Depth goes out as its 32-bit EDRAM word, whatever the 32 bpp destination format.
-        let log_bpp = if depth { (resolve::dest_bpp(r.dest.format) == Some(4)).then_some(2) } else { host_shaders::resolve_cs_log_bpp(r.dest.format) };
+        let log_bpp = if depth {
+            (resolve::dest_bpp(r.dest.format) == Some(4)).then_some(2)
+        } else {
+            // 8/16 bpp words are shared by neighbouring texels: linear rows must start on a word.
+            host_shaders::resolve_cs_log_bpp(r.dest.format).filter(|&l| l >= 2 || !r.dest.linear || (r.dest_pitch << l) % 4 == 0)
+        };
         let copy = r.control.command != 3 && resolve::dest_bpp(r.dest.format).is_some() && (!depth || (log_bpp.is_some() && self.resolve_cs.is_some()));
         if r.control.command != 3 && depth && !copy {
             self.log_once(format!("depth resolve to format {} not copied (needs the compute path, 32 bpp)", r.dest.format));
@@ -2125,7 +2130,9 @@ impl Renderer {
                 d.update_descriptor_sets(&writes, &[]);
                 d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
                 d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, playout, 0, &[set], &[]);
-                d.cmd_dispatch(self.cmd, w.div_ceil(8), h.div_ceil(8), 1);
+                // 8/16 bpp: one invocation per word of 4 or 2 texels.
+                let groups_x = if log_bpp >= 2 { w.div_ceil(8) } else { ((x0 as u32 % (4 >> log_bpp)) + w).div_ceil(4 >> log_bpp).div_ceil(8) };
+                d.cmd_dispatch(self.cmd, groups_x, h.div_ceil(8), 1);
             }
             self.dirty = true;
             self.barrier();
@@ -2182,8 +2189,10 @@ impl Renderer {
             self.readbacks.push(Readback { resolve: rr, offset, width: w, height: h, format });
             let start = r.dest_base & 0x1FFF_FFFF;
             let bpp = resolve::dest_bpp(r.dest.format).unwrap_or(4);
+            let height = if r.dest_height != 0 { r.dest_height } else { y0 as u32 + h };
+            let (_, end, _) = resolve::dest_span(start, r.dest_pitch.max(1), height.max(1), !r.dest.linear, bpp, (x0 as u32, y0 as u32, w, h));
             self.resolve_gen += 1;
-            self.resolved.push((start, start + r.dest_pitch.max(1) * r.dest_height.max(1) * bpp, self.resolve_gen));
+            self.resolved.push((start, end, self.resolve_gen));
             self.barrier();
         }
         if self.tracing() {
@@ -2450,5 +2459,91 @@ mod tests {
             assert!(!is_64bpp(rt_storage_format(f)) || is_64bpp(f));
         }
         assert!(!is_64bpp(K_2_10_10_10_FLOAT_AS_16_16_16_16));
+    }
+
+    /// The compute resolve against the CPU one (`resolve::write_rect`), for
+    /// 8/16/32/64 bpp formats, tiled and linear, with a rectangle that starts
+    /// and ends inside words: texels outside it keep their bytes. Skipped
+    /// without a Vulkan device.
+    #[test]
+    fn gpu_resolves_match_the_cpu() {
+        use super::texture::fmt;
+        use crate::gpu::tiling;
+        use crate::heap;
+        use crate::memory::physical;
+        crate::memory::init().unwrap();
+        let mut r = match Renderer::new() {
+            Ok(r) if r.resolve_cs.is_some() && r.imported => r,
+            _ => {
+                eprintln!("no Vulkan renderer with host import: skipped");
+                return;
+            }
+        };
+        let mut regs = vec![0u32; 0x5003];
+        let verts = heap::physical().alloc(64, 64);
+        let rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            for (i, v) in [x0 - 0.5, y0 - 0.5, x1 - 0.5, y0 - 0.5, x1 - 0.5, y1 - 0.5].iter().enumerate() {
+                tiling::gpu_store(verts + i as u32 * 4, 2, v.to_bits());
+            }
+        };
+        regs[regs::SHADER_CONSTANT_FETCH_00_0 as usize] = physical(verts) | 3;
+        regs[regs::SHADER_CONSTANT_FETCH_00_0 as usize + 1] = 6 << 2 | 2;
+        regs[regs::PA_SU_VTX_CNTL as usize] = 4;
+        regs[regs::RB_SURFACE_INFO as usize] = 64;
+        regs[regs::RB_COLOR_INFO as usize] = 0; // k_8_8_8_8 at tile 0
+        // Fill the target: a null copy with a colour clear.
+        let clear = 0x80F0_4020u32;
+        regs[regs::RB_COPY_CONTROL as usize] = 3 << 20 | 1 << 8;
+        regs[regs::RB_COLOR_CLEAR as usize] = clear;
+        rect(0.0, 0.0, 64.0, 32.0);
+        assert!(r.resolve(&regs));
+        let rgba = [0, 1, 2, 3].map(|i| ((clear >> (8 * i)) & 0xFF) as f32 / 255.0);
+        let size = 64 * 32 * 8;
+        let (dest, expect) = (heap::physical().alloc(size, 0x1000), heap::physical().alloc(size, 0x1000));
+        let formats = [
+            fmt::K_8,
+            fmt::K_8_8,
+            fmt::K_5_6_5,
+            fmt::K_1_5_5_5,
+            fmt::K_4_4_4_4,
+            fmt::K_16,
+            fmt::K_16_FLOAT,
+            fmt::K_8_8_8_8,
+            fmt::K_2_10_10_10_FLOAT_EDRAM,
+            fmt::K_10_11_11,
+            fmt::K_11_11_10,
+            fmt::K_16_16,
+            fmt::K_16_16_16_16,
+            fmt::K_16_16_16_16_FLOAT,
+        ];
+        for format in formats {
+            for (linear, endian, swap) in [(false, 2u32, false), (true, 1, true), (false, 3, true)] {
+                for i in 0..size {
+                    let b = (i * 7 + format) as u8;
+                    unsafe {
+                        crate::memory::slice_mut(dest, size as usize)[i as usize] = b;
+                        crate::memory::slice_mut(expect, size as usize)[i as usize] = b;
+                    }
+                }
+                regs[regs::RB_COPY_CONTROL as usize] = 1 << 20;
+                regs[regs::RB_COPY_DEST_PITCH as usize] = 32 << 16 | 64;
+                regs[regs::RB_COPY_DEST_INFO as usize] = (swap as u32) << 24 | format << 7 | (linear as u32) << 3 | endian;
+                rect(3.0, 1.0, 41.0, 22.0);
+                regs[regs::RB_COPY_DEST_BASE as usize] = physical(expect);
+                let cpu = resolve::decode(&regs).unwrap();
+                assert_eq!(resolve::write_rect(&cpu, |_, _| rgba), 38 * 21);
+                regs[regs::RB_COPY_DEST_BASE as usize] = physical(dest);
+                assert!(r.resolve(&regs));
+                r.flush();
+                // The CPU rewrites the destination next: forget the shadow.
+                r.end_frame(1);
+                let (got, want) = unsafe { (crate::memory::slice(dest, size as usize), crate::memory::slice(expect, size as usize)) };
+                let bad = got.iter().zip(want).position(|(a, b)| a != b);
+                assert!(bad.is_none(), "format {format} linear {linear} endian {endian}: first difference at byte {:?}", bad);
+            }
+        }
+        heap::physical().free(dest);
+        heap::physical().free(expect);
+        heap::physical().free(verts);
     }
 }

@@ -76,7 +76,9 @@ pub fn dest_bpp(format: u32) -> Option<u32> {
         | fmt::K_24_8
         | fmt::K_24_8_FLOAT
         | fmt::K_10_11_11
-        | fmt::K_11_11_10 => 4,
+        | fmt::K_11_11_10
+        | fmt::K_10_11_11_AS_16_16_16_16
+        | fmt::K_11_11_10_AS_16_16_16_16 => 4,
         fmt::K_16_16_16_16 | fmt::K_16_16_16_16_FLOAT | fmt::K_32_32_FLOAT => 8,
         fmt::K_32_32_32_32_FLOAT => 16,
         _ => return None,
@@ -180,6 +182,8 @@ pub fn pack(format: u32, rgba: [f32; 4], swap: bool, exp_bias: i32) -> u64 {
         // resolves its 7e3 scene to k_16_16_16_16 with exp bias -3 and
         // samples it unsigned with vertex colour 8 to undo the bias, and its
         // motion vectors (0.5 = still) go through k_16_16 the same way.
+        fmt::K_10_11_11 | fmt::K_10_11_11_AS_16_16_16_16 => unorm(r, 11) | unorm(g, 11) << 11 | unorm(b, 10) << 22,
+        fmt::K_11_11_10 | fmt::K_11_11_10_AS_16_16_16_16 => unorm(r, 10) | unorm(g, 11) << 10 | unorm(b, 11) << 21,
         fmt::K_16_16 => unorm(r, 16) | unorm(g, 16) << 16,
         fmt::K_16_16_FLOAT => f32_to_f16(r) as u64 | (f32_to_f16(g) as u64) << 16,
         fmt::K_16_16_16_16 => unorm(r, 16) | unorm(g, 16) << 16 | unorm(b, 16) << 32 | unorm(a, 16) << 48,
@@ -242,6 +246,20 @@ pub fn write_rect(r: &Resolve, mut texel: impl FnMut(u32, u32) -> [f32; 4]) -> u
 /// keep their contents when the span is written back whole).
 pub fn dest_span(base: u32, pitch: u32, height: u32, tiled: bool, bpp: u32, rect: (u32, u32, u32, u32)) -> (u32, u32, Vec<(u32, u32)>) {
     let (x0, y0, w, h) = rect;
+    if tiled && bpp < 4 {
+        // 8/16 bpp tiles of 32 rows interleave with the next tile row unless
+        // the pitch is a multiple of 128 (8 bpp) / 64 (16 bpp) texels: the
+        // span is the whole surface, kept entirely.
+        let aligned = (pitch + 31) & !31;
+        let last = height.div_ceil(32).max(1) * 32 - 32;
+        let mut extent = 0;
+        for y in last..last + 32 {
+            for x in 0..aligned {
+                extent = extent.max((tiling::tiled_offset_2d(x, y, pitch, bpp.trailing_zeros()) + 1) * bpp);
+            }
+        }
+        return (base, base + extent, vec![(base, base + extent)]);
+    }
     let (row_bytes, rows, rows_per, width) = if tiled {
         let aligned = (pitch + 31) & !31;
         (aligned * 32 * bpp, height.div_ceil(32), 32, aligned)
@@ -280,6 +298,8 @@ mod tests {
         assert!(dest_span(0, 512, 512, true, 4, (0, 0, 512, 512)).2.is_empty());
         // Part of the width: keep everything.
         assert_eq!(dest_span(0, 512, 64, true, 4, (0, 0, 256, 64)).2, vec![(0, 512 * 64 * 4)]);
+        // 8 bpp tiled, 64 wide: tile rows interleave, the span covers 3 KiB for 32 rows.
+        assert_eq!(dest_span(0, 64, 32, true, 1, (0, 0, 64, 32)), (0, 3072, vec![(0, 3072)]));
         // Linear rows 10..20 of 40.
         let (_, e, keep) = dest_span(0, 100, 40, false, 4, (0, 10, 100, 10));
         assert_eq!(e, 100 * 40 * 4);
