@@ -37,6 +37,8 @@ pub struct Window {
     dirty: bool,
     /// Overlay hook: the runtime overlay, drawn over the blitted frame.
     overlay: Option<crate::overlay::vk::OverlayRenderer>,
+    /// ITC_DUMP_WINDOW: copies of the presented image (overlay included).
+    dump: Option<crate::overlay::vk::WindowDump>,
 }
 
 /// The frame-sized image and its staging buffer.
@@ -81,10 +83,13 @@ impl Window {
             .application_name(c"Import Tuner Challenge")
             .engine_name(c"itc-runtime")
             .api_version(vk::make_api_version(0, 1, 1, 0));
-        let instance = unsafe {
-            entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&ext_ptrs), None)
+        // ITC_VK_VALIDATION covers the window's device too (the overlay draws here).
+        let layers = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
+        let mut info = vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&ext_ptrs);
+        if std::env::var("ITC_VK_VALIDATION").is_ok_and(|v| v != "0") {
+            info = info.enabled_layer_names(&layers);
         }
-        .context("vkCreateInstance")?;
+        let instance = unsafe { entry.create_instance(&info, None) }.context("vkCreateInstance")?;
         let surface = unsafe { window.vulkan_create_surface(instance.handle()) }.map_err(|e| anyhow!("SDL_Vulkan_CreateSurface: {e}"))?;
         let surface_fn = ash::khr::surface::Instance::new(&entry, &instance);
 
@@ -151,6 +156,7 @@ impl Window {
             last: None,
             dirty: true,
             overlay: None,
+            dump: crate::overlay::vk::WindowDump::from_env(),
         };
         w.create_swapchain()?;
         // Overlay hook: its pipeline for the swapchain's format.
@@ -206,7 +212,11 @@ impl Window {
                 .image_color_space(format.color_space)
                 .image_extent(extent)
                 .image_array_layers(1)
-                .image_usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                .image_usage(
+                    vk::ImageUsageFlags::TRANSFER_DST
+                        | vk::ImageUsageFlags::COLOR_ATTACHMENT
+                        | if self.dump.is_some() { vk::ImageUsageFlags::TRANSFER_SRC } else { vk::ImageUsageFlags::empty() },
+                )
                 .pre_transform(caps.current_transform)
                 .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
                 .present_mode(present_mode)
@@ -420,6 +430,9 @@ impl Window {
                     &[barrier(target, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::empty())],
                 );
             }
+            if let Some(dm) = self.dump.as_mut() {
+                dm.record(&self.instance, self.physical, d, cmd, target, self.extent, self.format);
+            }
             d.end_command_buffer(cmd)?;
             let waits = [self.acquired];
             let stages = [vk::PipelineStageFlags::TRANSFER];
@@ -430,6 +443,9 @@ impl Window {
                 &[vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cmds).signal_semaphores(&signals)],
                 self.fence,
             )?;
+            if let Some(dm) = self.dump.as_mut() {
+                dm.write(&self.device, self.fence);
+            }
             let swapchains = [self.swapchain];
             let indices = [index];
             match self.swapchain_fn.queue_present(
@@ -537,6 +553,9 @@ impl Drop for Window {
             let _ = self.device.device_wait_idle();
             if let Some(o) = self.overlay.take() {
                 o.destroy(); // overlay hook
+            }
+            if let Some(dm) = self.dump.take() {
+                dm.destroy(&self.device);
             }
             if let Some(s) = self.source.take() {
                 self.destroy_source(s);

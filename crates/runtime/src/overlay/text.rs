@@ -5,6 +5,8 @@
 
 use super::draw::{Atlas, Key, Region};
 use ab_glyph::{Font as _, FontRef, PxScale, ScaleFont as _};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,10 +90,23 @@ pub fn glyph(atlas: &mut Atlas, font: Font, size: f32, c: char) -> Region {
 }
 
 /// Kerning between two characters, in pixels.
+/// Cached per thread: the font's kern lookups cost more than the rest of a
+/// frame's text.
 pub fn kern(font: Font, size: f32, a: char, b: char) -> f32 {
-    let f = &fonts()[font as usize];
-    let sf = f.as_scaled(px_scale(f, quant(size) as f32 / 4.0));
-    sf.kern(f.glyph_id(a), f.glyph_id(b))
+    thread_local! {
+        static KERN: RefCell<HashMap<(u8, u16, char, char), f32>> = RefCell::new(HashMap::new());
+    }
+    let q = quant(size);
+    KERN.with_borrow_mut(|m| {
+        if m.len() > 65536 {
+            m.clear();
+        }
+        *m.entry((font as u8, q, a, b)).or_insert_with(|| {
+            let f = &fonts()[font as usize];
+            let sf = f.as_scaled(px_scale(f, q as f32 / 4.0));
+            sf.kern(f.glyph_id(a), f.glyph_id(b))
+        })
+    })
 }
 
 /// The width of a string (letter spacing after every character but the last).
@@ -129,6 +144,25 @@ pub fn ellipsize(atlas: &mut Atlas, font: Font, size: f32, spacing: f32, s: &str
 
 /// Greedy word wrap into at most `lines` lines; the last is ellipsized.
 pub fn wrap(atlas: &mut Atlas, font: Font, size: f32, s: &str, max: f32, lines: usize) -> Vec<String> {
+    // Cached per thread (the achievement list wraps every description each frame).
+    thread_local! {
+        static WRAP: RefCell<HashMap<(u8, u16, u32, usize, String), Vec<String>>> = RefCell::new(HashMap::new());
+    }
+    let key = (font as u8, quant(size), max.to_bits(), lines, s.to_string());
+    if let Some(v) = WRAP.with_borrow(|m| m.get(&key).cloned()) {
+        return v;
+    }
+    let v = wrap_uncached(atlas, font, size, s, max, lines);
+    WRAP.with_borrow_mut(|m| {
+        if m.len() > 4096 {
+            m.clear();
+        }
+        m.insert(key, v.clone());
+    });
+    v
+}
+
+fn wrap_uncached(atlas: &mut Atlas, font: Font, size: f32, s: &str, max: f32, lines: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
     let words: Vec<&str> = s.split_whitespace().collect();

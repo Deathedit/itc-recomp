@@ -28,9 +28,6 @@ fn achievements_from_the_real_xex() {
     assert!(res.iter().any(|r| r.name == "555307EE"), "no resource named after the title id");
     let blob = x.xdbf().expect("no XDBF resource");
     let db = Xdbf::parse(blob).unwrap();
-    for e in db.entries.iter().filter(|e| e.namespace != xex::xdbf::NS_IMAGE) {
-        eprintln!("entry ns {} id {:X} +{:X} {} bytes", e.namespace, e.id, e.offset, e.length);
-    }
     let list = db.achievement_infos().unwrap();
     let total: u32 = list.iter().map(|a| a.gamerscore as u32).sum();
     eprintln!("title: {:?}; {} achievements, {} gamerscore", db.title_name(), list.len(), total);
@@ -46,7 +43,9 @@ fn achievements_from_the_real_xex() {
             a.description
         );
     }
-    assert!(!list.is_empty());
+    assert_eq!(list.len(), 27);
+    assert_eq!(total, 1000);
+    assert_eq!((list[0].id, list[0].name.as_str()), (2, "Bloodhound"));
     assert!(list.iter().all(|a| !a.name.is_empty()));
     // A retail title's achievements add up to 1000 (or 200 for Arcade).
     assert!(total == 1000 || total == 200, "total gamerscore {total}");

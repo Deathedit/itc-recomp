@@ -134,7 +134,13 @@ unsafe fn render_offscreen(list: &DrawList, atlas: &mut Atlas, w: u32, h: u32, b
         let _init = crate::gpu::VULKAN_INIT.lock().unwrap_or_else(|e| e.into_inner());
         let entry = ash::Entry::load().ok()?;
         let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 1, 0));
-        let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None).ok()?;
+        // ITC_VK_VALIDATION=1 checks the overlay's commands too.
+        let layers = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
+        let mut info = vk::InstanceCreateInfo::default().application_info(&app);
+        if std::env::var("ITC_VK_VALIDATION").is_ok_and(|v| v != "0") {
+            info = info.enabled_layer_names(&layers);
+        }
+        let instance = entry.create_instance(&info, None).ok()?;
         let pd = *instance.enumerate_physical_devices().ok()?.first()?;
         let family = instance.get_physical_device_queue_family_properties(pd).iter().position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS))? as u32;
         let prio = [1.0f32];

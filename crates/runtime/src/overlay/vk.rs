@@ -356,8 +356,15 @@ impl OverlayRenderer {
         }
         let t0 = std::time::Instant::now();
         let extent = self.extent;
-        let r = super::with_draw(extent.width, extent.height, |list, atlas| self.record_list(cmd, index, list, atlas));
+        let mut quads = 0;
+        let r = super::with_draw(extent.width, extent.height, |list, atlas| {
+            quads = list.quads.len();
+            self.record_list(cmd, index, list, atlas)
+        });
         self.last_us = t0.elapsed().as_micros() as u64;
+        if r.is_some() {
+            super::cost("build + record", t0.elapsed().as_secs_f64() * 1e6, quads);
+        }
         match r {
             Some(Ok(())) => true,
             Some(Err(e)) => {
@@ -491,6 +498,118 @@ impl OverlayRenderer {
             d.destroy_pipeline_layout(self.pipeline_layout, None);
             d.destroy_descriptor_set_layout(self.set_layout, None);
             d.destroy_render_pass(self.render_pass, None);
+        }
+    }
+}
+
+// ---- ITC_DUMP_WINDOW ----
+
+/// `ITC_DUMP_WINDOW=dir[:every]`: copies every Nth presented swapchain
+/// image (game frame + overlay, as on screen) to `dir/window_NNNNN.ppm`.
+pub struct WindowDump {
+    dir: std::path::PathBuf,
+    every: u64,
+    count: u64,
+    buffer: Option<(Buffer, vk::Extent2D)>,
+    pending: Option<(u64, vk::Extent2D, vk::Format)>,
+}
+
+impl WindowDump {
+    pub fn from_env() -> Option<WindowDump> {
+        let v = std::env::var("ITC_DUMP_WINDOW").ok()?;
+        let (dir, every) = match v.rsplit_once(':') {
+            Some((d, e)) if e.parse::<u64>().is_ok() => (d.to_string(), e.parse().unwrap()),
+            _ => (v, 30),
+        };
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(WindowDump { dir: dir.into(), every: every.max(1), count: 0, buffer: None, pending: None })
+    }
+
+    /// After the image reached PRESENT_SRC: on every Nth frame, a copy out.
+    pub fn record(&mut self, instance: &ash::Instance, physical: vk::PhysicalDevice, d: &ash::Device, cmd: vk::CommandBuffer, image: vk::Image, extent: vk::Extent2D, format: vk::Format) {
+        self.count += 1;
+        if self.count % self.every != 0 {
+            return;
+        }
+        unsafe {
+            if self.buffer.as_ref().is_none_or(|(_, e)| *e != extent) {
+                if let Some((b, _)) = self.buffer.take() {
+                    d.unmap_memory(b.memory);
+                    d.destroy_buffer(b.buffer, None);
+                    d.free_memory(b.memory, None);
+                }
+                let props = instance.get_physical_device_memory_properties(physical);
+                match OverlayRenderer::make_buffer(d, &props, (extent.width * extent.height * 4) as u64, vk::BufferUsageFlags::TRANSFER_DST) {
+                    Ok(b) => self.buffer = Some((b, extent)),
+                    Err(e) => {
+                        tracing::warn!("[overlay] ITC_DUMP_WINDOW: {e:#}");
+                        return;
+                    }
+                }
+            }
+            let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+            let b = |old, new, src, dst| {
+                vk::ImageMemoryBarrier::default()
+                    .image(image)
+                    .old_layout(old)
+                    .new_layout(new)
+                    .src_access_mask(src)
+                    .dst_access_mask(dst)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .subresource_range(range)
+            };
+            let pre = b(vk::ImageLayout::PRESENT_SRC_KHR, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::TRANSFER_READ);
+            d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[pre]);
+            let buf = self.buffer.as_ref().unwrap().0.buffer;
+            d.cmd_copy_image_to_buffer(
+                cmd,
+                image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                buf,
+                &[vk::BufferImageCopy::default()
+                    .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+                    .image_extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })],
+            );
+            let post = b(vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, vk::AccessFlags::TRANSFER_READ, vk::AccessFlags::empty());
+            d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[], &[], &[post]);
+        }
+        self.pending = Some((self.count, extent, format));
+    }
+
+    /// After the submit's fence: writes the pending copy.
+    pub fn write(&mut self, d: &ash::Device, fence: vk::Fence) {
+        let Some((n, e, format)) = self.pending.take() else { return };
+        let Some((b, _)) = self.buffer.as_ref() else { return };
+        unsafe {
+            if d.wait_for_fences(&[fence], true, u64::MAX).is_err() {
+                return;
+            }
+            let px = std::slice::from_raw_parts(b.ptr, (e.width * e.height * 4) as usize);
+            let bgr = matches!(format, vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB);
+            let mut out = format!("P6\n{} {}\n255\n", e.width, e.height).into_bytes();
+            for p in px.chunks_exact(4) {
+                if bgr {
+                    out.extend_from_slice(&[p[2], p[1], p[0]]);
+                } else {
+                    out.extend_from_slice(&p[..3]);
+                }
+            }
+            let path = self.dir.join(format!("window_{n:05}.ppm"));
+            match std::fs::write(&path, out) {
+                Ok(()) => tracing::info!("[overlay] wrote {}", path.display()),
+                Err(err) => tracing::warn!("[overlay] {}: {err}", path.display()),
+            }
+        }
+    }
+
+    pub fn destroy(mut self, d: &ash::Device) {
+        if let Some((b, _)) = self.buffer.take() {
+            unsafe {
+                d.unmap_memory(b.memory);
+                d.destroy_buffer(b.buffer, None);
+                d.free_memory(b.memory, None);
+            }
         }
     }
 }

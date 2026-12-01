@@ -446,6 +446,29 @@ pub fn with_draw<R>(width: u32, height: u32, f: impl FnOnce(&DrawList, &mut Atla
     })
 }
 
+/// CPU time per overlay frame, logged every 10 s: `[overlay] build +
+/// record: N frames, avg/max us, quads`.
+pub(crate) fn cost(what: &str, us: f64, quads: usize) {
+    struct Acc {
+        since: Option<Instant>,
+        n: u64,
+        sum: f64,
+        max: f64,
+        quads: usize,
+    }
+    static ACC: Mutex<Acc> = Mutex::new(Acc { since: None, n: 0, sum: 0.0, max: 0.0, quads: 0 });
+    let mut a = ACC.lock().unwrap();
+    let since = *a.since.get_or_insert_with(Instant::now);
+    a.n += 1;
+    a.sum += us;
+    a.max = a.max.max(us);
+    a.quads = a.quads.max(quads);
+    if since.elapsed().as_secs() >= 10 {
+        tracing::info!("[overlay] {what}: {} frames, {:.0} us average, {:.0} us max, up to {} quads", a.n, a.sum / a.n as f64, a.max, a.quads);
+        *a = Acc { since: Some(Instant::now()), n: 0, sum: 0.0, max: 0.0, quads: 0 };
+    }
+}
+
 /// The overlay over a copy of `frame` for `ITC_DUMP_FRAMES` (CPU raster);
 /// None when nothing is visible.
 pub fn composite_for_dump(frame: &Frame) -> Option<Frame> {
@@ -460,9 +483,11 @@ pub fn composite_for_dump(frame: &Frame) -> Option<Frame> {
         None => Frame { width: frame.width, height: frame.height, argb: frame.argb.clone() },
     };
     with(|o| {
+        let t0 = Instant::now();
         if !o.build(out.width, out.height) {
             return None;
         }
+        cost("build (frame dumps)", t0.elapsed().as_secs_f64() * 1e6, o.list.quads.len());
         raster::draw(&o.list, &o.atlas, &mut out.argb, out.width, out.height);
         Some(())
     })?;
