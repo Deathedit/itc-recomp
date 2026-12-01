@@ -137,3 +137,27 @@ Build: `cargo run --release -p itc-recomp -- config/itc.toml` once (generated/ i
 - Network stubs hit at boot (socket/bind/ioctlsocket/XNetGetTitleXnAddr/XNetXnAddrToMachineId): harmless.
 - To fix: NtSuspendThread on the calling thread (threads 12–14) is logged thousands of times and not
   honoured; implement self-suspend (block until NtResumeThread).
+
+## Shaders (crates/xenos, 2026-12-01)
+- `xenos::translate`: raw microcode → WGSL → naga 30.0.2 (validate) → SPIR-V 1.0, plus a post-pass that
+  merges WGSL texture/sampler pairs into the contract's combined image samplers (samplers are declared in
+  set 2 at the texture's binding and removed) and turns a VS output into the PointSize builtin.
+- Corpus (game/DATA/SHADERS, 78 containers): **78/78 translate and pass naga + spirv-val**
+  (`cargo test -p xenos --test corpus -- --nocapture`). 24 of them need loop/switch control flow
+  (loops over light constants, predicated jumps); the rest are flattened.
+- Opcodes the corpus uses: CF alloc cexec_p cexec_pc cjmp endloop exec exece loop nop; fetch vfetch,
+  tfetch2D, tfetchCube; 15 vector (add cndeq cndge cube dp3 dp4 mad max min mul setp_gt_push setp_ne_push
+  sge sgt sne); 27 scalar (adds adds_prev addsc0/1 exp frcs log maxas maxs muls muls_prev mulsc0/1 rcp
+  retain_prev rsq setp_eq/gt/inv/ne/pop sges sgts sqrt subsc0/1 truncs). Every opcode in XenosRecomp's
+  `shader_code.h` is translated; the structured fuzz test validates all of them.
+- PS bool/loop constants are numbered absolutely in the microcode (b208, i16): the shader indexes the
+  0x4900/0x4908 register blocks directly, no stage offset.
+- **Container microcode has unpatched vfetch fields** (format 0, stride 0, offset 0, constant 95 for
+  stream 0): D3D fills them from the vertex declaration when it binds the shader. The microcode the
+  runtime captures from IM_LOAD has the real ones; the corpus VS translate with a "vertex format 0" note.
+- Gaps / approximations (also reported per shader in `ShaderInfo::notes`): memexport (eA/eM) ignored;
+  VS kill-vertex (oPts.z) and edge flag ignored; interpolators always perspective (no flat/centroid
+  from SQ_INTERPOLATOR_CNTL) and no point-sprite coordinates in param_gen z/w; instruction-forced point
+  filtering emulated by snapping to level-0 texel centres; getCompTexLOD from derivatives (0 in VS,
+  cube); getWeights 0 for cube; getBCF 0; render-target format clamps (fixed16 ±32, 7e3) not applied;
+  call stack 4 deep; texture sign modes 2/3 in the shader only with `FLAG_TEXTURE_SIGNS`.
