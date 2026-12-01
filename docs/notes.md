@@ -219,3 +219,11 @@ Design and module list: `docs/plans/gpu-renderer.md`.
 45 s headless run, `ITC_DUMP_FRAMES=build/frames:90`: frame 90 = Ubisoft logo movie (purple tunnel),
 frame 720 = title screen ("PRESS START BUTTON", ESRB notice), frame 1170 = loading tips ("Wing Angle",
 NOW LOADING) before the attract race. 30.0 frames/s at the title with 144 draws/frame; 62 runtime tests pass.
+
+## Race check on main after renderer round 2 (2026-12-01)
+75 s headless run: race at a steady 30.0 frames/s with 1,850–2,400 draws/frame. Frames 1800/2100 show the
+night highway with cars (lit tail lights), buildings, street lights and the logo overlay. The whole image has a
+strong reddish-brown haze, low contrast: most likely the HDR/bloom composite through the 7e3 render target
+(format 3 drawn, resolved as format 12; 7e3 clamps not modelled) or the bloom/luminance chain (AdaptLuminancePS,
+AvgLum4x4*, Bloom1-4PS in DATA/SHADERS). Next renderer task: compare against real footage, check the 7e3 pack/
+unpack in resolves and the luminance adaptation inputs.

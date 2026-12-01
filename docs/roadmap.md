@@ -12,3 +12,4 @@ Plan: `docs/plans/abi.md` (contract), the approved plan's milestones:
 - [x] Renderer performance in 3D: GPU-written fences, non-blocking timeline submits, device-local resolve shadow, GPU untile (race 4.5 → 30 fps, 0 CPU waits per frame; `docs/plans/gpu-renderer.md`)
 - [ ] Renderer gaps: done: texture mips/3D/cube, formats (10_11_11, DXT3A/5A, CTX1, 4:2:2, signed), depth resolves, polygon offset, gamma RT (sRGB), _AS_ format aliasing, MSAA as 1x; left: real MSAA, cross-format EDRAM overlaps, gamma textures, 7e3 clamps, point sprites
 - [ ] Input (SDL3 gamepad → XamInputGetState), audio (XAudio/XMA via SDL3), saves
+- [ ] Race post-processing: reddish washed-out haze (7e3 HDR target / bloom / luminance adaptation) — compare with real footage
