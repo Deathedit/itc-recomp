@@ -1,0 +1,295 @@
+//! The renderer's Vulkan instance and device (no surface: the window owns
+//! presentation), memory helpers, and guest physical memory as a buffer.
+
+use anyhow::{Context, Result, anyhow};
+use ash::vk;
+use std::ffi::CStr;
+
+pub struct Gpu {
+    _entry: ash::Entry,
+    pub instance: ash::Instance,
+    pub physical: vk::PhysicalDevice,
+    pub device: ash::Device,
+    pub queue: vk::Queue,
+    pub family: u32,
+    pub limits: vk::PhysicalDeviceLimits,
+    pub name: String,
+    /// D24_UNORM_S8_UINT if supported, else D32_SFLOAT_S8_UINT.
+    pub d24s8: vk::Format,
+    memory: vk::PhysicalDeviceMemoryProperties,
+    host_memory: Option<(ash::ext::external_memory_host::Device, u64)>,
+}
+
+pub const PHYSICAL_SIZE: u64 = 512 << 20;
+
+impl Gpu {
+    pub fn new() -> Result<Gpu> {
+        unsafe {
+            let entry = ash::Entry::load().context("loading Vulkan")?;
+            let app = vk::ApplicationInfo::default()
+                .application_name(c"Import Tuner Challenge")
+                .engine_name(c"itc-runtime renderer")
+                .api_version(vk::make_api_version(0, 1, 3, 0));
+            let validation = std::env::var("ITC_VK_VALIDATION").is_ok_and(|v| v != "0");
+            let layers = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
+            let mut info = vk::InstanceCreateInfo::default().application_info(&app);
+            if validation {
+                info = info.enabled_layer_names(&layers);
+            }
+            let instance = entry.create_instance(&info, None).context("vkCreateInstance (renderer)")?;
+            let mut chosen = None;
+            for pd in instance.enumerate_physical_devices()? {
+                let props = instance.get_physical_device_properties(pd);
+                if props.api_version < vk::make_api_version(0, 1, 3, 0) {
+                    continue;
+                }
+                let families = instance.get_physical_device_queue_family_properties(pd);
+                let Some(f) = families.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)) else {
+                    continue;
+                };
+                let discrete = props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
+                if chosen.is_none() || discrete {
+                    chosen = Some((pd, f as u32, props));
+                }
+            }
+            let (physical, family, props) = chosen.ok_or_else(|| anyhow!("no Vulkan 1.3 device with a graphics queue"))?;
+            let name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
+            let exts = instance.enumerate_device_extension_properties(physical)?;
+            let has = |n: &CStr| exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == n);
+            let host_ext = has(ash::ext::external_memory_host::NAME) && std::env::var("ITC_NO_HOST_IMPORT").is_err();
+            let mut dev_exts = Vec::new();
+            if host_ext {
+                dev_exts.push(ash::ext::external_memory_host::NAME.as_ptr());
+            }
+            let supported = instance.get_physical_device_features(physical);
+            let features = vk::PhysicalDeviceFeatures::default()
+                .geometry_shader(supported.geometry_shader == vk::TRUE)
+                .sampler_anisotropy(supported.sampler_anisotropy == vk::TRUE)
+                .texture_compression_bc(supported.texture_compression_bc == vk::TRUE)
+                .independent_blend(supported.independent_blend == vk::TRUE)
+                .vertex_pipeline_stores_and_atomics(supported.vertex_pipeline_stores_and_atomics == vk::TRUE)
+                .fragment_stores_and_atomics(supported.fragment_stores_and_atomics == vk::TRUE);
+            if supported.geometry_shader != vk::TRUE {
+                tracing::warn!("[vk] no geometry shaders: rectangle lists will draw wrong");
+            }
+            let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
+            let priorities = [1.0f32];
+            let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
+            let device = instance
+                .create_device(
+                    physical,
+                    &vk::DeviceCreateInfo::default()
+                        .queue_create_infos(&queues)
+                        .enabled_extension_names(&dev_exts)
+                        .enabled_features(&features)
+                        .push_next(&mut f13),
+                    None,
+                )
+                .context("vkCreateDevice (renderer)")?;
+            let queue = device.get_device_queue(family, 0);
+            let memory = instance.get_physical_device_memory_properties(physical);
+            let fp = instance.get_physical_device_format_properties(physical, vk::Format::D24_UNORM_S8_UINT);
+            let d24s8 = if fp.optimal_tiling_features.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
+                vk::Format::D24_UNORM_S8_UINT
+            } else {
+                vk::Format::D32_SFLOAT_S8_UINT
+            };
+            let host_memory = if host_ext {
+                let mut hp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut hp);
+                instance.get_physical_device_properties2(physical, &mut p2);
+                let align = hp.min_imported_host_pointer_alignment;
+                Some((ash::ext::external_memory_host::Device::new(&instance, &device), align))
+            } else {
+                None
+            };
+            Ok(Gpu {
+                _entry: entry,
+                instance,
+                physical,
+                device,
+                queue,
+                family,
+                limits: props.limits,
+                name,
+                d24s8,
+                memory,
+                host_memory,
+            })
+        }
+    }
+
+    pub fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags, prefer: vk::MemoryPropertyFlags) -> Result<u32> {
+        let ok = |i: u32, f: vk::MemoryPropertyFlags| bits & (1 << i) != 0 && self.memory.memory_types[i as usize].property_flags.contains(f);
+        (0..self.memory.memory_type_count)
+            .find(|&i| ok(i, want | prefer))
+            .or_else(|| (0..self.memory.memory_type_count).find(|&i| ok(i, want)))
+            .ok_or_else(|| anyhow!("no Vulkan memory type {want:?}"))
+    }
+
+    /// A persistently mapped host-visible buffer.
+    pub fn host_buffer(&self, size: u64, usage: vk::BufferUsageFlags, cached: bool) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8)> {
+        unsafe {
+            let d = &self.device;
+            let buffer = d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None)?;
+            let req = d.get_buffer_memory_requirements(buffer);
+            let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let prefer = if cached { vk::MemoryPropertyFlags::HOST_CACHED } else { vk::MemoryPropertyFlags::empty() };
+            let memory = d.allocate_memory(
+                &vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(self.memory_type(req.memory_type_bits, want, prefer)?),
+                None,
+            )?;
+            d.bind_buffer_memory(buffer, memory, 0)?;
+            let ptr = d.map_memory(memory, 0, size, vk::MemoryMapFlags::empty())? as *mut u8;
+            Ok((buffer, memory, ptr))
+        }
+    }
+
+    /// Guest physical memory (host `GUEST_BASE + 0xA0000000`, 512 MiB) as a
+    /// storage buffer: imported if the driver takes the pointer, otherwise a
+    /// host-visible mirror (returned mapped).
+    pub fn physical_memory_buffer(&self) -> Result<(vk::Buffer, vk::DeviceMemory, bool, *mut u8)> {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        if let Some((ext, align)) = &self.host_memory {
+            let ptr = (abi::GUEST_BASE + 0xA000_0000) as *mut std::ffi::c_void;
+            match unsafe { self.import_host(ext, *align, ptr, usage) } {
+                Ok((b, m)) => return Ok((b, m, true, std::ptr::null_mut())),
+                Err(e) => tracing::warn!("[vk] importing guest physical memory failed ({e:#}); using a mirror"),
+            }
+        }
+        let (b, m, p) = self.host_buffer(PHYSICAL_SIZE, usage, false)?;
+        Ok((b, m, false, p))
+    }
+
+    unsafe fn import_host(
+        &self,
+        ext: &ash::ext::external_memory_host::Device,
+        align: u64,
+        ptr: *mut std::ffi::c_void,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<(vk::Buffer, vk::DeviceMemory)> {
+        unsafe {
+            if (ptr as u64) % align != 0 || PHYSICAL_SIZE % align != 0 {
+                return Err(anyhow!("alignment {align}"));
+            }
+            let ty = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
+            let mut props = vk::MemoryHostPointerPropertiesEXT::default();
+            let r = (ext.fp().get_memory_host_pointer_properties_ext)(self.device.handle(), ty, ptr, &mut props);
+            if r != vk::Result::SUCCESS {
+                return Err(anyhow!("vkGetMemoryHostPointerPropertiesEXT: {r}"));
+            }
+            let mut ext_info = vk::ExternalMemoryBufferCreateInfo::default().handle_types(ty);
+            let buffer = self.device.create_buffer(&vk::BufferCreateInfo::default().size(PHYSICAL_SIZE).usage(usage).push_next(&mut ext_info), None)?;
+            let req = self.device.get_buffer_memory_requirements(buffer);
+            let bits = props.memory_type_bits & req.memory_type_bits;
+            let index = self.memory_type(bits, vk::MemoryPropertyFlags::HOST_VISIBLE, vk::MemoryPropertyFlags::HOST_COHERENT)?;
+            let mut import = vk::ImportMemoryHostPointerInfoEXT::default().handle_type(ty).host_pointer(ptr);
+            let memory = match self
+                .device
+                .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(PHYSICAL_SIZE).memory_type_index(index).push_next(&mut import), None)
+            {
+                Ok(m) => m,
+                Err(e) => {
+                    self.device.destroy_buffer(buffer, None);
+                    return Err(anyhow!("vkAllocateMemory (import): {e}"));
+                }
+            };
+            self.device.bind_buffer_memory(buffer, memory, 0)?;
+            Ok((buffer, memory))
+        }
+    }
+
+    pub fn image(
+        &self,
+        ty: vk::ImageType,
+        format: vk::Format,
+        w: u32,
+        h: u32,
+        depth: u32,
+        layers: u32,
+        usage: vk::ImageUsageFlags,
+        view_type: vk::ImageViewType,
+    ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
+        unsafe {
+            let d = &self.device;
+            let flags = if view_type == vk::ImageViewType::CUBE { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() };
+            let image = d.create_image(
+                &vk::ImageCreateInfo::default()
+                    .flags(flags)
+                    .image_type(ty)
+                    .format(format)
+                    .extent(vk::Extent3D { width: w, height: h, depth })
+                    .mip_levels(1)
+                    .array_layers(layers)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(usage),
+                None,
+            )?;
+            let req = d.get_image_memory_requirements(image);
+            let memory = d.allocate_memory(
+                &vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(self.memory_type(
+                    req.memory_type_bits,
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                    vk::MemoryPropertyFlags::empty(),
+                )?),
+                None,
+            )?;
+            d.bind_image_memory(image, memory, 0)?;
+            let aspect = if matches!(format, vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT) {
+                vk::ImageAspectFlags::DEPTH
+            } else {
+                vk::ImageAspectFlags::COLOR
+            };
+            let view = d.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(view_type)
+                    .format(format)
+                    .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(layers)),
+                None,
+            )?;
+            Ok((image, memory, view))
+        }
+    }
+
+    /// A 2D image whose view covers `aspect` (depth+stencil for attachments).
+    pub fn image_aspect(
+        &self,
+        format: vk::Format,
+        w: u32,
+        h: u32,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+    ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
+        let (image, memory, view) = self.image(vk::ImageType::TYPE_2D, format, w, h, 1, 1, usage, vk::ImageViewType::TYPE_2D)?;
+        if aspect == vk::ImageAspectFlags::COLOR {
+            return Ok((image, memory, view));
+        }
+        unsafe {
+            self.device.destroy_image_view(view, None);
+            let view = self.device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1)),
+                None,
+            )?;
+            Ok((image, memory, view))
+        }
+    }
+
+    pub fn shader_module(&self, spirv: &[u32]) -> Result<vk::ShaderModule> {
+        unsafe { Ok(self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(spirv), None)?) }
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}

@@ -10,6 +10,7 @@ pub mod shader;
 pub mod texture;
 pub mod tiling;
 pub mod vd;
+pub mod vk;
 pub mod window;
 
 use crate::kernel::thread;
@@ -31,6 +32,9 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 static DRAWS: AtomicU64 = AtomicU64::new(0);
 static PACKETS: AtomicU64 = AtomicU64::new(0);
 static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
+
+/// The renderer's totals (logged at exit).
+static SUMMARY: Mutex<String> = Mutex::new(String::new());
 
 /// The newest front buffer (the window takes it) and its sequence number.
 static LATEST: Mutex<Option<(u64, Frame)>> = Mutex::new(None);
@@ -127,6 +131,14 @@ impl Host for GuestHost<'_> {
 
 fn command_processor(ctx: &mut PpcContext) {
     let mut cp = Cp::new();
+    if std::env::var("ITC_NO_RENDERER").is_ok() {
+        tracing::info!("[gpu] ITC_NO_RENDERER: draws are skipped");
+    } else {
+        match vk::create() {
+            Ok(r) => cp.backend = Some(r),
+            Err(e) => tracing::warn!("[gpu] no renderer, draws are skipped: {e:#}"),
+        }
+    }
     let mut read = 0u32;
     let mut last = Instant::now();
     let (mut last_frames, mut last_draws) = (0u64, 0u64);
@@ -139,6 +151,8 @@ fn command_processor(ctx: &mut PpcContext) {
         } else {
             let mut host = GuestHost { ctx: &mut *ctx };
             read = cp.execute_ring(&mut host, ring, dwords, read, write);
+            // The GPU has consumed what it read before D3D may reuse it.
+            cp.sync();
             cp.write_register(&mut host, reg::CP_RB_RPTR, read);
             let wb = RPTR_WRITEBACK.load(Ordering::Acquire);
             if wb != 0 {
@@ -151,7 +165,7 @@ fn command_processor(ctx: &mut PpcContext) {
             let s = last.elapsed().as_secs_f64();
             let f = frames();
             tracing::info!(
-                "[gpu] {:.1} frames/s, {} draws skipped/frame, {} packets, {} resolves, {} vblanks, {} interrupts",
+                "[gpu] {:.1} frames/s, {} draws/frame, {} packets, {} resolves, {} vblanks, {} interrupts",
                 (f - last_frames) as f64 / s,
                 if f > last_frames { (cp.draws - last_draws) / (f - last_frames) } else { 0 },
                 cp.packets,
@@ -162,6 +176,11 @@ fn command_processor(ctx: &mut PpcContext) {
             last = Instant::now();
             last_frames = f;
             last_draws = cp.draws;
+            if let Some(b) = cp.backend.as_ref() {
+                let line = b.summary();
+                tracing::info!("[gpu] renderer: {line}");
+                *SUMMARY.lock().unwrap() = line;
+            }
         }
     }
 }
@@ -224,6 +243,10 @@ pub fn log_totals() {
         VBLANKS.load(Ordering::Relaxed),
         INTERRUPTS.load(Ordering::Relaxed)
     );
+    let s = SUMMARY.lock().unwrap();
+    if !s.is_empty() {
+        tracing::info!("[gpu] renderer totals: {s}");
+    }
 }
 
 /// Colour bars over a grid, drawn into a tiled k_8_8_8_8 surface and shown

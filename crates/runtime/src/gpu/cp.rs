@@ -104,6 +104,10 @@ pub trait Backend {
     fn flush(&mut self);
     /// Called at each XE_SWAP after `flush` (per-frame summaries).
     fn end_frame(&mut self, _frame: u64) {}
+    /// Totals for the logs.
+    fn summary(&self) -> String {
+        String::new()
+    }
 }
 
 /// What the command processor needs from its surroundings.

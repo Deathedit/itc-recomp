@@ -18,6 +18,7 @@ path = "src/lib.rs"
 abi.workspace = true
 xex.workspace = true
 xenos.workspace = true
+naga = { version = "30", features = ["wgsl-in", "spv-out"] }
 anyhow.workspace = true
 guest = { package = "guest-index", path = "../../generated/guest-index" }
 tracing = "0.1"
