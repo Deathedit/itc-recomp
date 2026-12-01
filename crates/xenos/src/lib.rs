@@ -37,7 +37,21 @@ pub struct Options {
     /// attachment for it: masked or depth-only passes). Alpha test on oC0
     /// still applies. 0 = export every colour the shader writes.
     pub ps_dropped_outputs: u8,
+    /// VS: draw point sprites as quads without a geometry shader. The
+    /// renderer draws a triangle list whose vertex index is
+    /// `guest index << 2 | corner` (corner 0..3: x = bit 0, y = bit 1);
+    /// the shader runs on the guest index and moves the position to the
+    /// corner of a screen-aligned square (`SystemConstants::point_size_xy`,
+    /// or oPts.x clamped to `point_minmax`), and exports the corner (0 or 1
+    /// per axis) as the point coordinate at `POINT_COORD_LOCATION`.
+    pub vs_point_sprite: bool,
+    /// PS: read the point coordinate at `POINT_COORD_LOCATION` into
+    /// param_gen's z/w (with `vs_point_sprite` VS only; 0 otherwise).
+    pub ps_point_coord: bool,
 }
+
+/// VS output / PS input location of the point sprite coordinate (vec2).
+pub const POINT_COORD_LOCATION: u32 = 17;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextureDim {
@@ -160,6 +174,11 @@ pub struct SystemConstants {
     /// rgb max, alpha min, alpha max), e.g. 7e3 = (0, 31.875, 0, 1), 16-bit
     /// fixed = ±32. Use ±f32::MAX for no clamp.
     pub color_clamp: [[f32; 4]; 4],
+    /// Point sprites (`Options::vs_point_sprite`): the width and height in
+    /// pixels (PA_SU_POINT_SIZE), used unless the VS writes oPts.x > 0...
+    pub point_size_xy: [f32; 2],
+    /// ...which is clamped to (min, max) diameter (PA_SU_POINT_MINMAX).
+    pub point_minmax: [f32; 2],
 }
 
 /// Zero everywhere except the output transform: no exponent bias, no clamp.
@@ -176,6 +195,8 @@ impl Default for SystemConstants {
             _pad: [0.0; 2],
             color_exp_scale: [1.0; 4],
             color_clamp: [[-f32::MAX, f32::MAX, -f32::MAX, f32::MAX]; 4],
+            point_size_xy: [1.0; 2],
+            point_minmax: [0.0, f32::MAX],
         }
     }
 }
