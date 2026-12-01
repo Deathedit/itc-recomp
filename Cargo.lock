@@ -477,14 +477,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "guest-linktest"
-version = "0.1.0"
-dependencies = [
- "abi",
- "guest-index",
-]
-
-[[package]]
 name = "guest-stub"
 version = "0.1.0"
 dependencies = [
