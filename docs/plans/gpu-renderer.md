@@ -62,7 +62,7 @@ draws are counted and skipped and resolves fill their destination with the last 
   frame in driver blits), for the same storage format and MSAA at any base and pitch. The renderer's
   summary line counts copies, unconverted overlaps, checks and their CPU time (~0.2 ms a race frame). A different format or sample count would need a
   bit-level conversion: counted and logged once per pair. The title and race always clear or redraw such
-  reuses, so the copies (~10 per race frame) change nothing visible there. `ITC_NO_EDRAM_SYNC=1` turns it off.
+  reuses, so the copies (~3 per race frame) change nothing visible there. `ITC_NO_EDRAM_SYNC=1` turns it off.
   **Gamma:** 8_8_8_8_GAMMA draws through an `R8G8B8A8_SRGB` view of the RGBA8 image (`MUTABLE_FORMAT`),
   so blending happens in linear and the image holds gamma-encoded bits like EDRAM. That is the sRGB
   curve, not the Xenos piecewise-linear gamma ramp (close; an approximation). Neither title nor race

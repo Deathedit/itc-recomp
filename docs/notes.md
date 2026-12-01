@@ -282,7 +282,7 @@ unpack in resolves and the luminance adaptation inputs.
   surface. A GPU test compares 14 formats x tiled/linear x endian with the CPU resolve byte for byte.
 - EDRAM overlaps: when a pass or a resolve uses a target whose tiles another target wrote later, those
   tiles are copied in (same storage format and MSAA, any base and pitch; `edram.rs`). Different formats or
-  sample counts are counted and logged once per pair, not converted. In the attract race ~10 copies per
+  sample counts are counted and logged once per pair, not converted. In the attract race ~3 copies per
   frame (e.g. the 560-pitch 8888 pass over the front-buffer target), all redrawn by the game anyway; the
   title/race render the same with `ITC_NO_EDRAM_SYNC=1`.
 - Validation: `Undefined-Value-ShaderOutputNotConsumed` (a PS writing oC0 in a depth-only pass) is gone via
