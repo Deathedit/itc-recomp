@@ -44,9 +44,8 @@ pub struct TextureUse {
 
 #[derive(Clone, Debug, Default)]
 pub struct ShaderInfo {
-    /// Vertex fetch constant slots read by vfetch (fetch constant index =
-    /// slot*3 + sub-index in the 96 vertex fetch dwords pairs): as
-    /// `(fetch_constant_index 0..95)`, i.e. the 2-dword vertex fetch constant.
+    /// Vertex fetch constants read by vfetch, each 0..95 (`const_index * 3 +
+    /// const_index_sel`); vertex fetch constant v = fetch dwords 2v..2v+1.
     pub vertex_fetch_constants: Vec<u8>,
     pub textures: Vec<TextureUse>,
     /// PS: colour targets written (bit i = oC i). VS: 0.
