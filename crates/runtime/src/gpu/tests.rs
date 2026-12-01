@@ -172,7 +172,7 @@ fn draws_are_counted_and_resolves_fill_the_destination() {
             0,
             // A resolve: copy mode, clear colour enabled, tiled 8-in-32 destination.
             type0(reg::RB_MODECONTROL, 1),
-            4,
+            6,
             type0(reg::RB_COPY_CONTROL, 4),
             1 << 8,
             physical(dest),
@@ -193,7 +193,7 @@ fn draws_are_counted_and_resolves_fill_the_destination() {
     let mut cp = Cp::new();
     let mut h = TestHost::default();
     cp.execute_ring(&mut h, physical(r), 128, 0, n);
-    assert_eq!(cp.draws, 3);
+    assert_eq!(cp.draws, 3, "draws in any mode but copy");
     assert_eq!(cp.resolves, 1);
     let img = tiling::untile_32bpp(dest, w, hgt, w, true, 2);
     assert!(img.iter().all(|&p| p == 0xFF20_4060));

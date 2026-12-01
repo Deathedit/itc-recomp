@@ -17,6 +17,7 @@ path = "src/lib.rs"
 [dependencies]
 abi.workspace = true
 xex.workspace = true
+xenos.workspace = true
 anyhow.workspace = true
 guest = { package = "guest-index", path = "../../generated/guest-index" }
 tracing = "0.1"

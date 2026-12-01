@@ -1,9 +1,14 @@
 //! The PM4 command processor: the ring buffer and the indirect buffers it
 //! points at, as Xenia's CommandProcessor executes them (register indices
-//! and packet semantics from Xenia, src/xenia/gpu). Draws are counted and
-//! skipped; resolves clear or fill their destination on the CPU; XE_SWAP
-//! hands the front buffer to the host.
+//! and packet semantics from Xenia, src/xenia/gpu). Shaders are captured
+//! from IM_LOAD; draws and resolves go to a `Backend` (the Vulkan renderer)
+//! when there is one, otherwise draws are counted and skipped and resolves
+//! fill their destination on the CPU; XE_SWAP hands the front buffer to the
+//! host.
 
+use super::draw::{self, DrawPacket};
+use super::regs;
+use super::shader::ShaderState;
 use super::tiling;
 use crate::memory::{physical, physical_to_guest};
 use std::time::{Duration, Instant};
@@ -87,6 +92,20 @@ pub struct Frame {
     pub argb: Vec<u32>,
 }
 
+/// Where draws and resolves go (the renderer). All calls come from the
+/// command processor's thread, in command order.
+pub trait Backend {
+    /// A draw in colour/depth mode; whether it was drawn.
+    fn draw(&mut self, regs: &[u32], shaders: &ShaderState, packet: &DrawPacket) -> bool;
+    /// A resolve (copy mode); false lets the CPU fallback do it.
+    fn resolve(&mut self, regs: &[u32]) -> bool;
+    /// Waits until the GPU work so far is done and its memory writes are
+    /// visible (before fences the CPU can see, and swaps).
+    fn flush(&mut self);
+    /// Called at each XE_SWAP after `flush` (per-frame summaries).
+    fn end_frame(&mut self, _frame: u64) {}
+}
+
 /// What the command processor needs from its surroundings.
 pub trait Host {
     /// The graphics interrupt (source 1 for command buffers) on `cpu`.
@@ -110,6 +129,10 @@ pub struct Cp {
     pub draws_this_frame: u64,
     pub frames: u64,
     pub resolves: u64,
+    pub draws_drawn: u64,
+    pub shaders: ShaderState,
+    pub backend: Option<Box<dyn Backend>>,
+    draws_logged: u32,
     /// The colour EDRAM holds (no draws run: the last clear).
     edram_color: Option<u32>,
     unknown_logged: [bool; 128],
@@ -171,6 +194,10 @@ impl Cp {
             draws_this_frame: 0,
             frames: 0,
             resolves: 0,
+            draws_drawn: 0,
+            shaders: ShaderState::default(),
+            backend: None,
+            draws_logged: 0,
             edram_color: None,
             unknown_logged: [false; 128],
             wait_limit: None,
@@ -200,12 +227,20 @@ impl Cp {
             // Scratch registers are D3D's fences: enabled ones go to memory.
             let n = index - reg::SCRATCH_REG0;
             if self.regs[reg::SCRATCH_UMSK as usize] & (1 << n) != 0 {
+                self.sync();
                 let a = physical_to_guest(physical(self.regs[reg::SCRATCH_ADDR as usize] + n * 4));
                 unsafe { crate::memory::st32(a, value) };
             }
         }
         if index != reg::CP_RB_WPTR {
             host.mmio_write(index, value);
+        }
+    }
+
+    /// GPU work before this point done (a fence the CPU can see is next).
+    pub fn sync(&mut self) {
+        if let Some(b) = self.backend.as_mut() {
+            b.flush();
         }
     }
 
@@ -321,9 +356,11 @@ impl Cp {
             op::REG_TO_MEM => {
                 let (index, addr) = (r.read(), r.read());
                 r.skip(count - 2);
+                self.sync();
                 Self::store_mem(addr, self.regs[index as usize % REGISTER_COUNT]);
             }
             op::MEM_WRITE => {
+                self.sync();
                 let addr = r.read();
                 for i in 1..count {
                     let v = r.read();
@@ -335,6 +372,7 @@ impl Cp {
                 r.skip(count - 6);
                 let v = if info & 0x10 != 0 { Self::load_mem(poll) } else { self.regs[poll as usize % REGISTER_COUNT] };
                 if compare(info, v & mask, reference) {
+                    self.sync();
                     if info & 0x100 != 0 {
                         Self::store_mem(waddr, data);
                     } else {
@@ -351,6 +389,7 @@ impl Cp {
                 // A fence: the value (or the frame counter) once the work before is done.
                 let (initiator, addr, value) = (r.read(), r.read(), r.read());
                 r.skip(count - 3);
+                self.sync();
                 self.write_register(host, reg::VGT_EVENT_INITIATOR, initiator & 0x3F);
                 let v = if initiator >> 31 & 1 != 0 { (self.frames + host.vblanks()) as u32 } else { value };
                 Self::store_mem(addr, v);
@@ -388,6 +427,7 @@ impl Cp {
             op::INTERRUPT => {
                 let mask = r.read();
                 r.skip(count - 1);
+                self.sync();
                 for cpu in 0..6 {
                     if mask & (1 << cpu) != 0 {
                         host.interrupt(1, cpu);
@@ -401,13 +441,32 @@ impl Cp {
                 self.swap(host, front, width, height);
             }
             op::DRAW_INDX | op::DRAW_INDX_2 => {
-                r.skip(count);
-                if self.regs[reg::RB_MODECONTROL as usize] & 7 == 4 {
-                    self.resolve();
-                } else {
-                    self.draws += 1;
-                    self.draws_this_frame += 1;
+                let mut words: Vec<u32> = (0..count).map(|_| r.read()).collect();
+                if opcode == op::DRAW_INDX && !words.is_empty() {
+                    words.remove(0); // viz query
                 }
+                if words.is_empty() {
+                    return;
+                }
+                let initiator = words.remove(0);
+                self.write_register(host, regs::VGT_DRAW_INITIATOR, initiator);
+                let packet = draw::decode_packet(initiator, &words);
+                self.draw(packet);
+            }
+            op::IM_LOAD => {
+                let (addr_type, start_size) = (r.read(), r.read());
+                r.skip(count - 2);
+                let src = physical_to_guest(physical(addr_type & !3));
+                let size = start_size & 0xFFFF;
+                let words = (0..size).map(|i| unsafe { crate::memory::ld32(src + i * 4) }).collect();
+                self.shaders.load(addr_type & 3, words);
+            }
+            op::IM_LOAD_IMMEDIATE => {
+                let (ty, start_size) = (r.read(), r.read());
+                let size = (start_size & 0xFFFF).min(count.saturating_sub(2));
+                let words = (0..size).map(|_| r.read()).collect();
+                r.skip(count.saturating_sub(2 + size));
+                self.shaders.load(ty & 3, words);
             }
             op::SET_CONSTANT => {
                 let offset_type = r.read();
@@ -460,7 +519,7 @@ impl Cp {
                 self.bin_select = hi << 32 | r.read() as u64;
                 r.skip(count - 2);
             }
-            op::IM_LOAD | op::IM_LOAD_IMMEDIATE | op::ME_INIT | op::NOP | op::INVALIDATE_STATE | op::CONTEXT_UPDATE
+            op::ME_INIT | op::NOP | op::INVALIDATE_STATE | op::CONTEXT_UPDATE
             | op::WAIT_FOR_IDLE | op::WAIT_UNTIL_READ | op::WAIT_IB_PFD_COMPLETE | op::SET_SHADER_BASES
             | op::SET_BIN_BASE_OFFSET | op::SET_STATE | op::VIZ_QUERY | op::EVENT_WRITE_CFL
             | op::LOAD_CONSTANT_CONTEXT | op::IM_STORE | op::COND_EXEC | op::MEM_WRITE_CNTR | op::WAIT_REG_EQ
@@ -474,10 +533,103 @@ impl Cp {
         }
     }
 
-    /// A resolve (a draw in copy mode): EDRAM (whose only content is the
+    fn draw(&mut self, packet: DrawPacket) {
+        let mode = self.regs[reg::RB_MODECONTROL as usize] & 7;
+        self.log_draw(mode, &packet);
+        if mode == regs::edram_mode::COPY {
+            self.resolves += 1;
+            let handled = match self.backend.as_mut() {
+                Some(b) => b.resolve(&self.regs),
+                None => false,
+            };
+            if !handled {
+                self.resolve_cpu();
+            }
+            return;
+        }
+        self.draws += 1;
+        self.draws_this_frame += 1;
+        if mode != regs::edram_mode::COLOR_DEPTH && mode != regs::edram_mode::DEPTH {
+            return;
+        }
+        if let Some(b) = self.backend.as_mut() {
+            if b.draw(&self.regs, &self.shaders, &packet) {
+                self.draws_drawn += 1;
+            }
+        }
+    }
+
+    /// `ITC_LOG_DRAWS=N`: the state of the first N draws and resolves.
+    fn log_draw(&mut self, mode: u32, packet: &DrawPacket) {
+        static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let limit = *LIMIT.get_or_init(|| std::env::var("ITC_LOG_DRAWS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        if self.draws_logged >= limit {
+            return;
+        }
+        self.draws_logged += 1;
+        let g = |r: u32| self.regs[r as usize];
+        let fv = |r: u32| f32::from_bits(self.regs[r as usize]);
+        let (a, e, sz) = regs::vertex_fetch(&self.regs, 0);
+        let vf0: Vec<String> = if a != 0 {
+            let gaddr = physical_to_guest(physical(a));
+            (0..(sz / 4).min(16)).map(|i| format!("{:.3}", f32::from_bits(tiling::gpu_load(gaddr + i * 4, e)))).collect()
+        } else {
+            Vec::new()
+        };
+        tracing::info!(
+            "[gpu] draw-log {} frame {}: mode {mode} {:?} vs {:016x} ps {:016x} surface {:08X} color {:08X} {:08X} {:08X} {:08X} depth {:08X} \
+             win_off {:08X} win_sc {:08X}-{:08X} scr_sc {:08X}-{:08X} vport x {}*{} y {}*{} z {}*{} vte {:08X} sc_mode {:08X} vtx_cntl {:08X} \
+             blend {:08X} colorctl {:08X} mask {:08X} depthctl {:08X} stencil {:08X} prog {:08X} misc {:08X} \
+             copy {:08X} dest {:08X} pitch {:08X} info {:08X} clear {:08X}/{:08X} dclear {:08X} vf0 {a:08X} e{e} {sz}B [{}] c0 {:?} psc0 {:?} fetch0 {:08X?}",
+            self.draws_logged,
+            self.frames,
+            packet,
+            self.shaders.vs.as_ref().map_or(0, |m| m.hash),
+            self.shaders.ps.as_ref().map_or(0, |m| m.hash),
+            g(regs::RB_SURFACE_INFO),
+            g(regs::RB_COLOR_INFO),
+            g(regs::RB_COLOR1_INFO),
+            g(regs::RB_COLOR2_INFO),
+            g(regs::RB_COLOR3_INFO),
+            g(regs::RB_DEPTH_INFO),
+            g(regs::PA_SC_WINDOW_OFFSET),
+            g(regs::PA_SC_WINDOW_SCISSOR_TL),
+            g(regs::PA_SC_WINDOW_SCISSOR_BR),
+            g(regs::PA_SC_SCREEN_SCISSOR_TL),
+            g(regs::PA_SC_SCREEN_SCISSOR_BR),
+            fv(regs::PA_CL_VPORT_XSCALE),
+            fv(regs::PA_CL_VPORT_XOFFSET),
+            fv(regs::PA_CL_VPORT_YSCALE),
+            fv(regs::PA_CL_VPORT_YOFFSET),
+            fv(regs::PA_CL_VPORT_ZSCALE),
+            fv(regs::PA_CL_VPORT_ZOFFSET),
+            g(regs::PA_CL_VTE_CNTL),
+            g(regs::PA_SU_SC_MODE_CNTL),
+            g(regs::PA_SU_VTX_CNTL),
+            g(regs::RB_BLENDCONTROL0),
+            g(regs::RB_COLORCONTROL),
+            g(regs::RB_COLOR_MASK),
+            g(regs::RB_DEPTHCONTROL),
+            g(regs::RB_STENCILREFMASK),
+            g(regs::SQ_PROGRAM_CNTL),
+            g(regs::SQ_CONTEXT_MISC),
+            g(regs::RB_COPY_CONTROL),
+            g(regs::RB_COPY_DEST_BASE),
+            g(regs::RB_COPY_DEST_PITCH),
+            g(regs::RB_COPY_DEST_INFO),
+            g(regs::RB_COLOR_CLEAR),
+            g(regs::RB_COLOR_CLEAR_LO),
+            g(regs::RB_DEPTH_CLEAR),
+            vf0.join(" "),
+            [fv(0x4000), fv(0x4001), fv(0x4002), fv(0x4003)],
+            [fv(0x4400), fv(0x4401), fv(0x4402), fv(0x4403)],
+            &self.regs[0x4800..0x4806],
+        );
+    }
+
+    /// A resolve without a renderer: EDRAM (whose only content is the
     /// last clear) to the destination, then the clear if enabled.
-    fn resolve(&mut self) {
-        self.resolves += 1;
+    fn resolve_cpu(&mut self) {
         let control = self.regs[reg::RB_COPY_CONTROL as usize];
         let color_clear = control & (1 << 8) != 0;
         let command = (control >> 20) & 3;
@@ -527,6 +679,10 @@ impl Cp {
 
     fn swap(&mut self, host: &mut dyn Host, front: u32, width: u32, height: u32) {
         self.frames += 1;
+        if let Some(b) = self.backend.as_mut() {
+            b.flush();
+            b.end_frame(self.frames);
+        }
         let f = &self.regs[reg::TEXTURE_FETCH0 as usize..reg::TEXTURE_FETCH0 as usize + 6];
         let base = (f[1] >> 12) << 12;
         let base = if base != 0 { base } else { front };

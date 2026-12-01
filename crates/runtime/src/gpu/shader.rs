@@ -1,0 +1,147 @@
+//! Shader microcode captured from IM_LOAD / IM_LOAD_IMMEDIATE, keyed by a
+//! hash; `ITC_DUMP_SHADERS=dir` writes each unique one; the translation
+//! cache in front of `xenos::translate`.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+
+#[derive(Debug)]
+pub struct Microcode {
+    pub hash: u64,
+    pub stage: xenos::Stage,
+    /// Host-order dwords.
+    pub words: Vec<u32>,
+}
+
+/// FNV-1a 64 over the dwords (stable across runs: dump file names).
+pub fn hash_words(words: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for w in words {
+        for b in w.to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// The bound vertex and pixel shaders and every unique microcode seen.
+#[derive(Default)]
+pub struct ShaderState {
+    pub vs: Option<Arc<Microcode>>,
+    pub ps: Option<Arc<Microcode>>,
+    known: HashMap<(u64, bool), Arc<Microcode>>,
+    pub loads: u64,
+}
+
+fn dump_dir() -> Option<&'static PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let d = PathBuf::from(std::env::var_os("ITC_DUMP_SHADERS")?);
+        std::fs::create_dir_all(&d).ok()?;
+        Some(d)
+    })
+    .as_ref()
+}
+
+impl ShaderState {
+    /// A load for shader type `ty` (0 vertex, 1 pixel).
+    pub fn load(&mut self, ty: u32, words: Vec<u32>) {
+        self.loads += 1;
+        let pixel = ty & 3 == 1;
+        let hash = hash_words(&words);
+        let m = self
+            .known
+            .entry((hash, pixel))
+            .or_insert_with(|| {
+                let stage = if pixel { xenos::Stage::Pixel } else { xenos::Stage::Vertex };
+                if let Some(dir) = dump_dir() {
+                    let path = dir.join(format!("{}_{hash:016x}.bin", if pixel { "ps" } else { "vs" }));
+                    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    if let Err(e) = std::fs::write(&path, bytes) {
+                        tracing::warn!("[gpu] {}: {e}", path.display());
+                    }
+                }
+                tracing::debug!("[gpu] new {} shader {hash:016x}, {} dwords", if pixel { "pixel" } else { "vertex" }, words.len());
+                Arc::new(Microcode { hash, stage, words })
+            })
+            .clone();
+        if pixel {
+            self.ps = Some(m);
+        } else {
+            self.vs = Some(m);
+        }
+    }
+
+    pub fn unique(&self) -> usize {
+        self.known.len()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ShaderKey {
+    pub hash: u64,
+    pub stage: xenos::Stage,
+    pub opts: xenos::Options,
+}
+
+pub struct Compiled {
+    pub spirv: Vec<u32>,
+    pub info: xenos::ShaderInfo,
+}
+
+/// `xenos::translate` results; failures are logged once and remembered.
+#[derive(Default)]
+pub struct TranslationCache {
+    done: HashMap<ShaderKey, Option<Arc<Compiled>>>,
+    failed_logged: HashSet<u64>,
+    pub translated: u64,
+    pub failed: u64,
+}
+
+impl TranslationCache {
+    pub fn get(&mut self, m: &Microcode, opts: xenos::Options) -> Option<Arc<Compiled>> {
+        let key = ShaderKey { hash: m.hash, stage: m.stage, opts };
+        if let Some(r) = self.done.get(&key) {
+            return r.clone();
+        }
+        let r = match xenos::translate(&m.words, m.stage, &opts) {
+            Ok(t) => {
+                self.translated += 1;
+                if let Some(dir) = dump_dir() {
+                    let tag = if m.stage == xenos::Stage::Pixel { "ps" } else { "vs" };
+                    let _ = std::fs::write(dir.join(format!("{tag}_{:016x}.wgsl", m.hash)), &t.wgsl);
+                }
+                Some(Arc::new(Compiled { spirv: t.spirv, info: t.info }))
+            }
+            Err(e) => {
+                self.failed += 1;
+                if self.failed_logged.insert(m.hash) {
+                    tracing::warn!("[gpu] {:?} shader {:016x}: translation failed: {e:#}", m.stage, m.hash);
+                }
+                None
+            }
+        };
+        self.done.insert(key, r.clone());
+        r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_dedups_by_hash() {
+        let mut s = ShaderState::default();
+        s.load(0, vec![1, 2, 3]);
+        s.load(1, vec![1, 2, 3]);
+        s.load(0, vec![1, 2, 3]);
+        assert_eq!(s.unique(), 2);
+        assert_eq!(s.vs.as_ref().unwrap().stage, xenos::Stage::Vertex);
+        assert_eq!(s.ps.as_ref().unwrap().stage, xenos::Stage::Pixel);
+        assert_eq!(s.vs.as_ref().unwrap().hash, hash_words(&[1, 2, 3]));
+        assert_ne!(hash_words(&[1, 2, 3]), hash_words(&[1, 2, 4]));
+    }
+}

@@ -3,6 +3,11 @@
 //! interrupt, and swaps handed to the window.
 
 pub mod cp;
+pub mod draw;
+pub mod regs;
+pub mod resolve;
+pub mod shader;
+pub mod texture;
 pub mod tiling;
 pub mod vd;
 pub mod window;
