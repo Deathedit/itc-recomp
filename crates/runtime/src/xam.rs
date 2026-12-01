@@ -32,12 +32,17 @@ const HDD_DEVICE: u32 = 1;
 /// XOVERLAPPED: Error +0, Length +4, hEvent +0xC, ExtendedError +0x18. The
 /// result goes last, so a thread polling it reads the rest as written.
 pub fn complete_overlapped(ov: u32, result: u32, length: u32) -> u32 {
+    complete_overlapped_ex(ov, result, if result == 0 { 0 } else { 0x8007_0000 | (result & 0xFFFF) }, length)
+}
+
+/// complete_overlapped with its own extended error (an HRESULT).
+pub fn complete_overlapped_ex(ov: u32, result: u32, extended: u32, length: u32) -> u32 {
     if ov == 0 {
         return result;
     }
     unsafe {
         st32(ov + 4, length);
-        st32(ov + 0x18, if result == 0 { 0 } else { 0x8007_0000 | (result & 0xFFFF) });
+        st32(ov + 0x18, extended);
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         st32(ov, result);
     }
@@ -319,11 +324,19 @@ guest_import! {
         if returned != 0 {
             unsafe { st32(returned, n as u32) };
         }
-        let r = if n != 0 { ERROR_SUCCESS } else { ERROR_NO_MORE_FILES };
         if e.item_size == XCONTENT_DATA_SIZE {
             tracing::info!("[xam] XamEnumerate(content): {n} returned");
         }
-        if ov != 0 { complete_overlapped(ov, r, n as u32) } else { r }
+        // Nothing left: ERROR_NO_MORE_FILES, but an overlapped gets
+        // ERROR_FUNCTION_FAILED with HRESULT_FROM_WIN32(ERROR_NO_MORE_FILES)
+        // as its extended error (Xenia; ITC's storage manager checks
+        // XGetOverlappedResult for 0x65B, "no packages", at 820A4ABC).
+        match (n != 0, ov != 0) {
+            (true, true) => complete_overlapped(ov, ERROR_SUCCESS, n as u32),
+            (true, false) => ERROR_SUCCESS,
+            (false, true) => complete_overlapped_ex(ov, ERROR_FUNCTION_FAILED, 0x8007_0000 | ERROR_NO_MORE_FILES, 0),
+            (false, false) => ERROR_NO_MORE_FILES,
+        }
     }
 }
 
@@ -762,6 +775,20 @@ guest_import! { pub fn XGetVideoMode(mode: u32) { write_video_mode(mode) } }
 
 guest_import! {
     pub fn XMsgInProcessCall(app: u32, msg: u32, p1: u32, p2: u32) -> u32 {
+        // XMP (app 0xFA) 0x7001B, XMPGetPlaybackController(client,
+        // controller*, locked*): the title controls playback, not locked
+        // (the game's wrapper 82589408 passes the three words at p1).
+        if app == 0xFA && msg == 0x7_001B && p1 >= 0x10000 {
+            unsafe {
+                for ptr in [ld32(p1 + 4), ld32(p1 + 8)] {
+                    if ptr >= 0x10000 {
+                        st32(ptr, 0);
+                    }
+                }
+            }
+            tracing::info!("[xam] XMPGetPlaybackController: the title, unlocked");
+            return 0;
+        }
         tracing::info!("[xam] XMsgInProcessCall(app {app:#x}, message {msg:#x}, {p1:#x}, {p2:#x}): not implemented");
         0
     }

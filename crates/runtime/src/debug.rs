@@ -177,6 +177,132 @@ pub fn report_fault(f: &crate::platform::Fault) {
     crate::log::flush();
 }
 
+// ---- ITC_WATCH: indirect calls to chosen guest functions ----
+// ITC_WATCH=820A5BE8,820A5E68: each listed function's table slot gets a
+// trampoline that logs the call (r3-r8, lr, thread) and its result r3,
+// once per change of (r4, r5, result), with a running count. Only calls
+// through the table (vtables, function pointers) are seen, not direct `bl`.
+
+const MAX_WATCH: usize = 16;
+
+struct Watch {
+    addr: u32,
+    f: abi::GuestFn,
+    last: std::sync::Mutex<Option<(u64, u64, u64)>>,
+    count: std::sync::atomic::AtomicU64,
+}
+
+static WATCHES: [OnceLock<Watch>; MAX_WATCH] = [const { OnceLock::new() }; MAX_WATCH];
+
+unsafe extern "C-unwind" fn watch_trampoline<const N: usize>(ctx: &mut PpcContext) {
+    let w = WATCHES[N].get().expect("watch trampoline without a watch");
+    let args = [ctx.r[3], ctx.r[4], ctx.r[5], ctx.r[6], ctx.r[7], ctx.r[8]];
+    let lr = ctx.lr as u32;
+    unsafe { (w.f)(ctx) };
+    let n = w.count.fetch_add(1, Ordering::Relaxed) + 1;
+    let key = (args[1], args[2], ctx.r[3]);
+    let mut last = w.last.lock().unwrap();
+    if *last != Some(key) {
+        *last = Some(key);
+        tracing::info!(
+            "[watch] {} #{n} (thread {}, lr {}): r3={:08X} r4={:08X} r5={:08X} r6={:08X} r7={:08X} r8={:08X} -> {:08X}",
+            describe(w.addr),
+            thread::current_id(),
+            describe(lr),
+            args[0] as u32,
+            args[1] as u32,
+            args[2] as u32,
+            args[3] as u32,
+            args[4] as u32,
+            args[5] as u32,
+            ctx.r[3] as u32
+        );
+    }
+}
+
+macro_rules! watch_tramps {
+    ($($n:literal)*) => { [$(watch_trampoline::<$n> as abi::GuestFn),*] };
+}
+
+/// Installs ITC_WATCH's trampolines (after the function table is filled).
+pub fn install_watches() {
+    let Ok(list) = std::env::var("ITC_WATCH") else { return };
+    let tramps: [abi::GuestFn; MAX_WATCH] = watch_tramps!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+    let mut n = 0;
+    for a in list.split(',').filter_map(parse_hex) {
+        let Some(slot) = abi::table_slot(a) else { continue };
+        let Some(f) = (unsafe { *slot }) else {
+            tracing::warn!("[watch] {a:08X}: no guest function there");
+            continue;
+        };
+        if n == MAX_WATCH {
+            tracing::warn!("[watch] more than {MAX_WATCH} functions; {a:08X} left out");
+            break;
+        }
+        let _ = WATCHES[n].set(Watch { addr: a, f, last: std::sync::Mutex::new(None), count: Default::default() });
+        unsafe { *slot = Some(tramps[n]) };
+        tracing::info!("[watch] {}", describe(a));
+        n += 1;
+    }
+}
+
+// ---- ITC_SAMPLE: where a thread spends its time ----
+// ITC_SAMPLE=thread:from_frame[:samples]: from that presented frame, a host
+// thread reads the guest thread's (lr, r1) every 3 ms and walks its back
+// chain (racy, best effort), then logs how many samples each function
+// appeared in. Shows a game's per-frame call tree without hooks.
+
+pub fn start_sampler() {
+    let Ok(spec) = std::env::var("ITC_SAMPLE") else { return };
+    let v: Vec<u64> = spec.split(':').filter_map(|s| s.trim().parse().ok()).collect();
+    let (Some(&tid), Some(&from)) = (v.first(), v.get(1)) else { return };
+    let samples = v.get(2).copied().unwrap_or(2000) as usize;
+    let _ = std::thread::Builder::new().name("sampler".into()).spawn(move || {
+        while crate::gpu::frames() < from {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let Some(t) = thread::all_threads().into_iter().find(|t| t.id as u64 == tid) else {
+            tracing::warn!("[sample] no thread {tid}");
+            return;
+        };
+        let mut counts: std::collections::HashMap<u32, usize> = Default::default();
+        let mut leaves: std::collections::HashMap<u32, usize> = Default::default();
+        let mut taken = 0;
+        for _ in 0..samples {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            let ctx = t.ctx.load(Ordering::Acquire);
+            if ctx.is_null() {
+                continue;
+            }
+            let (lr, r1) = unsafe { (std::ptr::read_volatile(&(*ctx).lr), std::ptr::read_volatile(&(*ctx).r[1])) };
+            let chain = back_chain(lr as u32, r1 as u32, 40);
+            let mut seen = std::collections::HashSet::new();
+            for a in &chain {
+                let f = symbols().map.range(..=*a).next_back().map_or(*a, |(s, _)| *s);
+                if seen.insert(f) {
+                    *counts.entry(f).or_default() += 1;
+                }
+            }
+            if let Some(a) = chain.first() {
+                *leaves.entry(*a).or_default() += 1;
+            }
+            taken += 1;
+        }
+        let mut v: Vec<_> = counts.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        tracing::info!("[sample] thread {tid} from frame {from}: {taken} samples; functions by samples (inclusive):");
+        for (f, n) in v.iter().take(80) {
+            tracing::info!("[sample]   {n:5} {}", describe(*f));
+        }
+        let mut l: Vec<_> = leaves.into_iter().collect();
+        l.sort_by(|a, b| b.1.cmp(&a.1));
+        for (a, n) in l.iter().take(20) {
+            tracing::info!("[sample]   leaf lr {n:5} {}", describe(*a));
+        }
+        crate::log::flush();
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
