@@ -9,6 +9,9 @@
 //!   --user DIR             writable storage for cache:/hdd: (default ./user)
 //!   --symbols FILE         guest symbol names (default generated/symbols.tsv)
 //!   --quiet                only warnings on stderr
+//!   --autopress            press START / A on port 0 every 3 s (test runs past the title)
+//!   --record FILE          record port 0 (per presented frame) to FILE
+//!   --replay FILE          play FILE back on port 0
 
 use itc_runtime::kernel::thread;
 use itc_runtime::{debug, imports, loader, log, memory, platform, runtime};
@@ -27,6 +30,9 @@ struct Args {
     user: PathBuf,
     symbols: PathBuf,
     quiet: bool,
+    autopress: bool,
+    record: Option<PathBuf>,
+    replay: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -41,6 +47,9 @@ fn parse_args() -> Result<Args, String> {
         user: PathBuf::from("user"),
         symbols: PathBuf::from("generated/symbols.tsv"),
         quiet: false,
+        autopress: false,
+        record: None,
+        replay: None,
     };
     let mut it = std::env::args().skip(1);
     let mut positional = false;
@@ -56,6 +65,9 @@ fn parse_args() -> Result<Args, String> {
             "--user" => a.user = value("--user")?.into(),
             "--symbols" => a.symbols = value("--symbols")?.into(),
             "--quiet" => a.quiet = true,
+            "--autopress" => a.autopress = true,
+            "--record" => a.record = Some(value("--record")?.into()),
+            "--replay" => a.replay = Some(value("--replay")?.into()),
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             s if !positional => {
@@ -121,6 +133,13 @@ fn main() {
     thread::FATAL_PANICS.store(true, Ordering::Relaxed);
     if loaded.entry != guest::ENTRY_POINT {
         tracing::warn!("[loader] the XEX entry {:08X} isn't the guest crate's {:08X}", loaded.entry, guest::ENTRY_POINT);
+    }
+    itc_runtime::input::set_autopress(args.autopress);
+    if let Some(f) = &args.record {
+        itc_runtime::input::set_record_file(f);
+    }
+    if let Some(f) = &args.replay {
+        itc_runtime::input::set_replay_file(f);
     }
     itc_runtime::startup(&args.game, &args.user, args.headless);
 

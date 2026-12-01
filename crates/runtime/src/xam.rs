@@ -174,6 +174,9 @@ guest_import! {
             unsafe { st32(returned, n as u32) };
         }
         let r = if n != 0 { ERROR_SUCCESS } else { ERROR_NO_MORE_FILES };
+        if e.item_size == XCONTENT_DATA_SIZE {
+            tracing::info!("[xam] XamEnumerate(content): {n} returned");
+        }
         if ov != 0 { complete_overlapped(ov, r, n as u32) } else { r }
     }
 }
@@ -197,6 +200,13 @@ static MOUNTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn content_dir() -> std::path::PathBuf {
     crate::vfs::user_dir().join("content")
+}
+
+/// `<package folder>.name`: the package's display name.
+fn name_file(dir: &std::path::Path) -> std::path::PathBuf {
+    let mut s = dir.as_os_str().to_owned();
+    s.push(".name");
+    s.into()
 }
 
 fn content_file_name(data: u32) -> String {
@@ -229,6 +239,12 @@ guest_import! {
             unsafe { st32(license_ptr, 0) };
         }
         if r == ERROR_SUCCESS {
+            // The display name lives beside the folder (`<name>.name`, UTF-8)
+            // for the enumerator to hand back.
+            let display = memory::read_utf16(data + 8, 128).trim_end_matches('\0').to_string();
+            if !display.is_empty() && (!exists || mode == 2) {
+                let _ = std::fs::write(name_file(&dir), &display);
+            }
             crate::vfs::mount(&format!("{root_name}:"), &dir, false);
             MOUNTED.lock().unwrap().push(root_name.to_lowercase());
         }
@@ -240,6 +256,7 @@ guest_import! {
 guest_import! {
     pub fn XamContentClose(root: u32, ov: u32) -> u32 {
         let root_name = memory::read_cstr(root, 64);
+        tracing::info!("[xam] XamContentClose({root_name}:)");
         crate::vfs::unmount(&format!("{root_name}:"));
         MOUNTED.lock().unwrap().retain(|r| *r != root_name.to_lowercase());
         complete_overlapped(ov, ERROR_SUCCESS, 0)
@@ -250,6 +267,7 @@ guest_import! {
     pub fn XamContentDelete(user: u32, data: u32, ov: u32) -> u32 {
         let ty = unsafe { ld32(data + 4) };
         let dir = content_dir().join(format!("{ty:08X}")).join(content_file_name(data));
+        let _ = std::fs::remove_file(name_file(&dir));
         let r = if std::fs::remove_dir_all(dir).is_ok() { ERROR_SUCCESS } else { ERROR_FILE_NOT_FOUND };
         complete_overlapped(ov, r, 0)
     }
@@ -264,10 +282,11 @@ guest_import! {
         if let Ok(rd) = std::fs::read_dir(content_dir().join(format!("{ty:08X}"))) {
             for e in rd.flatten().filter(|e| e.path().is_dir()) {
                 let name = e.file_name().to_string_lossy().into_owned();
+                let display = std::fs::read_to_string(name_file(&e.path())).unwrap_or_else(|_| name.clone());
                 let mut d = vec![0u8; XCONTENT_DATA_SIZE as usize];
                 d[0..4].copy_from_slice(&HDD_DEVICE.to_be_bytes());
                 d[4..8].copy_from_slice(&ty.to_be_bytes());
-                for (i, c) in name.encode_utf16().take(127).enumerate() {
+                for (i, c) in display.encode_utf16().take(127).enumerate() {
                     d[8 + i * 2..10 + i * 2].copy_from_slice(&c.to_be_bytes());
                 }
                 for (i, b) in name.bytes().take(41).enumerate() {
@@ -276,6 +295,7 @@ guest_import! {
                 items.extend(d);
             }
         }
+        tracing::info!("[xam] XamContentCreateEnumerator(user {user}, device {device}, type {ty:#x}, flags {flags:#x}, {count} at a time): {} packages", items.len() / XCONTENT_DATA_SIZE as usize);
         if handle_ptr != 0 {
             unsafe { st32(handle_ptr, new_enumerator(XCONTENT_DATA_SIZE, items)) };
         }
@@ -286,6 +306,7 @@ guest_import! {
 guest_import! {
     /// XDEVICE_DATA: DeviceID, DeviceType, total bytes, free bytes, name.
     pub fn XamContentGetDeviceData(device: u32, data: u32) -> u32 {
+        tracing::debug!("[xam] XamContentGetDeviceData({device})");
         if device != HDD_DEVICE {
             return ERROR_DEVICE_NOT_CONNECTED;
         }
@@ -307,6 +328,7 @@ guest_import! { pub fn XamContentSetThumbnail(root: u32, data: u32, size: u32, o
 
 guest_import! {
     pub fn XamContentGetCreator(user: u32, data: u32, is_creator: u32, xuid: u32, ov: u32) -> u32 {
+        tracing::info!("[xam] XamContentGetCreator(\"{}\"): this user", content_file_name(data));
         unsafe {
             if is_creator != 0 {
                 st32(is_creator, 1);
@@ -322,15 +344,17 @@ guest_import! {
 // ---- system UI: closes at once ----
 
 guest_import! {
-    pub fn XamShowDeviceSelectorUI(user: u32, ty: u32, flags: u32, size_lo: u32, size_hi: u32, device_ptr: u32, ov: u32) -> u32 {
-        // The early XDK's argument list is unsure: the device pointer is
-        // the last one before the overlapped that looks like an address.
-        let ptr = if device_ptr >= 0x10000 { device_ptr } else if size_hi >= 0x10000 { size_hi } else { 0 };
-        if ptr != 0 {
-            unsafe { st32(ptr, HDD_DEVICE) };
+    /// (user, content type, content flags, bytes requested (u64, one
+    /// register), device id*, overlapped): the hard drive, chosen at once,
+    /// with XN_SYS_UI around it as the system UI does. (Checked against the
+    /// game's call: r7 and r8 are stack addresses, r9 is left over.)
+    pub fn XamShowDeviceSelectorUI(user: u32, ty: u32, flags: u32, bytes: u64, device_ptr: u32, ov: u32) -> u32 {
+        tracing::info!("[xam] XamShowDeviceSelectorUI(user {user}, type {ty}, flags {flags:#x}, {bytes} bytes, device* {device_ptr:#x}, ov {ov:#x}): the hard drive");
+        broadcast(XN_SYS_UI, 1);
+        if device_ptr != 0 {
+            unsafe { st32(device_ptr, HDD_DEVICE) };
         }
-        tracing::info!("[xam] XamShowDeviceSelectorUI(user {user}, type {ty}, flags {flags:#x}, {size_lo:#x}, {size_hi:#x}, {device_ptr:#x}, ov {ov:#x}): the hard drive");
-        let ov = if ov >= 0x10000 { ov } else if device_ptr >= 0x10000 && size_hi >= 0x10000 { device_ptr } else { 0 };
+        broadcast(XN_SYS_UI, 0);
         complete_overlapped(ov, ERROR_SUCCESS, 0)
     }
 }
@@ -354,7 +378,17 @@ guest_import! {
     }
 }
 
-guest_import! { pub fn XamShowSigninUI(panes: u32, flags: u32) -> u32 { ERROR_SUCCESS } }
+guest_import! {
+    /// The sign-in UI opens and closes at once with user 0 signed in, as
+    /// the notifications say (XN_SYS_UI around XN_SYS_SIGNINCHANGED).
+    pub fn XamShowSigninUI(panes: u32, flags: u32) -> u32 {
+        tracing::info!("[xam] XamShowSigninUI({panes}, {flags:#x}): user 0 is signed in");
+        broadcast(XN_SYS_UI, 1);
+        broadcast(XN_SYS_SIGNINCHANGED, 1);
+        broadcast(XN_SYS_UI, 0);
+        ERROR_SUCCESS
+    }
+}
 guest_import! { pub fn XamShowFriendsUI(user: u32) -> u32 { ERROR_SUCCESS } }
 guest_import! { pub fn XamShowPlayerReviewUI(user: u32, xuid: u64) -> u32 { ERROR_SUCCESS } }
 guest_import! { pub fn XamShowGamerCardUIForXUID(user: u32, xuid: u64) -> u32 { ERROR_SUCCESS } }
@@ -365,11 +399,51 @@ guest_import! {
     }
 }
 
-// ---- notifications: listeners that never have anything ----
+// ---- notifications ----
+// A listener is signaled while it has notifications queued. Its mask has a
+// bit per area (the id's top 7 bits: 0 system, 1 live, 2 friends, ...).
+
+pub const XN_SYS_UI: u32 = 0x0000_0009;
+pub const XN_SYS_SIGNINCHANGED: u32 = 0x0000_000A;
+pub const XN_SYS_STORAGEDEVICESCHANGED: u32 = 0x0000_000B;
 
 pub struct Listener {
     d: DObj,
     pub mask: u64,
+    /// (id, parameter), under the dispatcher lock's guard.
+    queue: Mutex<std::collections::VecDeque<(u32, u32)>>,
+}
+
+static LISTENERS: Mutex<Vec<std::sync::Weak<Listener>>> = Mutex::new(Vec::new());
+
+impl Listener {
+    fn wants(&self, id: u32) -> bool {
+        self.mask & (1u64 << (id >> 25)) != 0
+    }
+
+    fn push(&self, id: u32, param: u32) {
+        let mut g = dispatch::lock();
+        self.queue.lock().unwrap().push_back((id, param));
+        self.d.update(&mut g, |s| {
+            if let DState::Event { signaled, .. } = s {
+                *signaled = true
+            }
+        });
+    }
+}
+
+/// Queues a notification for every listener that wants it.
+pub fn broadcast(id: u32, param: u32) {
+    let mut n = 0;
+    let mut ls = LISTENERS.lock().unwrap();
+    ls.retain(|w| w.strong_count() > 0);
+    for l in ls.iter().filter_map(|w| w.upgrade()) {
+        if l.wants(id) {
+            l.push(id, param);
+            n += 1;
+        }
+    }
+    tracing::info!("[xam] notification {id:#x} ({param}) -> {n} listeners");
 }
 
 impl KObject for Listener {
@@ -385,34 +459,74 @@ impl KObject for Listener {
 }
 
 guest_import! {
+    /// A system listener starts with what XAM sends a title at boot: a UI
+    /// that opened and closed, and the sign-in state (user 0's bit).
     pub fn XamNotifyCreateListener(mask: u64, version: u32) -> u32 {
-        let h = objects::create_handle(Arc::new(Listener { d: DObj::event(true, false), mask }));
+        let l = Arc::new(Listener { d: DObj::event(true, false), mask, queue: Mutex::new(Default::default()) });
+        if mask & 1 != 0 {
+            l.push(XN_SYS_UI, 1);
+            l.push(XN_SYS_UI, 0);
+            l.push(XN_SYS_SIGNINCHANGED, 1);
+        }
+        LISTENERS.lock().unwrap().push(Arc::downgrade(&l));
+        let h = objects::create_handle(l);
         tracing::info!("[xam] notification listener {h:08X}, mask {mask:#x}");
         h
     }
 }
 
-guest_import! { pub fn XNotifyGetNext(handle: u32, match_id: u32, id_ptr: u32, param_ptr: u32) -> u32 { 0 } }
+guest_import! {
+    /// 1 with the next notification (only `match_id`'s when not 0).
+    pub fn XNotifyGetNext(handle: u32, match_id: u32, id_ptr: u32, param_ptr: u32) -> u32 {
+        let Some(l) = objects::get_as::<Listener>(handle) else { return 0 };
+        let mut g = dispatch::lock();
+        let mut q = l.queue.lock().unwrap();
+        let Some(i) = q.iter().position(|(id, _)| match_id == 0 || *id == match_id) else { return 0 };
+        let (id, param) = q.remove(i).unwrap();
+        let empty = q.is_empty();
+        drop(q);
+        if empty {
+            l.d.update(&mut g, |s| {
+                if let DState::Event { signaled, .. } = s {
+                    *signaled = false
+                }
+            });
+        }
+        drop(g);
+        unsafe {
+            if id_ptr != 0 {
+                st32(id_ptr, id);
+            }
+            if param_ptr != 0 {
+                st32(param_ptr, param);
+            }
+        }
+        tracing::debug!("[xam] XNotifyGetNext({handle:08X}) = {id:#x} ({param})");
+        1
+    }
+}
 
-// ---- input: an idle controller on port 0 ----
+// ---- input (crate::input): port 0 always connected, SDL gamepads on 0-3 ----
 
 guest_import! {
+    /// XINPUT_CAPABILITIES: Type, SubType, Flags (be16), the gamepad's
+    /// controls present (12 bytes), the motors (2 x be16).
     pub fn XamInputGetCapabilities(user: u32, flags: u32, caps: u32) -> u32 {
-        if user != 0 {
+        if !crate::input::connected(user) {
             return ERROR_DEVICE_NOT_CONNECTED;
         }
         memory::zero(caps, 0x14);
         unsafe {
-            st8(caps, 1); // gamepad
-            st8(caps + 1, 1);
+            st8(caps, 1); // XINPUT_DEVTYPE_GAMEPAD
+            st8(caps + 1, 1); // XINPUT_DEVSUBTYPE_GAMEPAD
             st16(caps + 4, 0xF3FF); // every button
             st8(caps + 6, 0xFF);
             st8(caps + 7, 0xFF);
             for i in 0..4 {
                 st16(caps + 8 + i * 2, 0xFFC0);
             }
-            st16(caps + 0x10, 0xFF);
-            st16(caps + 0x12, 0xFF);
+            st16(caps + 0x10, 0xFFFF);
+            st16(caps + 0x12, 0xFFFF);
         }
         ERROR_SUCCESS
     }
@@ -421,10 +535,7 @@ guest_import! {
 guest_import! {
     /// XINPUT_STATE: packet number, then the gamepad (buttons, triggers, sticks).
     pub fn XamInputGetState(user: u32, flags: u32, state: u32) -> u32 {
-        if user != 0 {
-            return ERROR_DEVICE_NOT_CONNECTED;
-        }
-        let pad = crate::input::state();
+        let Some(pad) = crate::input::port_state(user) else { return ERROR_DEVICE_NOT_CONNECTED };
         unsafe {
             st32(state, pad.packet);
             st16(state + 4, pad.buttons);
@@ -440,8 +551,17 @@ guest_import! {
 }
 
 guest_import! {
+    /// XINPUT_VIBRATION: left (low frequency) and right (high) motor speeds,
+    /// be16 each: SDL rumble on the port's gamepad.
     pub fn XamInputSetState(user: u32, flags: u32, vibration: u32) -> u32 {
-        if user == 0 { ERROR_SUCCESS } else { ERROR_DEVICE_NOT_CONNECTED }
+        if !crate::input::connected(user) {
+            return ERROR_DEVICE_NOT_CONNECTED;
+        }
+        if vibration != 0 {
+            let (l, r) = unsafe { (memory::ld16(vibration), memory::ld16(vibration + 2)) };
+            crate::input::set_vibration(user, l, r);
+        }
+        ERROR_SUCCESS
     }
 }
 
@@ -636,7 +756,14 @@ mod tests {
         assert_eq!(call(XamInputGetState, &[0, 0, b as u64]), 0);
         assert_eq!(call(XamInputGetState, &[1, 0, b as u64]), ERROR_DEVICE_NOT_CONNECTED as u64);
         let l = call(XamNotifyCreateListener, &[1, 0]);
+        assert_eq!(call(XNotifyGetNext, &[l, XN_SYS_SIGNINCHANGED as u64, b as u64, b as u64 + 4]), 1);
+        assert_eq!(unsafe { (ld32(b), ld32(b + 4)) }, (XN_SYS_SIGNINCHANGED, 1));
+        assert_eq!(call(XNotifyGetNext, &[l, 0, b as u64, b as u64 + 4]), 1);
+        assert_eq!(unsafe { (ld32(b), ld32(b + 4)) }, (XN_SYS_UI, 1));
+        assert_eq!(call(XNotifyGetNext, &[l, 0, b as u64, b as u64 + 4]), 1);
         assert_eq!(call(XNotifyGetNext, &[l, 0, b as u64, b as u64 + 4]), 0);
+        let live = call(XamNotifyCreateListener, &[2, 0]);
+        assert_eq!(call(XNotifyGetNext, &[live, 0, b as u64, b as u64 + 4]), 0);
         assert_eq!(call(XGetLanguage, &[]), 1);
         call(XGetVideoMode, &[b as u64]);
         assert_eq!(unsafe { ld32(b + 4) }, 720);
@@ -652,6 +779,9 @@ mod tests {
             st32(data + 4, 1);
         }
         memory::write_cstr(data + 0x108, "SaveGame01");
+        for (i, c) in "Quest 1".encode_utf16().enumerate() {
+            unsafe { st16(data + 8 + i as u32 * 2, c) };
+        }
         let root = crate::heap::alloc(16);
         memory::write_cstr(root, "save");
         let disp = crate::heap::alloc(4);
@@ -668,6 +798,7 @@ mod tests {
         assert_eq!(call(XamEnumerate, &[h as u64, 0, buf as u64, 4 * XCONTENT_DATA_SIZE as u64, n as u64, 0]), 0);
         assert_eq!(unsafe { ld32(n) }, 1);
         assert_eq!(content_file_name(buf), "SaveGame01");
+        assert_eq!(memory::read_utf16(buf + 8, 128).trim_end_matches('\0'), "Quest 1");
         assert_eq!(call(XamEnumerate, &[h as u64, 0, buf as u64, 4 * XCONTENT_DATA_SIZE as u64, n as u64, 0]), ERROR_NO_MORE_FILES as u64);
         // With an overlapped and an event.
         let ov = crate::heap::alloc(0x1C);

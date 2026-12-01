@@ -229,6 +229,11 @@ guest_import! {
         let Ok(t) = thread::spawn_guest(entry, r3, r4, stack_size, flags & CREATE_SUSPENDED != 0) else {
             return status::NO_MEMORY;
         };
+        // Bits 24-29: the hardware threads it may run on (XAudio makes one
+        // worker per hardware thread this way, created suspended).
+        if flags >> 24 & 0x3F != 0 {
+            thread::set_affinity(&t, flags >> 24 & 0x3F);
+        }
         if handle_ptr != 0 {
             unsafe { st32(handle_ptr, objects::create_handle(t.clone())) };
         }
@@ -297,7 +302,7 @@ guest_import! {
 
 guest_import! {
     pub fn KeSetAffinityThread(kthread: u32, affinity: u32, prev_ptr: u32) -> u32 {
-        let prev = thread_at(kthread).map_or(0x3F, |t| t.affinity.swap(affinity, Ordering::Relaxed));
+        let prev = thread_at(kthread).map_or(0x3F, |t| thread::set_affinity(&t, affinity));
         if prev_ptr != 0 {
             unsafe { st32(prev_ptr, prev) };
         }

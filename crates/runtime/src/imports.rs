@@ -30,6 +30,7 @@ fn all_lists() -> Vec<ImportList> {
         crate::kernel::file::IMPORTS,
         crate::xam::IMPORTS,
         crate::gpu::vd::IMPORTS,
+        crate::apu::IMPORTS,
     ]
 }
 

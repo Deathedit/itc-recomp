@@ -1,0 +1,10 @@
+[package]
+name = "xma"
+description = "XMA audio decoder: a Rust port of FFmpeg's WMA Pro / XMA frame decoder"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+# A port of FFmpeg (LGPL), so not the workspace's MIT: see NOTICE.
+license = "LGPL-2.1-or-later"
+
+[dependencies]
