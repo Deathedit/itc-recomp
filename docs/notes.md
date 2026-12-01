@@ -112,3 +112,28 @@ emission ~230 ms; output is deterministic and files are written only when their 
 - For the runtime: C++ EH (RtlUnwind is imported) is not handled by the recompiler; candidates to hook are
   the context restore at ~0x825B8A00 (ends `mtlr r3 ... blr`) and the funclet caller 0x825A6EF4
   (`mtctr r4; mr r12,r5; bctr`).
+
+## Integration (2026-12-01)
+Runtime linked against `generated/guest-index` (47 shards + guest-big, release build 38 s incl. runtime).
+Build: `cargo run --release -p itc-recomp -- config/itc.toml` once (generated/ is git-ignored), then
+`cargo build --release -p itc-runtime`; run `target/release/itc game [--headless] [--seconds N]`.
+
+- **I1** reached: CRT init and main run; 14 guest threads (worker pool started at 825BA558 → 8258DE50,
+  GPU thread 822B69A8, 8245BE08/8245BED0, movie decoder threads 824908A0/824908D0/82490900).
+- **I2** reached: VdInitializeEngines → VdSetGraphicsInterruptCallback(8229DEA0, 40021B00) →
+  VdSetSystemCommandBufferGpuIdentifierAddress → VdInitializeRingBuffer (ring at physical 0, 2^13
+  dwords... logged 64 KiB) → VdEnableRingBufferRPtrWriteBack(0011203C, block 2^7) → VdQueryVideoMode →
+  VdRetrainEDRAM → VdIsHSIOTrainingSucceeded. Front buffers: two 0x398000 physical allocations,
+  A0114000 / A04AC000.
+- **I3** reached: XE_SWAP at a steady **30 frames/s**, alternating 00114000 / 004AC000 (1280x720);
+  ~25 resolves/frame, 1 draw/frame (the movie quad).
+- **I4**: frames go through the window path (SDL3 + ash on the RTX 5080, B8G8R8A8 swapchain). Content is
+  black: every resolve has RB_COPY_CONTROL = 0 (plain copy, no colour clear), so this game/XDK clears
+  EDRAM with a **clear quad draw** (D3D Clear), not resolve-with-clear. All visible content therefore
+  needs the draw path (Xenos shaders → SPIR-V), the next milestone. `ITC_DUMP_FRAMES=dir[:every]` writes
+  presented frames as PPM for checking.
+- Boot file order: DEBFONT.XPR, txr_xact.xgs, BUILD.TOC/BUILD_CRS.TOC/.DAT, SB_SYSTEM_SE.XWB/.XSB,
+  TXR\MOVIE\UBI_LOGO.wmv (the startup movie, WMV via XMEDIA, decoded on the guest CPU).
+- Network stubs hit at boot (socket/bind/ioctlsocket/XNetGetTitleXnAddr/XNetXnAddrToMachineId): harmless.
+- To fix: NtSuspendThread on the calling thread (threads 12–14) is logged thousands of times and not
+  honoured; implement self-suspend (block until NtResumeThread).

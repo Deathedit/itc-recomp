@@ -41,7 +41,36 @@ pub fn mmio_write(index: u32, v: u32) {
 /// Publishes a frame for the window.
 pub fn present(frame: Frame) {
     let n = FRAMES.fetch_add(1, Ordering::AcqRel) + 1;
+    dump_frame(n, &frame);
     *LATEST.lock().unwrap() = Some((n, frame));
+}
+
+/// `ITC_DUMP_FRAMES=dir[:every]`: writes every Nth presented frame (default
+/// 30) as `dir/frame_NNNNN.ppm`, for checking output without a desktop capture.
+fn dump_frame(n: u64, frame: &Frame) {
+    static CFG: std::sync::OnceLock<Option<(std::path::PathBuf, u64)>> = std::sync::OnceLock::new();
+    let cfg = CFG.get_or_init(|| {
+        let v = std::env::var("ITC_DUMP_FRAMES").ok()?;
+        let (dir, every) = match v.rsplit_once(':') {
+            Some((d, e)) if e.parse::<u64>().is_ok() => (d.to_string(), e.parse().unwrap()),
+            _ => (v, 30),
+        };
+        std::fs::create_dir_all(&dir).ok()?;
+        Some((dir.into(), every.max(1)))
+    });
+    let Some((dir, every)) = cfg else { return };
+    if n % every != 0 {
+        return;
+    }
+    let mut out = format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
+    for &p in &frame.argb {
+        out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+    }
+    let path = dir.join(format!("frame_{n:05}.ppm"));
+    match std::fs::write(&path, out) {
+        Ok(()) => tracing::info!("[gpu] wrote {}", path.display()),
+        Err(e) => tracing::warn!("[gpu] {}: {e}", path.display()),
+    }
 }
 
 /// The newest frame if it's newer than `seen`.

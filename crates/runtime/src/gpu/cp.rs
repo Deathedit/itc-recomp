@@ -483,6 +483,18 @@ impl Cp {
         let command = (control >> 20) & 3;
         let clear = self.regs[reg::RB_COLOR_CLEAR as usize];
         let content = self.edram_color.or(color_clear.then_some(clear));
+        if self.resolves <= 60 {
+            tracing::info!(
+                "[gpu] resolve {} frame {}: copy_control {control:08X} dest {:08X} pitch {:08X} info {:08X} clear {clear:08X} depth_clear {:08X} mode_control {:08X}",
+                self.resolves,
+                self.frames,
+                self.regs[reg::RB_COPY_DEST_BASE as usize],
+                self.regs[reg::RB_COPY_DEST_PITCH as usize],
+                self.regs[reg::RB_COPY_DEST_INFO as usize],
+                self.regs[0x2320],
+                self.regs[0x2208],
+            );
+        }
         if command != 3 {
             if let Some(color) = content {
                 let base = self.regs[reg::RB_COPY_DEST_BASE as usize];
@@ -506,6 +518,9 @@ impl Cp {
             }
         }
         if color_clear {
+            if self.edram_color != Some(clear) && self.resolves < 100_000 {
+                tracing::info!("[gpu] EDRAM colour clear {clear:08X} (resolve {})", self.resolves);
+            }
             self.edram_color = Some(clear);
         }
     }

@@ -18,7 +18,7 @@ path = "src/lib.rs"
 abi.workspace = true
 xex.workspace = true
 anyhow.workspace = true
-guest = { package = "guest-stub", path = "../../generated/guest-stub" }
+guest = { package = "guest-index", path = "../../generated/guest-index" }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "registry"] }
 sdl3 = { version = "0.17", features = ["ash"] }
