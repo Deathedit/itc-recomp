@@ -199,7 +199,7 @@ fn to_float24(f: f32) -> u32 {
     let e = ((bits >> 23u) & 0xFFu) - 112u;
     return (e << 20u) | ((bits >> 3u) & 0xFFFFFu);
 }
-
+UNORM24
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= p.size.x || id.y >= p.size.y) { return; }
@@ -208,7 +208,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let s = textureLoad(stencil_image, at, 0).x & 0xFFu;
 
     var v: u32;
-    if (p.format != 0u) { v = to_float24(d); } else { v = u32(clamp(d, 0.0, 1.0) * 16777215.0 + 0.5); }
+    if (p.format != 0u) { v = to_float24(d); } else { v = to_unorm24(d); }
     let word_value = (v << 8u) | s;
     let x = i32(p.dst.x + id.x);
     let y = i32(p.dst.y + id.y);
@@ -222,8 +222,28 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
+/// 24-bit unorm depth: round(d x (2^24 - 1)) computed exactly (d x 2^24 is
+/// exact; `d * 16777215.0 + 0.5` is off by one for a quarter of the values),
+/// and its inverse (the nearest float to v / (2^24 - 1), which a D24 target
+/// stores back as v). Checked for every value by `edram::tests`.
+const UNORM24: &str = r#"
+fn to_unorm24(d: f32) -> u32 {
+    let c = clamp(d, 0.0, 1.0);
+    let s = c * 16777216.0;
+    let i = floor(s);
+    let t = (s - i) - c;
+    var v = u32(i);
+    if (t >= 0.5) { v = v + 1u; } else if (t < -0.5) { v = v - 1u; }
+    return min(v, 0xFFFFFFu);
+}
+fn from_unorm24(v: u32) -> f32 {
+    let a = f32(v) * 5.9604644775390625e-8;
+    return a + a * 5.9604644775390625e-8;
+}
+"#;
+
 pub fn resolve_depth_cs() -> Result<Vec<u32>> {
-    compile(RESOLVE_DEPTH_CS)
+    compile(&RESOLVE_DEPTH_CS.replace("UNORM24", UNORM24))
 }
 
 /// The colour resolve reading a multisampled render target: the average of
@@ -251,6 +271,7 @@ pub fn resolve_ms_cs() -> Result<Vec<u32>> {
 /// lowest in `p.samples`; depth isn't averaged).
 pub fn resolve_depth_ms_cs() -> Result<Vec<u32>> {
     let src = RESOLVE_DEPTH_CS
+        .replace("UNORM24", UNORM24)
         .replace("var depth_image: texture_depth_2d;", "var depth_image: texture_depth_multisampled_2d;")
         .replace("var stencil_image: texture_2d<u32>;", "var stencil_image: texture_multisampled_2d<u32>;")
         .replace("textureLoad(depth_image, at, 0)", "textureLoad(depth_image, at, i32(firstTrailingBit(p.samples | 0x10u)))")
@@ -543,13 +564,13 @@ fn fs_depth(@builtin(position) pos: vec4<f32>, @builtin(sample_index) si: u32) -
     let v = fetch(pos, si).x;
     if (p.mode != 0u && ((v >> (p.mode - 1u)) & 1u) == 0u) { discard; }
     if ((p.format & 1u) != 0u) { return from_float24(v >> 8u); }
-    return f32(v >> 8u) / 16777215.0;
+    return from_unorm24(v >> 8u);
 }
 "#;
 
 /// The store shader for a colour or depth source, single or multisampled.
 pub fn edram_store_cs(depth: bool, ms: bool) -> Result<Vec<u32>> {
-    let mut src = format!("{EDRAM_COMMON}{EDRAM_STORE_CS}");
+    let mut src = format!("{EDRAM_COMMON}{UNORM24}{EDRAM_STORE_CS}");
     if depth {
         src = src
             .replace(
@@ -561,7 +582,7 @@ pub fn edram_store_cs(depth: bool, ms: bool) -> Result<Vec<u32>> {
                 r#"    let d = textureLoad(src, at, 0);
     let s = textureLoad(src_stencil, at, 0).x & 0xFFu;
     var v: u32;
-    if ((p.format & 1u) != 0u) { v = to_float24(d); } else { v = u32(clamp(d, 0.0, 1.0) * 16777215.0 + 0.5); }
+    if ((p.format & 1u) != 0u) { v = to_float24(d); } else { v = to_unorm24(d); }
     return vec2<u32>((v << 8u) | s, 0u);"#,
             );
     }
@@ -577,7 +598,7 @@ pub fn edram_store_cs(depth: bool, ms: bool) -> Result<Vec<u32>> {
 
 /// The load shaders (entry points `vs`, `fs_color`, `fs_depth`).
 pub fn edram_load() -> Result<Vec<u32>> {
-    compile(&format!("{EDRAM_COMMON}{EDRAM_LOAD}"))
+    compile(&format!("{EDRAM_COMMON}{UNORM24}{EDRAM_LOAD}"))
 }
 
 /// WGSL → SPIR-V (no coordinate-space adjustment: the renderer's

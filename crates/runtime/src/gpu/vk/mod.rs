@@ -406,6 +406,10 @@ pub struct Renderer {
     /// Render targets with their EDRAM sample count (`ITC_MSAA`, on by
     /// default with the compute resolve); off: every target is 1x.
     msaa: bool,
+    /// EDRAM transfers across formats and sample counts (None: overlaps
+    /// of different formats are only counted).
+    transfer: Option<edram::Transfer>,
+    overlaps_converted: u64,
 }
 
 // The raw pointers are mappings owned by the renderer, used on its thread only.
@@ -827,6 +831,11 @@ impl Renderer {
                 None
             };
             let msaa = msaa_supported(&gpu, resolve_cs.is_some());
+            let transfer = if gpu.sample_rate_shading() && std::env::var("ITC_NO_EDRAM_TRANSFER").is_err() {
+                edram::Transfer::new(&gpu).map_err(|e| tracing::warn!("[vk] EDRAM transfers unavailable: {e:#}")).ok()
+            } else {
+                None
+            };
             tracing::info!(
                 "[vk] renderer on {}: resolves {}; guest physical memory {}; MSAA {}",
                 gpu.name,
@@ -899,6 +908,8 @@ impl Renderer {
                 overlap_pairs: HashMap::new(),
                 prims: [[0; 2]; 32],
                 msaa,
+                transfer,
+                overlaps_converted: 0,
                 gpu,
             })
         }
@@ -1399,7 +1410,9 @@ impl Renderer {
         if let Some(s) = self.samplers.get(&key) {
             return Ok(*s);
         }
-        let filter = |f: u32| if f == 1 { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+        let filter = |f: u32| {
+            if f == 1 { vk::Filter::LINEAR } else { vk::Filter::NEAREST }
+        };
         // Mip filter 2 is "base map": level mip_min only.
         let min_lod = key.mip_min as f32;
         let max_lod = if key.mip == 2 { min_lod + 0.25 } else { (key.mip_max as f32).max(min_lod) };
@@ -1544,7 +1557,9 @@ impl Renderer {
             }
         }
         let sampler = self.sampler(&t)?;
-        let Some(tex) = self.textures.get_mut(&key) else { return Ok(None) };
+        let Some(tex) = self.textures.get_mut(&key) else {
+            return Ok(None);
+        };
         let view = match tex.views.get(&t.swizzle) {
             Some(v) => *v,
             None => {
@@ -2156,7 +2171,9 @@ impl Renderer {
     }
 
     fn try_resolve(&mut self, regs: &[u32]) -> Result<bool> {
-        let Some(r) = resolve::decode(regs) else { return Ok(false) };
+        let Some(r) = resolve::decode(regs) else {
+            return Ok(false);
+        };
         let surface = SurfaceInfo::decode(regs[regs::RB_SURFACE_INFO as usize]);
         let src_key = if r.control.src_select >= 4 {
             let di = DepthInfo::decode(regs[regs::RB_DEPTH_INFO as usize]);
@@ -2535,7 +2552,7 @@ impl Renderer {
     pub fn stats_line(&self) -> String {
         let s = self.stats;
         format!(
-            "{} drawn, {} skipped for shaders, {} skipped otherwise, {} no-op, {} resolves, {} pipelines, {} texture uploads, {} submits; {} shaders translated, {} failed; EDRAM overlaps: {} copied, {} not converted ({} checks, {} ms)",
+            "{} drawn, {} skipped for shaders, {} skipped otherwise, {} no-op, {} resolves, {} pipelines, {} texture uploads, {} submits; {} shaders translated, {} failed; EDRAM overlaps: {} copied, {} converted, {} not converted ({} checks, {} ms)",
             s.drawn,
             s.skipped_shader,
             s.skipped_other,
@@ -2547,6 +2564,7 @@ impl Renderer {
             self.translations.translated,
             self.translations.failed,
             self.overlaps_copied,
+            self.overlaps_converted,
             self.overlaps_unconverted,
             self.sync_calls,
             self.sync_ns / 1_000_000
@@ -2590,6 +2608,9 @@ impl Drop for Renderer {
                 d.destroy_descriptor_set_layout(c.untile_set_layout, None);
                 d.destroy_buffer(c.scratch, None);
                 d.free_memory(c.scratch_memory, None);
+            }
+            if let Some(mut t) = self.transfer.take() {
+                t.destroy(d);
             }
             for (_, rt) in self.rts.drain() {
                 for v in [rt.view, rt.srgb_view, rt.depth_view, rt.stencil_view] {
@@ -2663,8 +2684,8 @@ mod tests {
 
     /// The compute resolve against the CPU one (`resolve::write_rect`), for
     /// 8/16/32/64 bpp formats, tiled and linear, with a rectangle that starts
-    /// and ends inside words: texels outside it keep their bytes. Skipped
-    /// without a Vulkan device.
+    /// and ends inside words: texels outside it keep their bytes; from 1x,
+    /// 2x and 4x sources (averaged samples). Skipped without a Vulkan device.
     #[test]
     fn gpu_resolves_match_the_cpu() {
         use super::texture::fmt;
@@ -2689,14 +2710,8 @@ mod tests {
         regs[regs::SHADER_CONSTANT_FETCH_00_0 as usize] = physical(verts) | 3;
         regs[regs::SHADER_CONSTANT_FETCH_00_0 as usize + 1] = 6 << 2 | 2;
         regs[regs::PA_SU_VTX_CNTL as usize] = 4;
-        regs[regs::RB_SURFACE_INFO as usize] = 64;
         regs[regs::RB_COLOR_INFO as usize] = 0; // k_8_8_8_8 at tile 0
-        // Fill the target: a null copy with a colour clear.
         let clear = 0x80F0_4020u32;
-        regs[regs::RB_COPY_CONTROL as usize] = 3 << 20 | 1 << 8;
-        regs[regs::RB_COLOR_CLEAR as usize] = clear;
-        rect(0.0, 0.0, 64.0, 32.0);
-        assert!(r.resolve(&regs));
         let rgba = [0, 1, 2, 3].map(|i| ((clear >> (8 * i)) & 0xFF) as f32 / 255.0);
         let size = 64 * 32 * 8;
         let (dest, expect) = (heap::physical().alloc(size, 0x1000), heap::physical().alloc(size, 0x1000));
@@ -2716,34 +2731,189 @@ mod tests {
             fmt::K_16_16_16_16,
             fmt::K_16_16_16_16_FLOAT,
         ];
-        for format in formats {
-            for (linear, endian, swap) in [(false, 2u32, false), (true, 1, true), (false, 3, true)] {
-                for i in 0..size {
-                    let b = (i * 7 + format) as u8;
-                    unsafe {
-                        crate::memory::slice_mut(dest, size as usize)[i as usize] = b;
-                        crate::memory::slice_mut(expect, size as usize)[i as usize] = b;
+        // 1x, 2x (both samples) and 4x (all four) sources.
+        for (msaa, select) in [(0, 0), (1, 4), (2, 6)] {
+            // Fill the target: a null copy with a colour clear.
+            regs[regs::RB_SURFACE_INFO as usize] = 64 | msaa << 16;
+            regs[regs::RB_COPY_CONTROL as usize] = 3 << 20 | 1 << 8;
+            regs[regs::RB_COLOR_CLEAR as usize] = clear;
+            rect(0.0, 0.0, 64.0, 32.0);
+            assert!(r.resolve(&regs));
+            for format in formats {
+                for (linear, endian, swap) in [(false, 2u32, false), (true, 1, true), (false, 3, true)] {
+                    for i in 0..size {
+                        let b = (i * 7 + format) as u8;
+                        unsafe {
+                            crate::memory::slice_mut(dest, size as usize)[i as usize] = b;
+                            crate::memory::slice_mut(expect, size as usize)[i as usize] = b;
+                        }
                     }
+                    regs[regs::RB_COPY_CONTROL as usize] = 1 << 20 | select << 4;
+                    regs[regs::RB_COPY_DEST_PITCH as usize] = 32 << 16 | 64;
+                    regs[regs::RB_COPY_DEST_INFO as usize] = (swap as u32) << 24 | format << 7 | (linear as u32) << 3 | endian;
+                    rect(3.0, 1.0, 41.0, 22.0);
+                    regs[regs::RB_COPY_DEST_BASE as usize] = physical(expect);
+                    let cpu = resolve::decode(&regs).unwrap();
+                    assert_eq!(resolve::write_rect(&cpu, |_, _| rgba), 38 * 21);
+                    regs[regs::RB_COPY_DEST_BASE as usize] = physical(dest);
+                    assert!(r.resolve(&regs));
+                    r.flush();
+                    // The CPU rewrites the destination next: forget the shadow.
+                    r.end_frame(1);
+                    let (got, want) = unsafe { (crate::memory::slice(dest, size as usize), crate::memory::slice(expect, size as usize)) };
+                    let bad = got.iter().zip(want).position(|(a, b)| a != b);
+                    assert!(bad.is_none(), "msaa {msaa} format {format} linear {linear} endian {endian}: first difference at byte {:?}", bad);
                 }
-                regs[regs::RB_COPY_CONTROL as usize] = 1 << 20;
-                regs[regs::RB_COPY_DEST_PITCH as usize] = 32 << 16 | 64;
-                regs[regs::RB_COPY_DEST_INFO as usize] = (swap as u32) << 24 | format << 7 | (linear as u32) << 3 | endian;
-                rect(3.0, 1.0, 41.0, 22.0);
-                regs[regs::RB_COPY_DEST_BASE as usize] = physical(expect);
-                let cpu = resolve::decode(&regs).unwrap();
-                assert_eq!(resolve::write_rect(&cpu, |_, _| rgba), 38 * 21);
-                regs[regs::RB_COPY_DEST_BASE as usize] = physical(dest);
-                assert!(r.resolve(&regs));
-                r.flush();
-                // The CPU rewrites the destination next: forget the shadow.
-                r.end_frame(1);
-                let (got, want) = unsafe { (crate::memory::slice(dest, size as usize), crate::memory::slice(expect, size as usize)) };
-                let bad = got.iter().zip(want).position(|(a, b)| a != b);
-                assert!(bad.is_none(), "format {format} linear {linear} endian {endian}: first difference at byte {:?}", bad);
             }
         }
         heap::physical().free(dest);
         heap::physical().free(expect);
+        heap::physical().free(verts);
+    }
+
+    /// EDRAM transfers and multisampled resolves: an 80x32 k_8_8_8_8 target
+    /// is filled cell by cell (8x1-pixel clears of distinct words), then
+    /// targets of other formats, sample counts and depth at the same EDRAM
+    /// base are resolved: what they read must be the 8888 target's words
+    /// reinterpreted through the EDRAM layout (CPU model:
+    /// `edram::model_word`). Skipped without a Vulkan device.
+    #[test]
+    fn edram_transfers_reinterpret_bits() {
+        use super::texture::fmt;
+        use crate::gpu::tiling;
+        use crate::heap;
+        use crate::memory::physical;
+        crate::memory::init().unwrap();
+        let mut r = match Renderer::new() {
+            Ok(r) if r.resolve_cs.is_some() && r.imported && r.transfer.is_some() => r,
+            _ => {
+                eprintln!("no Vulkan renderer with host import and EDRAM transfers: skipped");
+                return;
+            }
+        };
+        let mut regs = vec![0u32; 0x5003];
+        let verts = heap::physical().alloc(64, 64);
+        let rect = |x0: u32, y0: u32, x1: u32, y1: u32| {
+            for (i, v) in [x0, y0, x1, y0, x1, y1].iter().enumerate() {
+                tiling::gpu_store(verts + i as u32 * 4, 2, (*v as f32 - 0.5).to_bits());
+            }
+        };
+        regs[regs::SHADER_CONSTANT_FETCH_00_0 as usize] = physical(verts) | 3;
+        regs[regs::SHADER_CONSTANT_FETCH_00_0 as usize + 1] = 6 << 2 | 2;
+        regs[regs::PA_SU_VTX_CNTL as usize] = 4;
+        // The source words: bytes 1 and 3 keep 16-bit halves finite and normal.
+        let word = |x: u32, y: u32| {
+            let bx = x / 8;
+            (bx * 16 + y) & 0xFF | (0x10 + (bx + y) % 0x60) << 8 | ((y * 7 + bx * 3) & 0xFF) << 16 | (0x10 + (y * 3 + bx) % 0x60) << 24
+        };
+        let src = RtKey { base: 0, pitch: 80, format: 0, msaa: 0 };
+        let fill = |r: &mut Renderer, regs: &mut Vec<u32>| {
+            regs[regs::RB_SURFACE_INFO as usize] = 80;
+            regs[regs::RB_COLOR_INFO as usize] = 0;
+            regs[regs::RB_COPY_CONTROL as usize] = 3 << 20 | 1 << 8;
+            for y in 0..32 {
+                for bx in 0..10 {
+                    regs[regs::RB_COLOR_CLEAR as usize] = word(bx * 8, y);
+                    rect(bx * 8, y, bx * 8 + 8, y + 1);
+                    assert!(r.resolve(regs));
+                }
+            }
+        };
+        let size = 80 * 32 * 8;
+        let dest = heap::physical().alloc(size, 0x1000);
+        // (target, destination format, sample select, rows): the words read back.
+        let resolve = |r: &mut Renderer, regs: &mut Vec<u32>, key: RtKey, dest_format: u32, select: u32, rows: u32, refill: bool| -> Vec<u32> {
+            if refill {
+                fill(r, regs);
+            }
+            regs[regs::RB_SURFACE_INFO as usize] = key.pitch | key.msaa << 16;
+            let src_select = if key.is_depth() {
+                regs[regs::RB_DEPTH_INFO as usize] = key.base | (key.format & 1) << 16;
+                4
+            } else {
+                regs[regs::RB_COLOR_INFO as usize] = key.base | key.format << 16;
+                0
+            };
+            regs[regs::RB_COPY_CONTROL as usize] = 1 << 20 | select << 4 | src_select;
+            regs[regs::RB_COPY_DEST_PITCH as usize] = rows << 16 | key.pitch;
+            regs[regs::RB_COPY_DEST_INFO as usize] = dest_format << 7 | 1 << 3;
+            regs[regs::RB_COPY_DEST_BASE as usize] = physical(dest);
+            unsafe { crate::memory::slice_mut(dest, size as usize).fill(0xCD) };
+            rect(0, 0, key.pitch, rows);
+            assert!(r.resolve(regs));
+            r.flush();
+            r.end_frame(1);
+            let wide = regs::color_format::is_64bpp(key.format) && !key.is_depth();
+            let n = (key.pitch * rows * if wide { 2 } else { 1 }) as usize;
+            unsafe { crate::memory::slice(dest, n * 4) }.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
+        };
+        // The source word at a target's EDRAM word for (x, y, guest sample).
+        let src_word_at = |key: &RtKey, x: u32, y: u32, g: u32, k: u32| {
+            let w = edram::model_word(key, x, y, g) + k;
+            (0..80 * 32).find_map(|i| (edram::model_word(&src, i % 80, i / 80, 0) == w).then(|| word(i % 80, i / 80))).unwrap()
+        };
+
+        // 8888 -> 7e3 (same tiles): resolved back to 7e3, the words are the source's.
+        let k = RtKey { base: 0, pitch: 80, format: regs::color_format::K_2_10_10_10_FLOAT, msaa: 0 };
+        let got = resolve(&mut r, &mut regs, k, fmt::K_2_10_10_10_FLOAT_EDRAM, 0, 32, true);
+        for (i, g) in got.iter().enumerate() {
+            let (x, y) = (i as u32 % 80, i as u32 / 80);
+            assert_eq!(*g, word(x, y), "7e3 at ({x}, {y})");
+        }
+
+        // 8888 1x -> 8888 2x: a pixel's samples are two source rows.
+        let k = RtKey { base: 0, pitch: 80, format: 0, msaa: 1 };
+        for select in [0, 1, 4] {
+            let got = resolve(&mut r, &mut regs, k, fmt::K_8_8_8_8, select, 16, true);
+            for (i, g) in got.iter().enumerate() {
+                let (x, y) = (i as u32 % 80, i as u32 / 80);
+                let (a, b) = (src_word_at(&k, x, y, 0, 0), src_word_at(&k, x, y, 1, 0));
+                assert_eq!(a, word(x, 2 * y), "2x sample 0 is the upper row");
+                let want = match select {
+                    0 => a,
+                    1 => b,
+                    _ => (0..4).fold(0, |w, c| {
+                        let (p, q) = ((a >> (8 * c)) & 0xFF, (b >> (8 * c)) & 0xFF);
+                        w | ((p + q + 1) / 2) << (8 * c)
+                    }),
+                };
+                for c in 0..4 {
+                    let (gc, wc) = ((g >> (8 * c)) & 0xFF, (want >> (8 * c)) & 0xFF);
+                    assert!(gc.abs_diff(wc) <= (select == 4) as u32, "2x select {select} at ({x}, {y}): {g:08x} vs {want:08x}");
+                }
+            }
+        }
+
+        // 8888 32 bpp -> 16_16_16_16_FLOAT 64 bpp (40-sample tiles, two words per pixel).
+        let k = RtKey { base: 0, pitch: 80, format: regs::color_format::K_16_16_16_16_FLOAT, msaa: 0 };
+        let got = resolve(&mut r, &mut regs, k, fmt::K_16_16_16_16_FLOAT, 0, 8, true);
+        for (i, g) in got.iter().enumerate() {
+            let (p, h) = (i as u32 / 2, i as u32 % 2);
+            let (x, y) = (p % 80, p / 80);
+            assert_eq!(*g, src_word_at(&k, x, y, 0, h), "64 bpp at ({x}, {y}) word {h}");
+        }
+
+        // 8888 -> D24S8 4x (depth tiles swap their 40-sample halves), sample 0.
+        let k = RtKey { base: 0, pitch: 40, format: 0x100, msaa: 2 };
+        let got = resolve(&mut r, &mut regs, k, fmt::K_24_8, 0, 16, true);
+        for (i, g) in got.iter().enumerate() {
+            let (x, y) = (i as u32 % 40, i as u32 / 40);
+            assert_eq!(*g, src_word_at(&k, x, y, 0, 0), "depth 4x at ({x}, {y})");
+        }
+
+        // A round trip through depth and multisampled stores: 8888 -> D24FS8
+        // 1x -> 8888 4x -> 2_10_10_10 1x gives back the source words.
+        let d = RtKey { base: 0, pitch: 80, format: 0x101, msaa: 0 };
+        resolve(&mut r, &mut regs, d, fmt::K_24_8_FLOAT, 0, 32, true);
+        let e = RtKey { base: 0, pitch: 40, format: 0, msaa: 2 };
+        resolve(&mut r, &mut regs, e, fmt::K_8_8_8_8, 0, 16, false);
+        let f = RtKey { base: 0, pitch: 80, format: regs::color_format::K_2_10_10_10, msaa: 0 };
+        let got = resolve(&mut r, &mut regs, f, fmt::K_2_10_10_10, 0, 32, false);
+        for (i, g) in got.iter().enumerate() {
+            let (x, y) = (i as u32 % 80, i as u32 / 80);
+            assert_eq!(*g, word(x, y), "round trip at ({x}, {y})");
+        }
+        heap::physical().free(dest);
         heap::physical().free(verts);
     }
 }
