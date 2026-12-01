@@ -346,16 +346,48 @@ unpack in resolves and the luminance adaptation inputs.
   the overlapped). With a package present the game enumerates it, opens it (XamContentCreate
   `TXR360:`, OPEN_EXISTING) and closes it again: its storage state machine (820A5AD0) opens and
   closes every package once as a scan.
-- Not seen yet: an in-game save. Nothing saved while buying a car or during the first story race.
-  After that race (a loss, ~360 s with the scripted autopress) the screen stays black at
-  30 frames/s with 8 draws per frame and no file activity, so the quest hub, where it presumably
-  saves, was not reached. With a hand-made package (`content/00000001/ITCSAVE/` holding junk),
-  System > Load Game Data scans it (open + close, no file read) and says "Unable to find Import
-  Tuner Challenge game data": something in the package metadata decides that before
-  `TXR_DATA_1` is opened (display name, file name or the scan flags at +0x54; to trace through
-  the virtual load call 820A0510).
-- XamUserReadProfileSettings answers source 0 (default) for all 26 settings the game asks for;
-  the game goes on with its own defaults (nothing stored per profile yet).
+- When the game saves: only when you ask it to, from Garage > System > Save Game Data. There is
+  no autosave after buying a car or after a race; Garage > System only appears after the first
+  story race, which became reachable with the post-race fix above. Main menu > System has Load
+  Game Data but no save. Script: `scripts/autopress/save_after_first_race.txt` (~205 s).
+- The flow: Save Game Data -> select device (vtable+4 820A5750, XamShowDeviceSelectorUI) ->
+  enumerate (state 5) -> scan (state 6, open + close each package) -> idle (3) ->
+  "Accessing Storage Device" for 90 frames -> space check 8228FC50 -> "Cannot find Import Tuner
+  Challenge game data. Would you like to create new game data?". The cursor starts on No.
+  Then Yes -> 8228FB00 -> 820A0490 -> vtable+0x3C (820A52E0, requires state 3) -> state 7:
+  - XamContentCreate(`TXR360:`, "SystemData.bin", type 1, flags 0x12: CREATE_ALWAYS);
+  - create `TXR360:\TXR_DATA_1`, one 0x1F978-byte write;
+  - XamContentClose;
+  - a re-scan (enumerate: 1 package; OPEN_EXISTING, close);
+  - "Game data has been saved."
+  Display name "GAME DATA   2026/12/1 22:22" (UTC, from the XConfig time zone). The car count at
+  +0x18B8 is 1. XamContentSetThumbnail and XamContentGetCreator are imported but not called on
+  this path. SetThumbnail now stores `<package>.thumb` in case another path uses it.
+- Bug that blocked it: ITC keeps only the low 32 bits of the device's free bytes (820A0320
+  `rlwinm r3,r3,0,0,31` on vtable+0xC's u64 at +0x28) before comparing them with
+  82295C18(0x1F978) at 8228FD2C. We reported 8 GiB free = 0x2_0000_0000, so the low word was 0
+  and the game said "Not enough storage room ... You need 240KB". XamContentGetDeviceData now
+  reports 3.75 GiB total / 3.5 GiB free (both below 4 GiB).
+- Load: the game loads by itself. Right after "Choose a Gamer Profile" (~26 s) it selects the
+  device, enumerates, scans, then XamContentCreate(OPEN_EXISTING) + one 0x1F978-byte read of
+  `TXR_DATA_1` + close, and shows "Loaded game data successfully.". Round trip: run 1 is
+  save_after_first_race.txt; its user dir is copied into run 2's, which runs
+  `continue_after_load.txt`. In run 2, Quest Mode resumes the saved game (1,500,000 CP, WED,
+  2 DAYS, the red RX-8). Frame 1800 is Course In and frame 2700 is the RX-8 on the C1. Only A
+  closes the message; the title then wants START again. The earlier
+  "Unable to find Import Tuner Challenge game data" came from a hand-made package: the game only
+  accepts a package whose file name (XCONTENT_DATA +0x108) is `SystemData.bin` (compare loop at
+  8228FCE0), so packages under any other name are skipped after the scan and never read.
+- Storage manager (one 0x3E8-byte record per user at *(mgr+0x2C)): +0x24 device id (the
+  selector writes it), +0x28 free bytes, +0x3BC user, +0x3C0..+0x3D4 request flags (select,
+  device data, save, load, ...), +0x3D8 package count, +0x3DC state (3 idle, 4 selecting,
+  5 enumerating, 6 scanning, 7 saving, 8 loading), +0x3E0 last result. The garage UI's save
+  dialog state is at *(826D8478)+0x284 (mode) / +0x288 (message: 0 selected, 1 no data / create,
+  5 overwrite, 6 exit?, 7 no room, 0xB no device) / +0x28C (frame counter).
+- XamUserReadProfileSettings: the game asks for 26 settings. Stored values come from
+  `<user>/profile/<id>.bin`; otherwise 23 get a fresh profile's dashboard defaults and 3
+  title-specific ones get no value. The game imports no XamUserWriteProfileSettings, so there
+  are no writes to persist.
 
 ## Combined check on main after the input/audio merge (2026-12-01, 9506edd)
 75 runtime + 16 xma tests pass. 100 s headless `--autopress` run with `ITC_DUMP_FRAMES=build/frames:300`

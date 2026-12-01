@@ -4,5 +4,5 @@ S A S A S A        # New Game, the car shop
 - D A A A          # the car shop opens; the RX-8: colour, plate, buy
 S S S S A          # "Would you like to buy this car? Yes", the story intro
 -*9                # the intro movie and loading (about frames 2000-3000)
-RT!*30             # the race: accelerator held
+RT!*11             # the race (about frames 3160-3860): accelerator held
 A                  # then A from here on
