@@ -1314,6 +1314,10 @@ impl Renderer {
             }
         };
         let signed = t.signed() && layout.info.host.signed().is_some();
+        if t.signs & 3 == 3 {
+            // Not seen in the title or the attract race.
+            self.log_once(format!("gamma texture (format {}) sampled as linear", t.format));
+        }
         let key = TexKey {
             base: t.base,
             mip_address: t.mip_address,

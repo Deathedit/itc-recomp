@@ -181,13 +181,31 @@ Design and module list: `docs/plans/gpu-renderer.md`.
 - **Physical memory: VK_EXT_external_memory_host import of the memfd MAP_SHARED mapping works** on the
   NVIDIA driver (one 512 MiB buffer, zero copy); resolves write it from a compute shader. The mirror
   fallback (`ITC_NO_HOST_IMPORT=1`) works too.
-- After the title the attract-mode race renders in 3D (a night highway with the NOS billboard; ~1800
-  draws and 26 resolves per frame, 75 shaders translated, 0 failed, 72 pipelines) but at ~4.5 frames/s.
-  The per-frame log (`[vk] frame N: ...; ms: ...`) shows the CP thread waiting on ~230 submits per frame
-  (~170 ms): every D3D fence (EVENT_WRITE_SHD / scratch / MEM_WRITE) is a submit + wait. CPU time in the
-  renderer itself is small. Fix: write fences from the GPU (vkCmdUpdateBuffer into the imported memory)
-  and submit without waiting, with per-submission ring/pool reuse.
-- The mirror fallback (`ITC_NO_HOST_IMPORT=1`) also renders the title (20 frames/s, CPU resolves).
+- After the title the attract-mode race renders in 3D (a night highway, ~1600–2600 draws and 26 resolves
+  per frame, 77 shaders translated, 0 failed). It ran at ~4.5 frames/s: every D3D fence (EVENT_WRITE_SHD /
+  scratch / MEM_WRITE) was a submit + wait (~230–300 per frame, ~190 ms of CP time).
+- **Round 2 (renderer stream): the race runs at 30.0 frames/s** (title 30), 4–6 submits and 0 CPU waits
+  per frame; fences (~430–570 per race frame) are `vkCmdUpdateBuffer` writes into the imported guest
+  memory, submits signal a timeline semaphore and their ring/pools are reclaimed by value. Measured steps:
+  GPU fences alone gave 4.4 frames/s, because the waits were really GPU time: the resolve compute shader
+  writing host memory over PCIe (~170 ms per frame). Resolving into a device-local shadow of guest memory
+  and bulk-copying the span back gave 20; untiling this frame's resolved textures on the GPU from the
+  shadow (22–24 per race frame) instead of waiting + hashing gave 30. CP time in draws: ~12 ms per race
+  frame (5 ms of it hashing textures), 0.4 ms at the title (was 7.4).
+- Race render state seen (`ITC_RT_TRACE`-style trace of one frame, removed after use): a 512x512 and a
+  1024x1024 8888 pass, a depth-only 1024x1024 D24FS8 pass resolved twice as k_24_8_FLOAT shadow maps,
+  a 4X-MSAA 256x256 pass (7e3 / 7e3-as-16 / 8888), the 512x288 16_16 pass, the main 1024x576 2X-MSAA 7e3
+  scene (~400 draws; some with polygon offset, scale −128 / offset −0.0001), quarter-res 256x144 bloom
+  passes, then the 7e3 target is redrawn and resolved "as 16_16_16_16" (format 12) twice, and a 1280x720
+  8888 final pass. No gamma render targets, no gamma or signed textures, no point lists drawn.
+- Format 12 (2_10_10_10_FLOAT_AS_16_16_16_16) shares format 3's EDRAM bits: as separate images the
+  "as 16" resolves read a stale image; keyed by storage format they read the composite, and the race
+  gains a reddish haze (to compare with real hardware). The two shadow maps now reach memory; the
+  visible difference in frame dumps is small (night scene).
+- Texture fetch slot 6 is bound once with a fetch constant whose dimension disagrees with the shader's
+  (logged once each way; a dummy of the shader's dimension is bound).
+- The mirror fallback (`ITC_NO_HOST_IMPORT=1`) still renders title and race (title 11–30 frames/s, race
+  ~5: resolves are CPU readbacks with a wait each).
 - The movie: three k_8 linear 1280x720 planes (luma at fetch slot 0), uploaded each frame (~90
   uploads/s); a 30-dword PS converts YUV.
 - CPU resolve conversion was the CP thread's bottleneck (19 frames/s at the title); the compute path
