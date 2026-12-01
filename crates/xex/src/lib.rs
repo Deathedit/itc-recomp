@@ -11,6 +11,8 @@ use aes::cipher::{BlockDecrypt, KeyInit, generic_array::GenericArray};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeMap;
 
+pub mod xdbf;
+
 include!(concat!(env!("OUT_DIR"), "/exports.rs"));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
