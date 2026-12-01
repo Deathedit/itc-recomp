@@ -91,6 +91,10 @@ pub fn port_state(port: u32) -> Option<Pad> {
     let mut pad = GAMEPADS.lock().unwrap()[p].unwrap_or_default();
     if p == 0 {
         pad = pad.merge(&KEYBOARD.lock().unwrap());
+    }
+    // Overlay hook: the open panel takes the pads and the keyboard.
+    pad = crate::overlay::filter_pad(port, pad);
+    if p == 0 {
         pad = pad.merge(&autopress_pad(crate::gpu::frames()));
         let mut guard = RECORDING.lock().unwrap();
         let rec = &mut *guard;
@@ -377,6 +381,7 @@ fn poll_thread() {
     use sdl3::sys::gamepad::*;
     let mut opened: Vec<Opened> = Vec::new();
     let mut last_scan = std::time::Instant::now() - Duration::from_secs(1);
+    let mut overlay_prev = 0u16;
     loop {
         unsafe { SDL_UpdateGamepads() };
         if last_scan.elapsed() >= Duration::from_millis(500) {
@@ -424,6 +429,12 @@ fn poll_thread() {
                 o.rumble_at = std::time::Instant::now();
             }
         }
+        // Overlay hook: Back+Start held, and the panel's navigation.
+        let b = GAMEPADS.lock().unwrap()[0].map_or(0, |p| p.buttons);
+        if b != 0 || overlay_prev != 0 {
+            crate::overlay::gamepad(b);
+        }
+        overlay_prev = b;
         std::thread::sleep(Duration::from_millis(4));
     }
 }

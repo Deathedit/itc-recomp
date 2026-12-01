@@ -59,6 +59,23 @@ static CATEGORY_VOLUME: Mutex<[f32; 2]> = Mutex::new([1.0, 1.0]);
 static CATEGORY_CHANGED: AtomicU32 = AtomicU32::new(0);
 static MASTER_VOLUME: Mutex<f32> = Mutex::new(1.0);
 
+/// The master volume (0..1), applied on output (the overlay's setting).
+pub fn set_master_volume(v: f32) {
+    *MASTER_VOLUME.lock().unwrap() = v.clamp(0.0, 1.0);
+}
+
+/// An XAudio voice category's volume (0 effects, 1 music); the game reads
+/// it back after the change mask says so.
+pub fn set_category_volume(category: usize, v: f32) {
+    let mut c = CATEGORY_VOLUME.lock().unwrap();
+    if let Some(slot) = c.get_mut(category) {
+        if *slot != v.clamp(0.0, 1.0) {
+            *slot = v.clamp(0.0, 1.0);
+            CATEGORY_CHANGED.fetch_or(1 << category, Ordering::Relaxed);
+        }
+    }
+}
+
 fn env_volume(name: &str) -> Option<f32> {
     std::env::var(name).ok().and_then(|v| v.parse::<f32>().ok()).map(|v| v.clamp(0.0, 1.0))
 }

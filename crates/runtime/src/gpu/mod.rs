@@ -54,6 +54,7 @@ pub fn mmio_write(index: u32, v: u32) {
 /// Publishes a frame for the window.
 pub fn present(frame: Frame) {
     let n = FRAMES.fetch_add(1, Ordering::AcqRel) + 1;
+    crate::overlay::on_present(n); // overlay hook: frame times
     dump_frame(n, &frame);
     *LATEST.lock().unwrap() = Some((n, frame));
 }
@@ -75,6 +76,9 @@ fn dump_frame(n: u64, frame: &Frame) {
     if n % every != 0 {
         return;
     }
+    // Overlay hook: the dump carries the overlay when something shows.
+    let composited = crate::overlay::composite_for_dump(frame);
+    let frame = composited.as_ref().unwrap_or(frame);
     let mut out = format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
     for &p in &frame.argb {
         out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);

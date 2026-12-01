@@ -35,6 +35,8 @@ pub struct Window {
     source: Option<Source>,
     last: Option<Frame>,
     dirty: bool,
+    /// Overlay hook: the runtime overlay, drawn over the blitted frame.
+    overlay: Option<crate::overlay::vk::OverlayRenderer>,
 }
 
 /// The frame-sized image and its staging buffer.
@@ -148,8 +150,20 @@ impl Window {
             source: None,
             last: None,
             dirty: true,
+            overlay: None,
         };
         w.create_swapchain()?;
+        // Overlay hook: its pipeline for the swapchain's format.
+        match crate::overlay::vk::OverlayRenderer::new(&w.instance, w.physical, &w.device, w.format, vk::ImageLayout::PRESENT_SRC_KHR) {
+            Ok(mut o) => match o.set_targets(&w.images, w.format, w.extent) {
+                Ok(()) => w.overlay = Some(o),
+                Err(e) => {
+                    o.destroy();
+                    tracing::warn!("[window] no overlay: {e:#}");
+                }
+            },
+            Err(e) => tracing::warn!("[window] no overlay: {e:#}"),
+        }
         tracing::info!("[window] {width}x{height}, Vulkan on {name}, swapchain {:?} {}x{}", w.format, w.extent.width, w.extent.height);
         Ok(w)
     }
@@ -178,6 +192,13 @@ impl Window {
             }
             let count = if caps.max_image_count == 0 { caps.min_image_count + 1 } else { (caps.min_image_count + 1).min(caps.max_image_count) };
             let old = self.swapchain;
+            // Overlay hook: Settings › VSync off = mailbox (or immediate) when available.
+            let modes = self.surface_fn.get_physical_device_surface_present_modes(self.physical, self.surface).unwrap_or_default();
+            let present_mode = if crate::overlay::vsync() {
+                vk::PresentModeKHR::FIFO
+            } else {
+                [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE].into_iter().find(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO)
+            };
             let info = vk::SwapchainCreateInfoKHR::default()
                 .surface(self.surface)
                 .min_image_count(count)
@@ -188,7 +209,7 @@ impl Window {
                 .image_usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT)
                 .pre_transform(caps.current_transform)
                 .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
-                .present_mode(vk::PresentModeKHR::FIFO)
+                .present_mode(present_mode)
                 .clipped(true)
                 .old_swapchain(old);
             self.swapchain = self.swapchain_fn.create_swapchain(&info, None).context("vkCreateSwapchainKHR")?;
@@ -205,6 +226,9 @@ impl Window {
             self.extent = extent;
             self.format = format.format;
             self.dirty = true;
+            if let Some(o) = self.overlay.as_mut() {
+                o.set_targets(&self.images, self.format, extent)?; // overlay hook
+            }
         }
         Ok(())
     }
@@ -382,15 +406,20 @@ impl Window {
                     .dst_offsets([vk::Offset3D { x, y, z: 0 }, vk::Offset3D { x: x + w.max(1), y: y + h.max(1), z: 1 }])],
                 vk::Filter::LINEAR,
             );
-            d.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[barrier(target, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::empty())],
-            );
+            // Overlay hook: drawn over the blitted frame, its render pass ends
+            // in PRESENT_SRC; nothing recorded when the overlay is hidden.
+            let overlaid = self.overlay.as_mut().is_some_and(|o| o.record(cmd, index as usize));
+            if !overlaid {
+                d.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[barrier(target, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::empty())],
+                );
+            }
             d.end_command_buffer(cmd)?;
             let waits = [self.acquired];
             let stages = [vk::PipelineStageFlags::TRANSFER];
@@ -418,12 +447,46 @@ impl Window {
     /// Window events and the keyboard pad; redraws after a resize.
     pub fn poll(&mut self) -> Poll {
         let mut resized = false;
+        let density = self.window.pixel_density().max(0.1);
         for e in self.events.poll_iter() {
             match e {
                 Event::Quit { .. } => return Poll::Closed,
                 Event::Window { win_event: WindowEvent::PixelSizeChanged(..) | WindowEvent::Resized(..), .. } => resized = true,
+                // Overlay hooks: F1, the panel's keys and the mouse.
+                Event::KeyDown { scancode: Some(sc), .. } => {
+                    use crate::overlay::Key;
+                    let key = match sc {
+                        Scancode::F1 => Some(Key::F1),
+                        Scancode::Up => Some(Key::Up),
+                        Scancode::Down => Some(Key::Down),
+                        Scancode::Left => Some(Key::Left),
+                        Scancode::Right => Some(Key::Right),
+                        Scancode::Return | Scancode::KpEnter | Scancode::Space => Some(Key::Enter),
+                        Scancode::Escape => Some(Key::Escape),
+                        Scancode::Q => Some(Key::Q),
+                        Scancode::E => Some(Key::E),
+                        _ => None,
+                    };
+                    if key.is_some_and(crate::overlay::key) {
+                        self.dirty = true;
+                    }
+                }
+                Event::MouseMotion { x, y, .. } => crate::overlay::mouse_move(x * density, y * density),
+                Event::MouseButtonDown { mouse_btn: sdl3::mouse::MouseButton::Left, x, y, .. } => {
+                    if crate::overlay::mouse_click(x * density, y * density) {
+                        self.dirty = true;
+                    }
+                }
+                Event::MouseWheel { y, .. } => {
+                    if crate::overlay::mouse_wheel(y) {
+                        self.dirty = true;
+                    }
+                }
                 _ => {}
             }
+        }
+        if crate::overlay::take_vsync_change().is_some() {
+            resized = true; // a new swapchain with the other present mode
         }
         let k = self.events.keyboard_state();
         let on = |s| k.is_scancode_pressed(s);
@@ -472,6 +535,9 @@ impl Drop for Window {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            if let Some(o) = self.overlay.take() {
+                o.destroy(); // overlay hook
+            }
             if let Some(s) = self.source.take() {
                 self.destroy_source(s);
             }

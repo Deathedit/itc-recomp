@@ -131,6 +131,8 @@ pub fn load_parsed(x: &Xex) -> Result<&'static Loaded> {
     ensure!(x.base == abi::TABLE_GUEST_BASE, "image base {:08X}, expected {:08X}", x.base, abi::TABLE_GUEST_BASE);
     ensure!(x.image.len() as u32 <= abi::TABLE_SPAN, "image too big for the function table");
     memory::write_bytes(x.base, &x.image);
+    // The overlay's achievement list (the XDBF resource).
+    crate::overlay::set_achievements(crate::overlay::achievements::Achievements::from_xex(x));
 
     let header_size = x.header.len() as u32;
     let header = heap::user().alloc(header_size, 0x1000);

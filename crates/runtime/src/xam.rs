@@ -26,7 +26,7 @@ pub const ERROR_NO_SUCH_USER: u32 = 1525;
 pub const ERROR_NOT_FOUND: u32 = 1168;
 
 const PLAYER_NAME: &str = "Player";
-const XUID: u64 = 0xE000_0000_1234_5678; // an offline XUID
+pub(crate) const XUID: u64 = 0xE000_0000_1234_5678; // an offline XUID
 const HDD_DEVICE: u32 = 1;
 const DEVICE_TOTAL_BYTES: u64 = 0xF000_0000;
 const DEVICE_FREE_BYTES: u64 = 0xE000_0000;
@@ -829,6 +829,18 @@ guest_import! {
 
 guest_import! {
     pub fn XMsgStartIORequest(app: u32, msg: u32, ov: u32, buffer: u32, size: u32) -> u32 {
+        // XGI (app 0xFB) 0xB0025, XUserWriteAchievements: {count, XUSER_ACHIEVEMENT*}
+        // with {user index, achievement id} entries (the overlay records them).
+        if app == 0xFB && msg == 0xB_0025 && buffer >= 0x10000 && size >= 8 {
+            let (count, list) = unsafe { (ld32(buffer), ld32(buffer + 4)) };
+            for i in 0..count.min(64) {
+                let (user, id) = unsafe { (ld32(list + i * 8), ld32(list + i * 8 + 4)) };
+                tracing::info!("[xam] XUserWriteAchievements: user {user}, achievement {id}");
+                crate::overlay::unlock_achievement(id as u16);
+            }
+            complete_overlapped(ov, ERROR_SUCCESS, 0);
+            return ERROR_SUCCESS;
+        }
         tracing::info!("[xam] XMsgStartIORequest(app {app:#x}, message {msg:#x}, {size} bytes): success, nothing done");
         complete_overlapped(ov, ERROR_SUCCESS, 0);
         ERROR_SUCCESS
