@@ -180,7 +180,14 @@ Design and module list: `docs/plans/gpu-renderer.md`.
   pixel), RB_SURFACE_INFO 0x14000500 (pitch 1280, 1x), depth D24FS8 at EDRAM tile 0x2D0.
 - **Physical memory: VK_EXT_external_memory_host import of the memfd MAP_SHARED mapping works** on the
   NVIDIA driver (one 512 MiB buffer, zero copy); resolves write it from a compute shader. The mirror
-  fallback exists (`ITC_NO_HOST_IMPORT=1`) but is untested in the game.
+  fallback (`ITC_NO_HOST_IMPORT=1`) works too.
+- After the title the attract-mode race renders in 3D (a night highway with the NOS billboard; ~1800
+  draws and 26 resolves per frame, 75 shaders translated, 0 failed, 72 pipelines) but at ~4.5 frames/s.
+  The per-frame log (`[vk] frame N: ...; ms: ...`) shows the CP thread waiting on ~230 submits per frame
+  (~170 ms): every D3D fence (EVENT_WRITE_SHD / scratch / MEM_WRITE) is a submit + wait. CPU time in the
+  renderer itself is small. Fix: write fences from the GPU (vkCmdUpdateBuffer into the imported memory)
+  and submit without waiting, with per-submission ring/pool reuse.
+- The mirror fallback (`ITC_NO_HOST_IMPORT=1`) also renders the title (20 frames/s, CPU resolves).
 - The movie: three k_8 linear 1280x720 planes (luma at fetch slot 0), uploaded each frame (~90
   uploads/s); a 30-dword PS converts YUV.
 - CPU resolve conversion was the CP thread's bottleneck (19 frames/s at the title); the compute path

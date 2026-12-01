@@ -311,8 +311,19 @@ pub fn f32_to_float24(f: f32) -> u32 {
 
 /// A content hash of guest bytes (64-bit FNV-1a over u64 words).
 pub fn hash_bytes(b: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mut chunks = b.chunks_exact(8);
+    // Four independent FNV-style lanes over 32-byte blocks (the multiply
+    // latency, not memory, bounds a single lane), folded at the end.
+    let mut lanes = [0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4, 0x9e37_79b9_7f4a_7c15, 0xc2b2_ae3d_27d4_eb4f];
+    let mut blocks = b.chunks_exact(32);
+    for c in &mut blocks {
+        for (i, l) in lanes.iter_mut().enumerate() {
+            *l ^= u64::from_le_bytes(c[i * 8..i * 8 + 8].try_into().unwrap());
+            *l = l.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    let mut h = lanes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &l| (h ^ l).wrapping_mul(0x100_0000_01b3));
+    let rest = blocks.remainder();
+    let mut chunks = rest.chunks_exact(8);
     for c in &mut chunks {
         h ^= u64::from_le_bytes(c.try_into().unwrap());
         h = h.wrapping_mul(0x100_0000_01b3);

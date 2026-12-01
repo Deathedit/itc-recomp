@@ -62,6 +62,7 @@ struct Texture {
     host: HostFormat,
     hash: u64,
     checked_frame: u64,
+    checked_gen: u64,
     _range: (u32, u32),
 }
 
@@ -128,6 +129,15 @@ struct Stats {
     textures_uploaded: u64,
     resolves: u64,
     submits: u64,
+    /// Microseconds in draws, texture checks/uploads, submits (waits), resolves.
+    us_draw: u64,
+    us_texture: u64,
+    us_submit: u64,
+    us_resolve: u64,
+    /// Submits forced by a texture read of a pending resolve's output.
+    texture_waits: u64,
+    /// Textures hashed (checked against guest memory).
+    textures_hashed: u64,
 }
 
 /// Linear allocator in a persistently mapped host-visible buffer.
@@ -221,7 +231,10 @@ pub struct Renderer {
     last_set1: Option<(Vec<(vk::ImageView, vk::Sampler)>, vk::DescriptorSet)>,
     readbacks: Vec<Readback>,
     /// Resolve destinations by guest physical address: (end, frame).
-    resolved: HashMap<u32, (u32, u64)>,
+    /// Resolve destinations this frame: (start, end, generation). Textures
+    /// overlapping one newer than their last check are checked again.
+    resolved: Vec<(u32, u32, u64)>,
+    resolve_gen: u64,
     frame: u64,
     stats: Stats,
     frame_stats: Stats,
@@ -549,7 +562,8 @@ impl Renderer {
                 dummies_ready: false,
                 last_set1: None,
                 readbacks: Vec::new(),
-                resolved: HashMap::new(),
+                resolved: Vec::new(),
+                resolve_gen: 0,
                 frame: 0,
                 stats: Stats::default(),
                 frame_stats: Stats::default(),
@@ -649,6 +663,7 @@ impl Renderer {
             return Ok(());
         }
         self.end_pass();
+        let t0 = std::time::Instant::now();
         unsafe {
             let d = &self.gpu.device;
             d.end_command_buffer(self.cmd)?;
@@ -664,6 +679,10 @@ impl Renderer {
         self.pending.clear();
         self.recording = false;
         self.stats.submits += 1;
+        self.frame_stats.submits += 1;
+        let us = t0.elapsed().as_micros() as u64;
+        self.stats.us_submit += us;
+        self.frame_stats.us_submit += us;
         self.ring.head = 0;
         self.sets_used = 0;
         self.last_set1 = None;
@@ -924,25 +943,29 @@ impl Renderer {
         let size = t.base_size(&info);
         let range = (t.base & 0x1FFF_FFFF, (t.base & 0x1FFF_FFFF) + size);
         let frame = self.frame;
-        let recently_resolved = self.resolved.iter().any(|(&s, &(e, f))| f + 1 >= frame && s < range.1 && range.0 < e);
+        let resolved_since = |since: u64| self.resolved.iter().any(|&(s, e, g)| g > since && s < range.1 && range.0 < e);
         let needs_check = match self.textures.get(&key) {
             None => true,
-            Some(tex) => tex.checked_frame != frame || recently_resolved,
+            Some(tex) => tex.checked_frame != frame || resolved_since(tex.checked_gen),
         };
         if needs_check {
             if self.pending_resolve_overlaps(range.0, range.1) {
+                self.frame_stats.texture_waits += 1;
                 self.submit()?;
             }
+            self.frame_stats.textures_hashed += 1;
             let guest = crate::memory::physical_to_guest(range.0);
-            let src = texture::read_swapped(guest, size, t.endian);
-            let hash = texture::hash_bytes(&src);
+            // Hash the guest bytes in place (unswapped): copies only on a change.
+            let hash = texture::hash_bytes(unsafe { crate::memory::slice(guest, size as usize) });
             let stale = self.textures.get(&key).is_none_or(|tex| tex.hash != hash);
             if stale {
+                let src = texture::read_swapped(guest, size, t.endian);
                 let data = texture::untile_convert(&src, &t, &info, t.width, t.height);
                 self.upload_texture(key, &t, info.host, &data, hash, range)?;
             }
             if let Some(tex) = self.textures.get_mut(&key) {
                 tex.checked_frame = frame;
+                tex.checked_gen = self.resolve_gen;
             }
         }
         let sampler = self.sampler(&t)?;
@@ -1004,7 +1027,7 @@ impl Renderer {
             )?;
             unsafe { self.gpu.device.destroy_image_view(view, None) };
             self.to_general(image, vk::ImageAspectFlags::COLOR, 1);
-            self.textures.insert(key, Texture { image, memory, views: HashMap::new(), host, hash, checked_frame: 0, _range: range });
+            self.textures.insert(key, Texture { image, memory, views: HashMap::new(), host, hash, checked_frame: 0, checked_gen: 0, _range: range });
         }
         let tex = self.textures.get_mut(&key).unwrap();
         tex.hash = hash;
@@ -1179,7 +1202,10 @@ impl Renderer {
                         xenos::TextureDim::Cube => xenos::binding::TEXCUBE + u.slot as u32,
                     };
                     if binding < 32 {
-                        if let Some((v, s)) = self.texture(regs, u.slot as u32)? {
+                        let t0 = std::time::Instant::now();
+                        let r = self.texture(regs, u.slot as u32)?;
+                        self.frame_stats.us_texture += t0.elapsed().as_micros() as u64;
+                        if let Some((v, s)) = r {
                             tex_bindings.push((binding, v, s));
                         }
                     }
@@ -1433,7 +1459,8 @@ impl Renderer {
             let start = r.dest_base & 0x1FFF_FFFF;
             let end = start + r.dest_pitch.max(1) * r.dest_height.max(1) * (1 << log_bpp);
             self.pending.push((start, end));
-            self.resolved.insert(start, (end, self.frame));
+            self.resolve_gen += 1;
+            self.resolved.push((start, end, self.resolve_gen));
             self.barrier();
         } else if copy && w > 0 && h > 0 && sx >= 0 && sy >= 0 {
             let w = w.min(iw.saturating_sub(sx as u32));
@@ -1459,7 +1486,8 @@ impl Renderer {
             self.readbacks.push(Readback { resolve: rr, offset, width: w, height: h, format });
             let start = r.dest_base & 0x1FFF_FFFF;
             let bpp = resolve::dest_bpp(r.dest.format).unwrap_or(4);
-            self.resolved.insert(start, (start + r.dest_pitch.max(1) * r.dest_height.max(1) * bpp, self.frame));
+            self.resolve_gen += 1;
+            self.resolved.push((start, start + r.dest_pitch.max(1) * r.dest_height.max(1) * bpp, self.resolve_gen));
             self.barrier();
         }
         // Clears after the copy.
@@ -1502,7 +1530,10 @@ impl Renderer {
 
 impl Backend for Renderer {
     fn draw(&mut self, regs: &[u32], shaders: &ShaderState, packet: &draw::DrawPacket) -> bool {
-        match self.try_draw(regs, shaders, packet) {
+        let t0 = std::time::Instant::now();
+        let r = self.try_draw(regs, shaders, packet);
+        self.frame_stats.us_draw += t0.elapsed().as_micros() as u64;
+        match r {
             Ok(drawn) => drawn,
             Err(e) => {
                 self.log_once(format!("draw failed: {e:#}"));
@@ -1514,7 +1545,10 @@ impl Backend for Renderer {
     }
 
     fn resolve(&mut self, regs: &[u32]) -> bool {
-        match self.try_resolve(regs) {
+        let t0 = std::time::Instant::now();
+        let r = self.try_resolve(regs);
+        self.frame_stats.us_resolve += t0.elapsed().as_micros() as u64;
+        match r {
             Ok(done) => done,
             Err(e) => {
                 self.log_once(format!("resolve failed: {e:#}"));
@@ -1537,7 +1571,7 @@ impl Backend for Renderer {
         self.frame = frame;
         let s = std::mem::take(&mut self.frame_stats);
         let line = format!(
-            "frame {frame}: {} drawn, {} skipped (shader {}, other {}), {} no-op, {} resolves, {} pipelines, {} textures uploaded",
+            "frame {frame}: {} drawn, {} skipped (shader {}, other {}), {} no-op, {} resolves, {} pipelines, {} textures uploaded ({} hashed); {} submits ({} for textures); ms: draws {:.1} (textures {:.1}) resolves {:.1} submits {:.1}",
             s.drawn,
             s.skipped_shader + s.skipped_other,
             s.skipped_shader,
@@ -1545,14 +1579,22 @@ impl Backend for Renderer {
             s.noop,
             s.resolves,
             s.pipelines,
-            s.textures_uploaded
+            s.textures_uploaded,
+            s.textures_hashed,
+            s.submits,
+            s.texture_waits,
+            s.us_draw as f64 / 1000.0,
+            s.us_texture as f64 / 1000.0,
+            s.us_resolve as f64 / 1000.0,
+            s.us_submit as f64 / 1000.0,
         );
         if frame <= 5 || frame % 150 == 0 {
             tracing::info!("[vk] {line}");
         } else {
             tracing::debug!("[vk] {line}");
         }
-        self.resolved.retain(|_, (_, f)| *f + 2 >= frame);
+        // Every texture is checked again next frame anyway.
+        self.resolved.clear();
     }
 
     fn summary(&self) -> String {

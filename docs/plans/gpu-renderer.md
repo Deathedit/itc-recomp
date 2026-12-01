@@ -75,6 +75,8 @@ draws are counted and skipped and resolves fill their destination with the last 
 - Depth resolves (logged and skipped), resolve sample select, 8/16 bpp resolves on the GPU.
 - Polygon offset, point sprites, alpha-to-mask, primitive restart in lists, user clip planes, flat
   interpolation, memexport.
-- Performance: a submit + wait at every fence and RPTR update (~7 per frame at the title); one set 1
+- Performance: a submit + wait at every fence and RPTR update (~7 per frame at the title, ~230 in the
+  attract race, which drops it to ~4.5 frames/s). Next step: GPU-written fences (vkCmdUpdateBuffer
+  into the imported memory) and non-blocking submits with per-submission ring/pool reuse; one set 1
   write of 96 descriptors per distinct texture binding; pipeline creation on the CP thread with no
   `VkPipelineCache`.
