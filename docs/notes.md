@@ -135,5 +135,4 @@ Build: `cargo run --release -p itc-recomp -- config/itc.toml` once (generated/ i
 - Boot file order: DEBFONT.XPR, txr_xact.xgs, BUILD.TOC/BUILD_CRS.TOC/.DAT, SB_SYSTEM_SE.XWB/.XSB,
   TXR\MOVIE\UBI_LOGO.wmv (the startup movie, WMV via XMEDIA, decoded on the guest CPU).
 - Network stubs hit at boot (socket/bind/ioctlsocket/XNetGetTitleXnAddr/XNetXnAddrToMachineId): harmless.
-- To fix: NtSuspendThread on the calling thread (threads 12–14) is logged thousands of times and not
-  honoured; implement self-suspend (block until NtResumeThread).
+- NtSuspendThread on the calling thread now blocks until resumed (was logged thousands of times and ignored).
