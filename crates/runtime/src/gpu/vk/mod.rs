@@ -58,6 +58,25 @@ struct RenderTarget {
     format: vk::Format,
     width: u32,
     height: u32,
+    /// k_8_8_8_8 targets: an sRGB view for k_8_8_8_8_GAMMA draws (the
+    /// image holds the gamma-encoded bits, as EDRAM does).
+    srgb_view: vk::ImageView,
+    /// Depth targets: depth-only and stencil-only views (depth resolves).
+    depth_view: vk::ImageView,
+    stencil_view: vk::ImageView,
+}
+
+/// EDRAM storage format of a colour target: the _AS_ variants and gamma
+/// share their base format's bits (Xenia's render target cache does the
+/// same), so one image serves them all.
+fn rt_storage_format(f: u32) -> u32 {
+    use regs::color_format::*;
+    match f {
+        K_8_8_8_8_GAMMA => K_8_8_8_8,
+        K_2_10_10_10_AS_10_10_10_10 => K_2_10_10_10,
+        K_2_10_10_10_FLOAT_AS_16_16_16_16 => K_2_10_10_10_FLOAT,
+        f => f,
+    }
 }
 
 struct Texture {
@@ -120,7 +139,7 @@ struct UntileParams {
     log_bpb: u32,
     dst_word: u32,
     row_blocks: u32,
-    _pad: u32,
+    convert: u32,
 }
 
 /// Device-local rows the untile shader writes before the image copy.
@@ -147,6 +166,8 @@ struct PipelineKey {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct PassKey {
     colors: [Option<RtKey>; 4],
+    /// Colour targets drawn through their sRGB view (k_8_8_8_8_GAMMA).
+    gamma: [bool; 4],
     depth: Option<RtKey>,
 }
 
@@ -243,6 +264,11 @@ struct ResolveCompute {
     /// The texture untile pipeline (reads the shadow) and its output rows.
     untile_set_layout: vk::DescriptorSetLayout,
     untile_layout: vk::PipelineLayout,
+    /// The depth resolve (depth + stencil views).
+    depth_set_layout: vk::DescriptorSetLayout,
+    depth_layout: vk::PipelineLayout,
+    depth_pipeline: vk::Pipeline,
+    depth_module: vk::ShaderModule,
     untile_pipeline: vk::Pipeline,
     untile_module: vk::ShaderModule,
     scratch: vk::Buffer,
@@ -634,6 +660,19 @@ impl Renderer {
                 let untile_pipeline = d
                     .create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(untile_layout)], None)
                     .map_err(|(_, e)| anyhow!("untile compute pipeline: {e}"))?[0];
+                let db = [
+                    sb(0, vk::DescriptorType::STORAGE_BUFFER),
+                    sb(1, vk::DescriptorType::SAMPLED_IMAGE),
+                    sb(2, vk::DescriptorType::UNIFORM_BUFFER),
+                    sb(3, vk::DescriptorType::SAMPLED_IMAGE),
+                ];
+                let depth_set_layout = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&db), None)?;
+                let depth_layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[depth_set_layout]), None)?;
+                let depth_module = gpu.shader_module(&host_shaders::resolve_depth_cs()?)?;
+                let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(depth_module).name(c"main");
+                let depth_pipeline = d
+                    .create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(depth_layout)], None)
+                    .map_err(|(_, e)| anyhow!("depth resolve pipeline: {e}"))?[0];
                 let (scratch, scratch_memory) =
                     gpu.device_buffer(UNTILE_SCRATCH, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC)?;
                 Some(ResolveCompute {
@@ -645,6 +684,10 @@ impl Renderer {
                     shadow_memory,
                     untile_set_layout,
                     untile_layout,
+                    depth_set_layout,
+                    depth_layout,
+                    depth_pipeline,
+                    depth_module,
                     untile_pipeline,
                     untile_module,
                     scratch,
@@ -785,7 +828,7 @@ impl Renderer {
         let sizes = [
             vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: POOL_SETS * TEX_BINDINGS },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: POOL_SETS * 2 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: POOL_SETS },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: POOL_SETS * 2 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: POOL_SETS },
         ];
         Ok(unsafe { self.gpu.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(POOL_SETS).pool_sizes(&sizes), None)? })
@@ -1001,7 +1044,25 @@ impl Renderer {
                 (color_vk_format(key.format), vk::ImageUsageFlags::COLOR_ATTACHMENT, vk::ImageAspectFlags::COLOR)
             };
             let usage = usage | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED;
-            let (image, memory, view) = self.gpu.image_aspect(format, w, h, usage, aspect)?;
+            let mutable = format == vk::Format::R8G8B8A8_UNORM;
+            let flags = if mutable { vk::ImageCreateFlags::MUTABLE_FORMAT } else { vk::ImageCreateFlags::empty() };
+            let (image, memory, view) = self.gpu.image_aspect(format, w, h, usage, aspect, flags)?;
+            let sub_view = |format: vk::Format, aspect: vk::ImageAspectFlags| unsafe {
+                self.gpu.device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(format)
+                        .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1)),
+                    None,
+                )
+            };
+            let srgb_view = if mutable { sub_view(vk::Format::R8G8B8A8_SRGB, vk::ImageAspectFlags::COLOR)? } else { vk::ImageView::null() };
+            let (depth_view, stencil_view) = if key.is_depth() {
+                (sub_view(format, vk::ImageAspectFlags::DEPTH)?, sub_view(format, vk::ImageAspectFlags::STENCIL)?)
+            } else {
+                (vk::ImageView::null(), vk::ImageView::null())
+            };
             self.begin()?;
             self.end_pass();
             self.to_general(image, aspect, 1);
@@ -1021,7 +1082,7 @@ impl Renderer {
             }
             self.barrier();
             tracing::info!("[vk] render target {key:X?}: {format:?} {w}x{h}");
-            self.rts.insert(key, RenderTarget { image, memory, view, format, width: w, height: h });
+            self.rts.insert(key, RenderTarget { image, memory, view, format, width: w, height: h, srgb_view, depth_view, stencil_view });
         }
         Ok(&self.rts[&key])
     }
@@ -1056,7 +1117,7 @@ impl Renderer {
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
         let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology).primitive_restart_enable(restart);
         let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-        let rs = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).line_width(1.0);
+        let rs = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).line_width(1.0).depth_bias_enable(true);
         let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let ds = vk::PipelineDepthStencilStateCreateInfo::default();
         let attachments: Vec<_> = (0..4)
@@ -1092,6 +1153,7 @@ impl Renderer {
             vk::DynamicState::DEPTH_COMPARE_OP,
             vk::DynamicState::STENCIL_TEST_ENABLE,
             vk::DynamicState::STENCIL_OP,
+            vk::DynamicState::DEPTH_BIAS,
         ];
         let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
         let has_stencil = key.depth != vk::Format::UNDEFINED;
@@ -1126,14 +1188,14 @@ impl Renderer {
         self.end_pass();
         let mut colors = Vec::new();
         let (mut w, mut h) = (u32::MAX, u32::MAX);
-        for c in key.colors {
+        for (i, c) in key.colors.iter().enumerate() {
             let mut a = vk::RenderingAttachmentInfo::default()
                 .image_layout(vk::ImageLayout::GENERAL)
                 .load_op(vk::AttachmentLoadOp::LOAD)
                 .store_op(vk::AttachmentStoreOp::STORE);
             if let Some(k) = c {
-                let rt = &self.rts[&k];
-                a = a.image_view(rt.view);
+                let rt = &self.rts[k];
+                a = a.image_view(if key.gamma[i] && rt.srgb_view != vk::ImageView::null() { rt.srgb_view } else { rt.view });
                 (w, h) = (w.min(rt.width), h.min(rt.height));
             }
             colors.push(a);
@@ -1453,7 +1515,8 @@ impl Renderer {
     /// Whether the untile shader can load this texture from the shadow.
     fn gpu_untile_ok(&self, layout: &texture::Layout) -> bool {
         let i = &layout.info;
-        if self.resolve_cs.is_none() || layout.volume || i.convert != texture::Convert::Copy || !matches!(i.bpb, 4 | 8 | 16) {
+        let convert_ok = i.convert == texture::Convert::Copy || matches!(i.convert, texture::Convert::Depth24Unorm | texture::Convert::Depth24Float);
+        if self.resolve_cs.is_none() || layout.volume || !convert_ok || !matches!(i.bpb, 4 | 8 | 16) {
             return false;
         }
         let bytes: u64 = layout.levels.iter().map(|l| (l.width_blocks as u64 * l.height_blocks as u64 * i.bpb as u64).next_multiple_of(256)).sum();
@@ -1492,7 +1555,11 @@ impl Renderer {
                     log_bpb: i.bpb.trailing_zeros(),
                     dst_word: (offset / 4) as u32,
                     row_blocks: level.width_blocks,
-                    _pad: 0,
+                    convert: match i.convert {
+                        texture::Convert::Depth24Unorm => 1,
+                        texture::Convert::Depth24Float => 2,
+                        _ => 0,
+                    },
                 };
                 let bytes = unsafe { std::slice::from_raw_parts(&params as *const _ as *const u8, std::mem::size_of::<UntileParams>()) };
                 let off = self.ring.alloc(bytes.len() as u64, self.ubo_align).unwrap();
@@ -1618,7 +1685,7 @@ impl Renderer {
 
         // Render targets.
         let surface = SurfaceInfo::decode(regs[regs::RB_SURFACE_INFO as usize]);
-        let mut pass = PassKey { colors: [None; 4], depth: None };
+        let mut pass = PassKey { colors: [None; 4], gamma: [false; 4], depth: None };
         let mut colors = [vk::Format::UNDEFINED; 4];
         let mut masks = [0u32; 4];
         let mut blend = [0u32; 4];
@@ -1633,8 +1700,13 @@ impl Renderer {
                     continue;
                 }
                 let ci = ColorInfo::decode(regs[regs::COLOR_INFO[i] as usize]);
-                let key = RtKey { base: ci.base, pitch: surface.pitch, format: ci.format, msaa: surface.msaa };
+                let key = RtKey { base: ci.base, pitch: surface.pitch, format: rt_storage_format(ci.format), msaa: surface.msaa };
+                let gamma = ci.format == regs::color_format::K_8_8_8_8_GAMMA;
                 colors[i] = self.render_target(key)?.format;
+                if gamma && colors[i] == vk::Format::R8G8B8A8_UNORM {
+                    colors[i] = vk::Format::R8G8B8A8_SRGB;
+                    pass.gamma[i] = true;
+                }
                 pass.colors[i] = Some(key);
                 masks[i] = m;
                 blend[i] = regs[regs::BLENDCONTROL[i] as usize];
@@ -1788,8 +1860,29 @@ impl Renderer {
 
         // Record.
         self.begin_pass(pass)?;
-        let d = &self.gpu.device;
         let sc = ScModeCntl::decode(regs[regs::PA_SU_SC_MODE_CNTL as usize]);
+        if topology == Topology::PointList && !self.logged.contains("points") {
+            self.logged.insert("points".into());
+            tracing::warn!("[vk] point lists drawn as 1-pixel points (no sprite size or coordinates yet)");
+        }
+        // Polygon offset: one bias for both faces in Vulkan, the front's if
+        // enabled (Xenia's preferred face). The offset is in depth units
+        // (x 2^24: the minimum resolvable difference of 24-bit depth), the
+        // scale in 1/16 subpixel units.
+        let polygonal = !matches!(topology, Topology::PointList | Topology::LineList | Topology::LineStrip);
+        let (bias_scale, bias_offset) = {
+            let raw = regs[regs::PA_SU_SC_MODE_CNTL as usize];
+            let para = raw >> 13 & 1 != 0;
+            if polygonal && sc.poly_offset_front && !sc.cull_front {
+                (regs::f(regs, regs::PA_SU_POLY_OFFSET_FRONT_SCALE), regs::f(regs, regs::PA_SU_POLY_OFFSET_FRONT_SCALE + 1))
+            } else if polygonal && sc.poly_offset_back && !sc.cull_back {
+                (regs::f(regs, regs::PA_SU_POLY_OFFSET_FRONT_SCALE + 2), regs::f(regs, regs::PA_SU_POLY_OFFSET_FRONT_SCALE + 3))
+            } else if !polygonal && para {
+                (regs::f(regs, regs::PA_SU_POLY_OFFSET_FRONT_SCALE), regs::f(regs, regs::PA_SU_POLY_OFFSET_FRONT_SCALE + 1))
+            } else {
+                (0.0, 0.0)
+            }
+        };
         let (sx0, sy0, sx1, sy1, offset_disable) =
             regs::scissor(regs[regs::PA_SC_WINDOW_SCISSOR_TL as usize], regs[regs::PA_SC_WINDOW_SCISSOR_BR as usize]);
         let (mut x0, mut y0, mut x1, mut y1) = (sx0, sy0, sx1, sy1);
@@ -1815,6 +1908,7 @@ impl Renderer {
             }
             c
         };
+        let d = &self.gpu.device;
         let sop = |f, fail, pass, zfail| {
             (vk::StencilOp::from_raw(fail as i32), vk::StencilOp::from_raw(pass as i32), vk::StencilOp::from_raw(zfail as i32), vk::CompareOp::from_raw(f as i32))
         };
@@ -1848,6 +1942,7 @@ impl Renderer {
             d.cmd_set_stencil_reference(self.cmd, vk::StencilFaceFlags::BACK, br);
             d.cmd_set_stencil_compare_mask(self.cmd, vk::StencilFaceFlags::BACK, bm);
             d.cmd_set_stencil_write_mask(self.cmd, vk::StencilFaceFlags::BACK, bw);
+            d.cmd_set_depth_bias(self.cmd, bias_offset * 16_777_216.0, 0.0, bias_scale / 16.0);
             d.cmd_draw_indexed(self.cmd, indices.len() as u32, 1, 0, 0, 0);
         }
         self.stats.drawn += 1;
@@ -1863,7 +1958,7 @@ impl Renderer {
             RtKey { base: di.base, pitch: surface.pitch, format: 0x100 | di.format, msaa: surface.msaa }
         } else {
             let ci = ColorInfo::decode(regs[regs::COLOR_INFO[r.control.src_select as usize] as usize]);
-            RtKey { base: ci.base, pitch: surface.pitch, format: ci.format, msaa: surface.msaa }
+            RtKey { base: ci.base, pitch: surface.pitch, format: rt_storage_format(ci.format), msaa: surface.msaa }
         };
         self.begin()?;
         self.end_pass();
@@ -1875,15 +1970,17 @@ impl Renderer {
         self.frame_stats.resolves += 1;
         let (x0, y0, x1, y1) = r.rect;
         let (w, h) = ((x1 - x0).max(0) as u32, (y1 - y0).max(0) as u32);
-        let copy = r.control.command != 3 && !src_key.is_depth() && resolve::dest_bpp(r.dest.format).is_some();
-        if r.control.command != 3 && src_key.is_depth() {
-            self.log_once("depth resolves are not copied yet".into());
+        let depth = src_key.is_depth();
+        // Depth goes out as its 32-bit EDRAM word, whatever the 32 bpp destination format.
+        let log_bpp = if depth { (resolve::dest_bpp(r.dest.format) == Some(4)).then_some(2) } else { host_shaders::resolve_cs_log_bpp(r.dest.format) };
+        let copy = r.control.command != 3 && resolve::dest_bpp(r.dest.format).is_some() && (!depth || (log_bpp.is_some() && self.resolve_cs.is_some()));
+        if r.control.command != 3 && depth && !copy {
+            self.log_once(format!("depth resolve to format {} not copied (needs the compute path, 32 bpp)", r.dest.format));
         }
-        if copy && resolve::dest_bpp(r.dest.format).is_none() {
+        if r.control.command != 3 && resolve::dest_bpp(r.dest.format).is_none() {
             self.log_once(format!("resolve destination format {} not supported", r.dest.format));
         }
         let (sx, sy) = (x0 + r.src_offset.0, y0 + r.src_offset.1);
-        let log_bpp = host_shaders::resolve_cs_log_bpp(r.dest.format);
         if copy && w > 0 && h > 0 && sx >= 0 && sy >= 0 && self.resolve_cs.is_some() && log_bpp.is_some() {
             // Clipped to the source image and the destination surface.
             let w = w.min(iw.saturating_sub(sx as u32)).min(r.dest_pitch.saturating_sub(x0 as u32));
@@ -1897,7 +1994,7 @@ impl Renderer {
                 pitch: r.dest_pitch,
                 tiled: (!r.dest.linear) as u32,
                 endian: r.dest.endian & 3,
-                format: r.dest.format,
+                format: if depth { src_key.format & 1 } else { r.dest.format },
                 swap: r.dest.swap as u32,
                 scale: 2f32.powi(r.dest.exp_bias),
                 log_bpp,
@@ -1929,23 +2026,32 @@ impl Renderer {
                 self.dirty = true;
                 self.barrier();
             }
-            let view = self.rts[&src_key].view;
-            let set_layout = self.resolve_cs.as_ref().unwrap().set_layout;
+            let (view, stencil_view) = {
+                let rt = &self.rts[&src_key];
+                if depth { (rt.depth_view, rt.stencil_view) } else { (rt.view, vk::ImageView::null()) }
+            };
+            let (set_layout, pipeline, playout) = {
+                let c = self.resolve_cs.as_ref().unwrap();
+                if depth { (c.depth_set_layout, c.depth_pipeline, c.depth_layout) } else { (c.set_layout, c.pipeline, c.layout) }
+            };
             let set = self.alloc_set(set_layout)?;
-            let c = self.resolve_cs.as_ref().unwrap();
             let d = &self.gpu.device;
             let buf = [vk::DescriptorBufferInfo { buffer: shadow, offset: 0, range: vk::WHOLE_SIZE }];
             let img = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }];
+            let stencil = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: stencil_view, image_layout: vk::ImageLayout::GENERAL }];
             let ubo = [vk::DescriptorBufferInfo { buffer: self.ring.buffer, offset: off, range: bytes.len() as u64 }];
-            let writes = [
+            let mut writes = vec![
                 vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buf),
                 vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&img),
                 vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&ubo),
             ];
+            if depth {
+                writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(3).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&stencil));
+            }
             unsafe {
                 d.update_descriptor_sets(&writes, &[]);
-                d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, c.pipeline);
-                d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, c.layout, 0, &[set], &[]);
+                d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+                d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, playout, 0, &[set], &[]);
                 d.cmd_dispatch(self.cmd, w.div_ceil(8), h.div_ceil(8), 1);
             }
             self.dirty = true;
@@ -1978,7 +2084,7 @@ impl Renderer {
             self.pending.push((start, end, self.submitted + 1));
             self.resolve_gen += 1;
             self.resolved.push((start, end, self.resolve_gen));
-        } else if copy && w > 0 && h > 0 && sx >= 0 && sy >= 0 {
+        } else if copy && !depth && w > 0 && h > 0 && sx >= 0 && sy >= 0 {
             let w = w.min(iw.saturating_sub(sx as u32));
             let h = h.min(ih.saturating_sub(sy as u32));
             let bpp = format_bytes(format) as u64;
@@ -2011,7 +2117,7 @@ impl Renderer {
         if r.control.color_clear || r.control.depth_clear {
             let color_key = {
                 let ci = ColorInfo::decode(regs[regs::COLOR_INFO[(r.control.src_select & 3) as usize] as usize]);
-                RtKey { base: ci.base, pitch: surface.pitch, format: ci.format, msaa: surface.msaa }
+                RtKey { base: ci.base, pitch: surface.pitch, format: rt_storage_format(ci.format), msaa: surface.msaa }
             };
             if r.control.color_clear && r.control.src_select < 4 {
                 let img = self.render_target(color_key)?.image;
@@ -2189,6 +2295,10 @@ impl Drop for Renderer {
                 d.destroy_buffer(c.shadow, None);
                 d.free_memory(c.shadow_memory, None);
                 d.destroy_pipeline(c.untile_pipeline, None);
+                d.destroy_pipeline(c.depth_pipeline, None);
+                d.destroy_shader_module(c.depth_module, None);
+                d.destroy_pipeline_layout(c.depth_layout, None);
+                d.destroy_descriptor_set_layout(c.depth_set_layout, None);
                 d.destroy_shader_module(c.untile_module, None);
                 d.destroy_pipeline_layout(c.untile_layout, None);
                 d.destroy_descriptor_set_layout(c.untile_set_layout, None);
@@ -2196,7 +2306,11 @@ impl Drop for Renderer {
                 d.free_memory(c.scratch_memory, None);
             }
             for (_, rt) in self.rts.drain() {
-                d.destroy_image_view(rt.view, None);
+                for v in [rt.view, rt.srgb_view, rt.depth_view, rt.stencil_view] {
+                    if v != vk::ImageView::null() {
+                        d.destroy_image_view(v, None);
+                    }
+                }
                 d.destroy_image(rt.image, None);
                 d.free_memory(rt.memory, None);
             }
@@ -2240,4 +2354,24 @@ impl Drop for Renderer {
 
 pub fn create() -> Result<Box<Renderer>> {
     Renderer::new().map(Box::new).context("creating the Vulkan renderer")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aliased_colour_formats_share_storage() {
+        use regs::color_format::*;
+        assert_eq!(rt_storage_format(K_8_8_8_8_GAMMA), K_8_8_8_8);
+        assert_eq!(rt_storage_format(K_2_10_10_10_FLOAT_AS_16_16_16_16), K_2_10_10_10_FLOAT);
+        assert_eq!(rt_storage_format(K_2_10_10_10_AS_10_10_10_10), K_2_10_10_10);
+        assert_eq!(rt_storage_format(K_16_16_FLOAT), K_16_16_FLOAT);
+        for f in 0..16 {
+            // One host format per EDRAM storage format.
+            assert_eq!(color_vk_format(rt_storage_format(f)), color_vk_format(f), "format {f}");
+            assert!(!is_64bpp(rt_storage_format(f)) || is_64bpp(f));
+        }
+        assert!(!is_64bpp(K_2_10_10_10_FLOAT_AS_16_16_16_16));
+    }
 }

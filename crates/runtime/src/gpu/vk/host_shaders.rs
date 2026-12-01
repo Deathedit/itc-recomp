@@ -85,10 +85,87 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
+/// Depth resolve: the EDRAM depth/stencil word (24-bit depth, unorm or 20e4
+/// float as the target's format says, over the 8-bit stencil), tiled and
+/// endian-swapped like a 32 bpp colour resolve. `format` is the depth
+/// format (0 D24S8, 1 D24FS8).
+const RESOLVE_DEPTH_CS: &str = r#"
+struct Params {
+    src: vec2<i32>,
+    dst: vec2<u32>,
+    size: vec2<u32>,
+    dest_word: u32,
+    pitch: u32,
+    tiled: u32,
+    endian: u32,
+    format: u32,
+    swap: u32,
+    scale: f32,
+    log_bpp: u32,
+    _pad: vec2<u32>,
+}
+@group(0) @binding(0) var<storage, read_write> mem: array<u32>;
+@group(0) @binding(1) var depth_image: texture_depth_2d;
+@group(0) @binding(2) var<uniform> p: Params;
+@group(0) @binding(3) var stencil_image: texture_2d<u32>;
+
+fn swap_endian(v: u32, e: u32) -> u32 {
+    switch e {
+        case 1u: { return ((v & 0x00FF00FFu) << 8u) | ((v >> 8u) & 0x00FF00FFu); }
+        case 2u: { return ((v & 0xFFu) << 24u) | ((v & 0xFF00u) << 8u) | ((v >> 8u) & 0xFF00u) | (v >> 24u); }
+        case 3u: { return (v << 16u) | (v >> 16u); }
+        default: { return v; }
+    }
+}
+
+fn tiled_offset(x: i32, y: i32, width: i32, log_bpb: u32) -> i32 {
+    let aligned = (width + 31) & ~31;
+    let macro_ = ((x >> 5u) + (y >> 5u) * (aligned >> 5u)) << (log_bpb + 7u);
+    let micro = ((x & 7) + ((y & 0xE) << 2u)) << log_bpb;
+    let offset = macro_ + ((micro & ~0xF) << 1u) + (micro & 0xF) + ((y & 1) << 4u);
+    let bytes = ((offset & ~0x1FF) << 3u) + ((y & 16) << 7u) + ((offset & 0x1C0) << 2u)
+        + (((((y & 8) >> 2u) + (x >> 3u)) & 3) << 6u) + (offset & 0x3F);
+    return bytes >> log_bpb;
+}
+
+fn to_float24(f: f32) -> u32 {
+    let c = clamp(f, 0.0, 1.9999999);
+    if (c < 6.1035156e-5) { return u32(c / 6.1035156e-5 * 1048576.0); }
+    let bits = bitcast<u32>(c);
+    let e = ((bits >> 23u) & 0xFFu) - 112u;
+    return (e << 20u) | ((bits >> 3u) & 0xFFFFFu);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.size.x || id.y >= p.size.y) { return; }
+    let at = p.src + vec2<i32>(id.xy);
+    let d = textureLoad(depth_image, at, 0);
+    let s = textureLoad(stencil_image, at, 0).x & 0xFFu;
+    var v: u32;
+    if (p.format != 0u) { v = to_float24(d); } else { v = u32(clamp(d, 0.0, 1.0) * 16777215.0 + 0.5); }
+    let word_value = (v << 8u) | s;
+    let x = i32(p.dst.x + id.x);
+    let y = i32(p.dst.y + id.y);
+    var block: u32;
+    if (p.tiled != 0u) {
+        block = u32(tiled_offset(x, y, i32(p.pitch), 2u));
+    } else {
+        block = u32(y) * p.pitch + u32(x);
+    }
+    mem[p.dest_word + block] = swap_endian(word_value, p.endian);
+}
+"#;
+
+pub fn resolve_depth_cs() -> Result<Vec<u32>> {
+    compile(RESOLVE_DEPTH_CS)
+}
+
 /// Texture untile: one invocation per block of a level slice; reads the
 /// device-local copy of guest memory (where resolves leave their output),
 /// swaps and untiles, and writes tight rows for vkCmdCopyBufferToImage.
-/// Same-format textures with 4, 8 or 16 bytes per block.
+/// Same-format textures with 4, 8 or 16 bytes per block, and 24-bit depth
+/// to float (`convert` 1 unorm, 2 20e4).
 const UNTILE_CS: &str = r#"
 struct Params {
     src_word: u32,
@@ -102,7 +179,7 @@ struct Params {
     log_bpb: u32,
     dst_word: u32,
     row_blocks: u32,
-    _pad: u32,
+    convert: u32,
 }
 @group(0) @binding(0) var<storage, read> src: array<u32>;
 @group(0) @binding(1) var<storage, read_write> dst: array<u32>;
@@ -141,6 +218,20 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let words = 1u << (p.log_bpb - 2u);
     let s = p.src_word + block * words;
     let d = p.dst_word + (id.y * p.row_blocks + id.x) * words;
+    if (p.convert != 0u) {
+        // 24-bit depth over stencil to a float.
+        let v = swap_endian(src[s], p.endian) >> 8u;
+        var f: f32;
+        if (p.convert == 1u) {
+            f = f32(v) / 16777215.0;
+        } else {
+            let e = (v >> 20u) & 0xFu;
+            let m = v & 0xFFFFFu;
+            if (e == 0u) { f = f32(m) / 1048576.0 * 6.1035156e-5; } else { f = bitcast<f32>(((e + 112u) << 23u) | (m << 3u)); }
+        }
+        dst[d] = bitcast<u32>(f);
+        return;
+    }
     for (var k = 0u; k < words; k++) {
         dst[d + k] = swap_endian(src[s + k], p.endian);
     }
@@ -321,7 +412,7 @@ pub fn textured_ps() -> Result<Vec<u32>> {
 mod tests {
     #[test]
     fn test_shaders_compile() {
-        for s in [super::resolve_cs(), super::test_vs(), super::test_ps(), super::textured_vs(), super::textured_ps()] {
+        for s in [super::resolve_cs(), super::resolve_depth_cs(), super::untile_cs(), super::test_vs(), super::test_ps(), super::textured_vs(), super::textured_ps()] {
             assert_eq!(s.unwrap()[0], 0x0723_0203);
         }
     }

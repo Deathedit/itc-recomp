@@ -247,9 +247,26 @@ impl Gpu {
         usage: vk::ImageUsageFlags,
         view_type: vk::ImageViewType,
     ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
+        self.image_flags(ty, format, w, h, depth, layers, levels, usage, view_type, vk::ImageCreateFlags::empty())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn image_flags(
+        &self,
+        ty: vk::ImageType,
+        format: vk::Format,
+        w: u32,
+        h: u32,
+        depth: u32,
+        layers: u32,
+        levels: u32,
+        usage: vk::ImageUsageFlags,
+        view_type: vk::ImageViewType,
+        extra: vk::ImageCreateFlags,
+    ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
         unsafe {
             let d = &self.device;
-            let flags = if view_type == vk::ImageViewType::CUBE { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() };
+            let flags = extra | if view_type == vk::ImageViewType::CUBE { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() };
             let image = d.create_image(
                 &vk::ImageCreateInfo::default()
                     .flags(flags)
@@ -298,8 +315,9 @@ impl Gpu {
         h: u32,
         usage: vk::ImageUsageFlags,
         aspect: vk::ImageAspectFlags,
+        flags: vk::ImageCreateFlags,
     ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
-        let (image, memory, view) = self.image(vk::ImageType::TYPE_2D, format, w, h, 1, 1, usage, vk::ImageViewType::TYPE_2D)?;
+        let (image, memory, view) = self.image_flags(vk::ImageType::TYPE_2D, format, w, h, 1, 1, 1, usage, vk::ImageViewType::TYPE_2D, flags)?;
         if aspect == vk::ImageAspectFlags::COLOR {
             return Ok((image, memory, view));
         }
