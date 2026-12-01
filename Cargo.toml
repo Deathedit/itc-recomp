@@ -14,6 +14,7 @@ abi = { path = "crates/abi" }
 xex = { path = "crates/xex" }
 ppc = { path = "crates/ppc" }
 analyse = { path = "crates/analyse" }
+xenos = { path = "crates/xenos" }
 aes = "0.8"
 anyhow = "1"
 toml = "0.8"

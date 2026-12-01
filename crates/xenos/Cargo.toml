@@ -1,0 +1,10 @@
+[package]
+name = "xenos"
+description = "Xenos (Xbox 360 GPU) shader microcode -> SPIR-V. A Rust port of hedge-dev/XenosRecomp's decoding and ALU semantics, emitting WGSL compiled by naga."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true

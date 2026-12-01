@@ -1,0 +1,120 @@
+//! Xenos shader microcode → SPIR-V. **The API and the binding layout in this
+//! file are the contract** with the runtime's renderer (`docs/plans/gpu.md`);
+//! change them only through the coordinator.
+//!
+//! Input is raw microcode as the GPU sees it (from PM4 IM_LOAD /
+//! IM_LOAD_IMMEDIATE, big-endian dwords already converted to host u32), not
+//! a D3D shader container: everything comes from the instructions (vfetch
+//! carries format/stride/offset, tfetch carries dimension and slot) plus a
+//! few register-derived `Options`.
+
+use anyhow::Result;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Stage {
+    Vertex,
+    Pixel,
+}
+
+/// Register-derived inputs that change the translation (part of the
+/// runtime's shader cache key together with the microcode hash).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct Options {
+    /// SQ_PROGRAM_CNTL: number of interpolators (VS exports / PS inputs).
+    pub interpolator_count: u8,
+    /// SQ_CONTEXT_MISC param_gen: PS register that receives the pixel
+    /// position (and facing), if enabled.
+    pub ps_param_gen: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextureDim {
+    D1,
+    D2,
+    D3,
+    Cube,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TextureUse {
+    /// Fetch constant slot 0..31.
+    pub slot: u8,
+    pub dim: TextureDim,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ShaderInfo {
+    /// Vertex fetch constant slots read by vfetch (fetch constant index =
+    /// slot*3 + sub-index in the 96 vertex fetch dwords pairs): as
+    /// `(fetch_constant_index 0..95)`, i.e. the 2-dword vertex fetch constant.
+    pub vertex_fetch_constants: Vec<u8>,
+    pub textures: Vec<TextureUse>,
+    /// PS: colour targets written (bit i = oC i). VS: 0.
+    pub color_targets: u8,
+    pub writes_depth: bool,
+    pub uses_kill: bool,
+    /// VS: writes oPts (point size).
+    pub writes_point_size: bool,
+    /// Highest interpolator register exported (VS) or read (PS), plus one.
+    pub interpolators: u8,
+}
+
+pub struct Translated {
+    pub spirv: Vec<u32>,
+    pub info: ShaderInfo,
+    /// The generated WGSL, for dumps and debugging.
+    pub wgsl: String,
+}
+
+/// Translate one shader. The entry point is named `main`.
+pub fn translate(_ucode: &[u32], _stage: Stage, _opts: &Options) -> Result<Translated> {
+    anyhow::bail!("xenos::translate not implemented yet")
+}
+
+/// Descriptor set 0 (both stages), see docs/plans/gpu.md.
+pub mod binding {
+    /// Storage buffer, read-only: the 512 MiB guest physical memory as
+    /// `array<u32>` (word i = guest physical bytes 4i..4i+3, raw, i.e. still
+    /// big-endian/GPU-endian as stored; shaders swap per fetch constant).
+    pub const PHYSICAL: u32 = 0;
+    /// Uniform: `array<vec4<f32>, 512>`: float constants, VS c0..c255 at
+    /// 0..255, PS c0..c255 at 256..511 (GPU register 0x4000 + 4*i order).
+    pub const FLOAT_CONSTANTS: u32 = 1;
+    /// Uniform: `struct { bools: array<vec4<u32>, 2>, loops: array<vec4<u32>, 8> }`
+    /// (registers 0x4900.. 8 dwords, 0x4908.. 32 dwords).
+    pub const BOOL_LOOP_CONSTANTS: u32 = 2;
+    /// Uniform: `array<vec4<u32>, 48>`: the 192 fetch constant dwords
+    /// (registers 0x4800..0x48BF; texture slot s = dwords 6s..6s+5; vertex
+    /// fetch constant v = dwords 2v..2v+1).
+    pub const FETCH_CONSTANTS: u32 = 3;
+    /// Uniform: `SystemConstants` below.
+    pub const SYSTEM: u32 = 4;
+    /// Descriptor set 1: combined image samplers. 1D/2D textures at binding
+    /// `slot`, 3D at `TEX3D + slot`, cube at `TEXCUBE + slot`.
+    pub const TEX_SET: u32 = 1;
+    pub const TEX3D: u32 = 32;
+    pub const TEXCUBE: u32 = 64;
+}
+
+/// `binding::SYSTEM` uniform, std140, written by the runtime per draw.
+/// VS: `gl_Position = vec4(pos.xyz * ndc_scale.xyz + ndc_offset.xyz * pos.w, pos.w)`
+/// (the runtime folds the Xenos viewport/VTE, y orientation and the D3D9
+/// half-pixel offset into these; when `flags & FLAG_W_IS_RCP`, the shader
+/// first sets pos.w = 1/pos.w... reserved, not used yet).
+/// PS: alpha test on oC0.a against `alpha_ref` with `alpha_func` (D3D cmp
+/// func 0..7, 7 = always = disabled) → discard.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemConstants {
+    pub ndc_scale: [f32; 4],
+    pub ndc_offset: [f32; 4],
+    pub flags: u32,
+    pub alpha_func: u32,
+    pub alpha_ref: f32,
+    pub point_size: f32,
+    /// Render target size in pixels (for param_gen / vpos).
+    pub target_size: [f32; 2],
+    pub _pad: [f32; 2],
+}
+
+pub const FLAG_W_IS_RCP: u32 = 1;

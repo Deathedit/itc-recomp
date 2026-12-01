@@ -1,0 +1,43 @@
+# Draw path: contract between the shader translator and the renderer
+
+Goal: the game's draws rendered on the host GPU so menus and movies show. Reference for shader
+semantics: hedge-dev/XenosRecomp (`~/Desktop/mxvsatvalive/tools/XenosRecomp`, MIT): `shader_code.h`
+(microcode bitfields), `shader_recompiler.cpp` (fetch/ALU/control flow semantics), `shader_common.h`.
+We port the logic to Rust; we don't link or run it.
+
+## Streams
+- **Shaders** (`crates/xenos`): `xenos::translate(ucode, stage, opts) -> Translated { spirv, info, wgsl }`.
+  Raw microcode (from IM_LOAD), not D3D containers. Emits WGSL (`diagnostic(off, derivative_uniformity);`)
+  and compiles it with naga (wgsl-in → validate → spv-out). Test corpus: the 78 D3DX shader containers in
+  `game/DATA/SHADERS/*.xpu|*.xvu` (container format: XenosRecomp `shader.h`; parse only to extract
+  microcode) plus microcode dumped by the runtime (`ITC_DUMP_SHADERS=dir`).
+- **Renderer** (`crates/runtime/src/gpu/`): register state, shader capture + translation cache, draws,
+  EDRAM render targets as Vulkan images, resolves, clears, textures, present.
+
+## Binding layout (both stages; see `crates/xenos/src/lib.rs` `binding`)
+| set.binding | what |
+|---|---|
+| 0.0 | storage buffer `array<u32>`: guest physical memory (512 MiB), raw bytes (GPU-endian) |
+| 0.1 | uniform `array<vec4<f32>,512>` float constants: VS 0..255, PS 256..511 |
+| 0.2 | uniform bool (8 u32) + loop (32 u32) constants |
+| 0.3 | uniform `array<vec4<u32>,48>`: 192 fetch-constant dwords (0x4800..) |
+| 0.4 | uniform `SystemConstants` (ndc scale/offset, alpha test, point size, target size) |
+| 1.s | combined image sampler for texture fetch slot s (1D/2D); 1.(32+s) 3D; 1.(64+s) cube |
+
+- **Vertex fetch is done in the shader**: vfetch reads the fetch constant (address in dword0 bits 2..31 <<2,
+  endian dword1 bits 0..1, size) from 0.3, loads words from 0.0, swaps per endian, decodes the
+  instruction's format (k_32_32_32_32_FLOAT, k_32_32_32_FLOAT, k_32_32_FLOAT, k_32_FLOAT, k_8_8_8_8,
+  k_2_10_10_10, k_10_11_11, k_11_11_10, k_16_16, k_16_16_16_16, k_16_16_FLOAT, k_16_16_16_16_FLOAT,
+  k_32, k_32_32, ...) with signed/normalized/exp_adjust. So pipelines don't depend on vertex layout;
+  the renderer binds no vertex buffers and draws with `vertex_index` = the guest index value
+  (index buffer converted/uploaded by the renderer, or auto-index).
+- **Textures** are real Vulkan images from the renderer's texture cache (untile/convert on the CPU),
+  so the GPU filters. tfetch → `textureSample*` on binding (TEX_SET, slot / 32+slot / 64+slot).
+- **Interfaces:** VS exports interpolator registers o0..o15 as `@location(i)` (all 16, zero-filled if
+  unwritten), position via `@builtin(position)` using the SystemConstants formula, point size via
+  the system constant. PS reads interpolators r0..r(n-1) from `@location(i)`; outputs oC0..oC3 at
+  `@location(0..3)`, oDepth as frag_depth; alpha test + kill → discard.
+- **Physical memory on the GPU**: preferred = import the guest physical mapping
+  (0xA0000000 window, 512 MiB, memfd MAP_SHARED) with VK_EXT_external_memory_host as one buffer (zero
+  copy, GPU writes from resolves visible to the CPU). Fallback = a device-local mirror the renderer
+  updates for the ranges a draw reads (vertex fetch constants listed in `ShaderInfo`, index buffer).

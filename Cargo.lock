@@ -101,6 +101,397 @@ dependencies = [
 ]
 
 [[package]]
+name = "guest-00"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-01"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-02"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-03"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-04"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-05"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-06"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-07"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-08"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-09"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-10"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-11"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-12"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-13"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-14"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-15"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-16"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-17"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-18"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-19"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-20"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-21"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-22"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-23"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-24"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-25"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-26"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-27"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-28"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-29"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-30"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-31"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-32"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-33"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-34"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-35"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-36"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-37"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-38"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-39"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-40"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-41"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-42"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-43"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-44"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-45"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-46"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-big"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "guest-index"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "guest-00",
+ "guest-01",
+ "guest-02",
+ "guest-03",
+ "guest-04",
+ "guest-05",
+ "guest-06",
+ "guest-07",
+ "guest-08",
+ "guest-09",
+ "guest-10",
+ "guest-11",
+ "guest-12",
+ "guest-13",
+ "guest-14",
+ "guest-15",
+ "guest-16",
+ "guest-17",
+ "guest-18",
+ "guest-19",
+ "guest-20",
+ "guest-21",
+ "guest-22",
+ "guest-23",
+ "guest-24",
+ "guest-25",
+ "guest-26",
+ "guest-27",
+ "guest-28",
+ "guest-29",
+ "guest-30",
+ "guest-31",
+ "guest-32",
+ "guest-33",
+ "guest-34",
+ "guest-35",
+ "guest-36",
+ "guest-37",
+ "guest-38",
+ "guest-39",
+ "guest-40",
+ "guest-41",
+ "guest-42",
+ "guest-43",
+ "guest-44",
+ "guest-45",
+ "guest-46",
+ "guest-big",
+]
+
+[[package]]
 name = "guest-stub"
 version = "0.1.0"
 dependencies = [
@@ -151,7 +542,7 @@ dependencies = [
  "abi",
  "anyhow",
  "ash",
- "guest-stub",
+ "guest-index",
  "libc",
  "sdl3",
  "tracing",
@@ -537,6 +928,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "xenos"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
 ]
 
 [[package]]
