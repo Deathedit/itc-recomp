@@ -288,6 +288,51 @@ unpack in resolves and the luminance adaptation inputs.
   title music and menu sounds from 15 s on, rms 0.02-0.04, peaks 0.25-0.52, no samples over 1.0,
   0 XMA errors, 0 audio underruns. Race (story race): rms 0.059.
 
+### Post-race black screen: a load-timing race (`crates/runtime/src/game/mod.rs`)
+- Symptom: after the first story race the screen stayed black at 30 frames/s. The game drew only
+  clear quads and a front-buffer copy, with no scene. The renderer agent confirmed nothing was
+  predicated away. There were no file or content calls, and the main thread just waited per frame.
+- Scenes: the scene id is at 826032DC and the previous id at 826032E0. 4 = title/main menu,
+  2 = Quest Mode hub, 3 = movie, 1 = race. After a race the game goes back to the hub, scene 2:
+  ctor 82106DB8, vtable 82006B9C. Its init is 82197278, its start callback is vtable slot 9
+  (82197B00), and its update is slot 6 (82197D50).
+- The hub preloads 12 screens in a block at hub+0x350, allocated with 82295398. Each screen has
+  a state at +0x2584 and a loaded flag at +0x2588. 82197278 picks the screen to open (+0x27B68):
+  - 4 (the car shop) when you have no car (save data +0x18B8 <= 0);
+  - 3 when coming from a race whose state *(*826C5B2C+0xA3AF4) is 0 or 1;
+  - else 0 (the results/garage screen).
+  82197B00 runs every frame. It posts command 1, the screens' tick. Once 82197130 sees all 12
+  loaded flags, it posts the command that opens the chosen screen: 6, 0x13 or 0xA. It never
+  posts that command again.
+- Screens dispatch commands through (state, command) tables registered with 82106158. For the
+  results screen (ctor 82190B18), (9, 6) -> 8218D9B8 sets state 4 (open), but state 2 has no
+  entry for command 6. State 2 (8218E420) holds the screen for a 60-frame fade-in, counted on
+  826D841C, before it moves to 9 or 4, however fast the load was.
+- At host speed the hub's load (~32 MB from BUILD.DAT, measured with ITC_LOG_READS) finishes in
+  ~0.45 s. In the trace, all screens were loaded at 126.66 s while the results screen was still in
+  state 2 with the counter at 0x0E of 0x3C. Command 6 was dropped, 8218D9B8 was never called, and
+  every screen ended in state 9 with nothing open. A 12x DVD (~12 MB/s) takes ~2.7 s for the
+  same load, longer than the fade-in.
+- The fix, on by default (`ITC_NO_GAME_FIXES=1` turns it off): `game::install()` swaps the
+  function-table slot of 82197B00 for a wrapper. While any loaded screen is still in state 2, the
+  wrapper zeroes that screen's loaded word for the duration of the original call, so 82197130
+  answers 0, then restores it. The rest of 82197B00 runs, including the tick that advances the
+  fade. The open command goes out on the first frame after the fade, which is the console's
+  order. Each hub entry now waits ~1.7 s (log: `[game] hub ...: holding its start ...` /
+  `fade-in over`). After the race the garage opens with Iwasaki's dialog (frame 4050 of
+  `throttle_first_race.txt`).
+- Condition: this only works while 82197B00 is reached only through the table. Today it is
+  vtable slot 9, called through the 8223D4C0 stub with `bctr`, and there are no direct
+  `bl 0x82197B00` in generated/. A direct call added by a later recompiler change would bypass
+  the fix silently. If that happens, move the fix to a recompiler hook (config/hooks.toml).
+- `ITC_DISC_MBPS=12` (kernel/file.rs, off by default) makes reads from read-only devices (the
+  disc) take bytes/rate in the reading thread, to look for other races of this kind. It also fixes
+  this one without the wrapper, but slows every load, and the race intro alone is ~127 MB.
+  `ITC_LOG_READS=1` logs every read (size, offset, file).
+- Tools used: ITC_WATCH with ITC_WATCH_PEEK (`r4*350*2584`: watched-call arguments followed
+  through pointers), ITC_PEEK (globals), and ITC_SAMPLE (per-thread back-chain histograms). See
+  debug.rs.
+
 ### Saves (`crates/runtime/src/xam.rs`)
 - Where: `<--user dir>/content/<content type:08X>/<package file name>/`, a folder per package
   (type 1 = saved game), plus `<package file name>.name` beside it holding the display name

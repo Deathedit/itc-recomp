@@ -1,0 +1,4 @@
+# From a fresh --user dir: title, profile, main menu, then System (six downs).
+S A S A S A S A    # title, "Choose a Gamer Profile", main menu
+D D D D D D A      # System
+-                  # then nothing
