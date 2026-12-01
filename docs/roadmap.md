@@ -10,7 +10,7 @@ Plan: `docs/plans/abi.md` (contract), the approved plan's milestones:
       memory, EDRAM RTs as images, compute resolves, texture cache). Ubisoft movie, Genki logo, title screen,
       loading tips and the attract race render (`docs/plans/gpu.md`, `docs/plans/gpu-renderer.md`)
 - [x] Renderer performance in 3D: GPU-written fences, non-blocking timeline submits, device-local resolve shadow, GPU untile (race 4.5 → 30 fps, 0 CPU waits per frame; `docs/plans/gpu-renderer.md`)
-- [ ] Renderer gaps: done: texture mips/3D/cube, formats (10_11_11, DXT3A/5A, CTX1, 4:2:2, signed), depth resolves, polygon offset, gamma RT (sRGB), _AS_ format aliasing, MSAA as 1x; left: real MSAA, cross-format EDRAM overlaps, gamma textures, 7e3 clamps, point sprites
+- [ ] Renderer gaps: done: texture mips/3D/cube, formats (10_11_11, DXT3A/5A, CTX1, 4:2:2, signed), depth resolves, polygon offset, gamma RT (sRGB), _AS_ format aliasing, MSAA as 1x, 7e3/16-bit fixed range clamps and RT exp bias, gamma/biased textures (shader), same-format EDRAM overlaps (tile copies), all resolve formats on the GPU (8/16 bpp too); left: real MSAA, cross-format EDRAM overlaps, point sprites
 - [x] Input (SDL3 gamepads with hot-plug and rumble, keyboard, --autopress/--record/--replay), audio (XAudio render driver, SDL3 output, XMA hardware + crates/xma decoder): menus, music, sounds
 - [ ] Saves: device selector + content enumeration/open work; an in-game save/load round trip is not verified yet (see notes "Saves")
-- [ ] Race post-processing: reddish washed-out haze (7e3 HDR target / bloom / luminance adaptation) — compare with real footage
+- [x] Race post-processing: the reddish washed-out haze was 16-bit fixed resolves packed snorm and sampled unorm (fixed; see notes "Renderer round 3")

@@ -76,7 +76,9 @@ pub fn dest_bpp(format: u32) -> Option<u32> {
         | fmt::K_24_8
         | fmt::K_24_8_FLOAT
         | fmt::K_10_11_11
-        | fmt::K_11_11_10 => 4,
+        | fmt::K_11_11_10
+        | fmt::K_10_11_11_AS_16_16_16_16
+        | fmt::K_11_11_10_AS_16_16_16_16 => 4,
         fmt::K_16_16_16_16 | fmt::K_16_16_16_16_FLOAT | fmt::K_32_32_FLOAT => 8,
         fmt::K_32_32_32_32_FLOAT => 16,
         _ => return None,
@@ -88,9 +90,6 @@ fn unorm(v: f32, bits: u32) -> u64 {
     (v.clamp(0.0, 1.0) * max + 0.5) as u64
 }
 
-fn snorm16(v: f32) -> u64 {
-    ((v.clamp(-1.0, 1.0) * 32767.0).round() as i16) as u16 as u64
-}
 
 pub fn f32_to_f16(f: f32) -> u16 {
     let b = f.to_bits();
@@ -141,12 +140,19 @@ pub fn f16_to_f32(h: u16) -> f32 {
 pub fn f32_to_float10_7e3(f: f32) -> u64 {
     let f = f.clamp(0.0, 31.875);
     if f < 0.25 {
-        return (f / 0.25 * 128.0 + 0.5) as u64 & 0x7F;
+        // Denormals; rounding up to 128 gives the smallest normal (0.25).
+        return (f / 0.25 * 128.0 + 0.5) as u64;
     }
     let e = f.log2().floor() as i32;
     let m = ((f / 2f32.powi(e) - 1.0) * 128.0 + 0.5) as u64;
     let (e, m) = if m >= 128 { (e + 1, 0) } else { (e, m) };
     (((e + 3) as u64) << 7 | m).min(0x3FF)
+}
+
+/// The value of a 10-bit 7e3 float.
+pub fn float10_7e3_to_f32(v: u32) -> f32 {
+    let (e, m) = ((v >> 7) & 7, (v & 0x7F) as f32 / 128.0);
+    if e == 0 { m * 0.25 } else { 2f32.powi(e as i32 - 3) * (1.0 + m) }
 }
 
 /// Packs an RGBA colour into a destination texel (component X in the low
@@ -172,9 +178,15 @@ pub fn pack(format: u32, rgba: [f32; 4], swap: bool, exp_bias: i32) -> u64 {
         fmt::K_2_10_10_10_FLOAT_EDRAM => {
             f32_to_float10_7e3(r) | f32_to_float10_7e3(g) << 10 | f32_to_float10_7e3(b) << 20 | unorm(a, 2) << 30
         }
-        fmt::K_16_16 => snorm16(r) | snorm16(g) << 16,
+        // Fixed-point 16-bit destinations are unorm, like 8_8_8_8: the race
+        // resolves its 7e3 scene to k_16_16_16_16 with exp bias -3 and
+        // samples it unsigned with vertex colour 8 to undo the bias, and its
+        // motion vectors (0.5 = still) go through k_16_16 the same way.
+        fmt::K_10_11_11 | fmt::K_10_11_11_AS_16_16_16_16 => unorm(r, 11) | unorm(g, 11) << 11 | unorm(b, 10) << 22,
+        fmt::K_11_11_10 | fmt::K_11_11_10_AS_16_16_16_16 => unorm(r, 10) | unorm(g, 11) << 10 | unorm(b, 11) << 21,
+        fmt::K_16_16 => unorm(r, 16) | unorm(g, 16) << 16,
         fmt::K_16_16_FLOAT => f32_to_f16(r) as u64 | (f32_to_f16(g) as u64) << 16,
-        fmt::K_16_16_16_16 => snorm16(r) | snorm16(g) << 16 | snorm16(b) << 32 | snorm16(a) << 48,
+        fmt::K_16_16_16_16 => unorm(r, 16) | unorm(g, 16) << 16 | unorm(b, 16) << 32 | unorm(a, 16) << 48,
         fmt::K_16_16_16_16_FLOAT => {
             f32_to_f16(r) as u64 | (f32_to_f16(g) as u64) << 16 | (f32_to_f16(b) as u64) << 32 | (f32_to_f16(a) as u64) << 48
         }
@@ -234,6 +246,20 @@ pub fn write_rect(r: &Resolve, mut texel: impl FnMut(u32, u32) -> [f32; 4]) -> u
 /// keep their contents when the span is written back whole).
 pub fn dest_span(base: u32, pitch: u32, height: u32, tiled: bool, bpp: u32, rect: (u32, u32, u32, u32)) -> (u32, u32, Vec<(u32, u32)>) {
     let (x0, y0, w, h) = rect;
+    if tiled && bpp < 4 {
+        // 8/16 bpp tiles of 32 rows interleave with the next tile row unless
+        // the pitch is a multiple of 128 (8 bpp) / 64 (16 bpp) texels: the
+        // span is the whole surface, kept entirely.
+        let aligned = (pitch + 31) & !31;
+        let last = height.div_ceil(32).max(1) * 32 - 32;
+        let mut extent = 0;
+        for y in last..last + 32 {
+            for x in 0..aligned {
+                extent = extent.max((tiling::tiled_offset_2d(x, y, pitch, bpp.trailing_zeros()) + 1) * bpp);
+            }
+        }
+        return (base, base + extent, vec![(base, base + extent)]);
+    }
     let (row_bytes, rows, rows_per, width) = if tiled {
         let aligned = (pitch + 31) & !31;
         (aligned * 32 * bpp, height.div_ceil(32), 32, aligned)
@@ -272,6 +298,8 @@ mod tests {
         assert!(dest_span(0, 512, 512, true, 4, (0, 0, 512, 512)).2.is_empty());
         // Part of the width: keep everything.
         assert_eq!(dest_span(0, 512, 64, true, 4, (0, 0, 256, 64)).2, vec![(0, 512 * 64 * 4)]);
+        // 8 bpp tiled, 64 wide: tile rows interleave, the span covers 3 KiB for 32 rows.
+        assert_eq!(dest_span(0, 64, 32, true, 1, (0, 0, 64, 32)), (0, 3072, vec![(0, 3072)]));
         // Linear rows 10..20 of 40.
         let (_, e, keep) = dest_span(0, 100, 40, false, 4, (0, 10, 100, 10));
         assert_eq!(e, 100 * 40 * 4);
@@ -291,6 +319,16 @@ mod tests {
         assert_eq!(pack(fmt::K_16_16_FLOAT, [1.0, -2.0, 0.0, 0.0], false, 0), 0xC000_3C00);
         assert_eq!(pack(fmt::K_8_8_8_8, [0.25, 0.0, 0.0, 0.0], false, 1), 0x80);
         assert_eq!(f32_to_float10_7e3(1.0), 3 << 7);
+        assert_eq!(f32_to_float10_7e3(0.2499), 1 << 7);
+        assert_eq!(f32_to_float10_7e3(100.0), 0x3FF);
+        assert_eq!(f32_to_float10_7e3(-1.0), 0);
+        for v in 0..0x400 {
+            assert_eq!(f32_to_float10_7e3(float10_7e3_to_f32(v)), v as u64);
+        }
+        assert_eq!(float10_7e3_to_f32(0x3FF), 31.875);
+        // 16-bit fixed destinations are unorm (sampled back unsigned), clamped to 0..1.
+        assert_eq!(pack(fmt::K_16_16, [0.5, 2.0, 0.0, 0.0], false, 0), 0xFFFF_8000);
+        assert_eq!(pack(fmt::K_16_16_16_16, [4.0, -1.0, 1.0, 0.0], false, -3), 0x0000_2000_0000_8000);
         for h in [0x3C00u16, 0xC000, 0x3555, 0x0001, 0x7BFF] {
             assert_eq!(f32_to_f16(f16_to_f32(h)), h);
         }

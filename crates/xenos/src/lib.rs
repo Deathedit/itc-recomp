@@ -33,6 +33,10 @@ pub struct Options {
     /// SQ_CONTEXT_MISC param_gen: PS register that receives the pixel
     /// position (and facing), if enabled.
     pub ps_param_gen: Option<u8>,
+    /// PS: oC i with bit i set is not exported (the renderer binds no
+    /// attachment for it: masked or depth-only passes). Alpha test on oC0
+    /// still applies. 0 = export every colour the shader writes.
+    pub ps_dropped_outputs: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -138,7 +142,7 @@ pub mod binding {
 /// PS: alpha test on oC0.a against `alpha_ref` with `alpha_func` (D3D cmp
 /// func 0..7, 7 = always = disabled) → discard.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct SystemConstants {
     pub ndc_scale: [f32; 4],
     pub ndc_offset: [f32; 4],
@@ -149,6 +153,31 @@ pub struct SystemConstants {
     /// Render target size in pixels (for param_gen / vpos).
     pub target_size: [f32; 2],
     pub _pad: [f32; 2],
+    /// PS: oC i is multiplied by `color_exp_scale[i]` (2^RB_COLOR_INFO
+    /// exp bias)...
+    pub color_exp_scale: [f32; 4],
+    /// ...then clamped to the range of target i's EDRAM format: (rgb min,
+    /// rgb max, alpha min, alpha max), e.g. 7e3 = (0, 31.875, 0, 1), 16-bit
+    /// fixed = ±32. Use ±f32::MAX for no clamp.
+    pub color_clamp: [[f32; 4]; 4],
+}
+
+/// Zero everywhere except the output transform: no exponent bias, no clamp.
+impl Default for SystemConstants {
+    fn default() -> Self {
+        SystemConstants {
+            ndc_scale: [0.0; 4],
+            ndc_offset: [0.0; 4],
+            flags: 0,
+            alpha_func: 0,
+            alpha_ref: 0.0,
+            point_size: 0.0,
+            target_size: [0.0; 2],
+            _pad: [0.0; 2],
+            color_exp_scale: [1.0; 4],
+            color_clamp: [[-f32::MAX, f32::MAX, -f32::MAX, f32::MAX]; 4],
+        }
+    }
 }
 
 pub const FLAG_W_IS_RCP: u32 = 1;

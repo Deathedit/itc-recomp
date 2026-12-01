@@ -85,6 +85,7 @@ fn corpus_translates_and_validates() {
                 16
             },
             ps_param_gen: None,
+            ..Default::default()
         };
         match xenos::translate(&c.ucode, c.stage, &opts) {
             Ok(t) => {

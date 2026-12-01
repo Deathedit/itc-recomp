@@ -15,6 +15,8 @@ draws are counted and skipped and resolves fill their destination with the last 
 | `resolve.rs` | resolve rectangle (vertex fetch 0's three corners + window offset), destination packing, tiling, endian, the CPU resolve |
 | `vk/device.rs` | the renderer's own instance/device (no surface), guest physical memory import, images, host buffers |
 | `vk/mod.rs` | the `Backend`: render targets, pipelines, passes, uniforms, textures, samplers, resolves, submits |
+| `vk/edram.rs` | EDRAM overlaps between render target images: tile ranges, write order, tile-by-tile copies |
+| `vk/debug.rs` | `ITC_DUMP_RESOLVES`: one frame's draws/resolves traced, resolve sources dumped as PFM/PPM |
 | `vk/spirv.rs` | hand-assembled SPIR-V geometry shader for rectangle lists |
 | `vk/host_shaders.rs` | WGSL → SPIR-V (naga): the colour and depth resolve compute shaders, the texture untile shader and the `ITC_TEST_SHADERS` shaders |
 
@@ -45,13 +47,22 @@ draws are counted and skipped and resolves fill their destination with the last 
   coordinates, height from the EDRAM space left after the base (≤ 4096). Everything stays in
   `GENERAL` layout; a coarse all-commands barrier separates passes, copies and dispatches.
   Formats: 8_8_8_8 → RGBA8, 2_10_10_10 → A2B10G10R10, 2_10_10_10_FLOAT and
-  16_16_16_16_FLOAT → RGBA16F, 16_16(_16_16) → SNORM16, 16_16_FLOAT, 32_FLOAT, 32_32_FLOAT; depth
-  D24S8 → D24S8 (or D32S8), D24FS8 → D32_SFLOAT_S8.
+  16_16_16_16_FLOAT → RGBA16F, 16_16(_16_16) → R32G32(B32A32) float (the ±32 fixed range fits; the PS
+  clamps), 16_16_FLOAT, 32_FLOAT, 32_32_FLOAT; depth D24S8 → D24S8 (or D32S8), D24FS8 → D32_SFLOAT_S8.
+  **PS output transform** (`SystemConstants::color_exp_scale/color_clamp`): oC i × 2^RB_COLOR_INFO exp bias,
+  clamped to the EDRAM format's range (7e3 rgb [0, 31.875] and alpha [0, 1], 16-bit fixed ±32) before
+  blending (EDRAM clamps after blending; a difference only when additive blends pass 31.875).
   **Aliasing:** the storage format folds 8_8_8_8_GAMMA, 2_10_10_10_AS_10_10_10_10 and
   2_10_10_10_FLOAT_AS_16_16_16_16 into their base format (as in EDRAM and Xenia), so a target drawn as
-  7e3 and resolved "as 16_16_16_16" (the race's last passes) is one image. Other overlaps (different base,
-  pitch or format on the same EDRAM tiles) are not copied: in the title and race every such reuse starts
-  with a clear or a full redraw.
+  7e3 and resolved "as 16_16_16_16" (the race's last passes) is one image.
+  **Overlaps** (`edram.rs`): each target remembers the order of its last write and the rows written. When a
+  pass (on a pass change) or a resolve uses a target whose EDRAM tiles a later-written target covers, the
+  newer tiles are copied in with `vkCmdCopyImage` (80x16-sample tiles, 40x16 at 64 bpp, merged into
+  rectangles where both sides continue: one region per copy at equal pitch; per-tile regions cost ~1 ms a
+  frame in driver blits), for the same storage format and MSAA at any base and pitch. The renderer's
+  summary line counts copies, unconverted overlaps, checks and their CPU time (~0.2 ms a race frame). A different format or sample count would need a
+  bit-level conversion: counted and logged once per pair. The title and race always clear or redraw such
+  reuses, so the copies (~3 per race frame) change nothing visible there. `ITC_NO_EDRAM_SYNC=1` turns it off.
   **Gamma:** 8_8_8_8_GAMMA draws through an `R8G8B8A8_SRGB` view of the RGBA8 image (`MUTABLE_FORMAT`),
   so blending happens in linear and the image holds gamma-encoded bits like EDRAM. That is the sRGB
   curve, not the Xenos piecewise-linear gamma ramp (close; an approximation). Neither title nor race
@@ -83,19 +94,25 @@ draws are counted and skipped and resolves fill their destination with the last 
   Formats: 8, 8_8, 8_8_8_8, 5_6_5, 1_5_5_5, 6_5_5, 4_4_4_4, 2_10_10_10, 10_11_11, 11_11_10 (and the
   _AS_16 variants), 16(_16(_16_16)) (+float), 32 floats, DXT1/2_3/4_5 → BC1-3, DXN → BC5, DXT3A
   (→ R8), DXT5A → BC4, CTX1 (→ RG8), 4:2:2 (both orders → RGBA8), 24_8 and 24_8_FLOAT → R32F. Sign
-  mode 1 picks the SNORM host format; gamma textures (sign 3) are sampled linear and logged (unused so
-  far). The fetch constant swizzle is the image view's component mapping. Samplers: clamp, min/mag/mip
+  mode 1 (on X) picks the SNORM host format; modes 2 (biased) and 3 (gamma) on any component go to the
+  shader (`FLAG_TEXTURE_SIGNS` when a bound texture uses them: 2x − 1, the Xenos piecewise-linear degamma,
+  after filtering). The fetch constant swizzle is the image view's component mapping. Samplers: clamp, min/mag/mip
   filter, aniso, border, LOD bias and min/max mip. Set 1 holds 96 combined image samplers with dummy
   images (2D, 3D, cube) in unused slots or on a dimension mismatch.
 - **Resolves.** Rectangle from vertex fetch 0 (three screen-space corners, half pixel undone, top-left
-  rule), source = destination + window offset. With the import, a compute shader packs 32/64 bpp
-  formats, tiles, swaps and writes the shadow (then guest memory, see above). Depth resolves read
+  rule), source = destination + window offset. With the import, a compute shader packs every destination
+  format (8/16 bpp: one invocation per word, the bits outside the rectangle kept; 32/64 bpp: one per texel),
+  tiles, swaps and writes the shadow (then guest memory, see above). 16-bit fixed destinations (k_16_16,
+  k_16_16_16_16) are **unorm**: the race resolves its 7e3 scene there with exp bias −3 and samples it
+  unsigned × 8. 8/16 bpp tiled surfaces interleave 32-row tile rows unless the pitch is a multiple of
+  128/64 texels, so their shadow span is the whole surface. Depth resolves read
   depth-only and stencil-only views and write the 32-bit EDRAM word (24-bit unorm or 20e4 << 8 |
   stencil) to a 32 bpp destination; the race resolves two 1024x1024 k_24_8_FLOAT shadow maps.
-  Otherwise (8/16 bpp, mirror) the region is
+  Otherwise (mirror, or a linear 8/16 bpp pitch that doesn't start rows on a word) the region is
   copied to a readback buffer and converted on the CPU after the submit. Clears after the copy:
-  RB_COLOR_CLEAR in the target's format (component i in bits 8i for 32 bpp), RB_DEPTH_CLEAR (24-bit
-  unorm or 20e4 float, stencil in the low byte). The resolved-ranges map invalidates textures.
+  RB_COLOR_CLEAR in the target's format (component i in bits 8i for 32 bpp; 7e3 as its 10:10:10:2 word,
+  16-bit fixed ±32), RB_DEPTH_CLEAR (24-bit unorm or 20e4 float, stencil in the low byte). The
+  resolved-ranges map invalidates textures.
 
 ## Environment
 - `ITC_DUMP_SHADERS=dir`: `vs_/ps_<hash>.bin` (host-order u32 microcode) and the translated `.wgsl`.
@@ -103,7 +120,13 @@ draws are counted and skipped and resolves fill their destination with the last 
 - `ITC_TEST_SHADERS=1`: built-in shaders instead of translation (clears from vertex data; other draws
   as a quad sampling texture slot 0); `ITC_TEST_COLOR=r,g,b,a` paints rectangle lists.
 - `ITC_VK_VALIDATION=1`: Khronos validation layer. `ITC_NO_RENDERER`, `ITC_NO_HOST_IMPORT`,
-  `ITC_CPU_RESOLVE`: fallbacks.
+  `ITC_CPU_RESOLVE`: fallbacks. `ITC_NO_EDRAM_SYNC=1`: no overlap copies.
+- `ITC_DUMP_RESOLVES=dir[:frame]` (default frame 1800): that frame's draws (targets, exp bias, MSAA, blend,
+  textures with signs/exp adjust/swizzle, PS constants, bools and rectangle vertices of full-screen
+  passes) and resolves in `itc.log`, each resolve's source as `NNN_fmtF_WxH.pfm` (floats) + `.ppm`
+  (clamped). Each dump waits for the GPU.
+- `ITC_TRACE_PREDICATION=frame`: every predicated PM4 packet of that frame with the bin mask/select. The
+  CP's per-frame debug line counts predicated packets skipped.
 
 ## Performance (attract race, RTX 5080, headless)
 | | before (ff5d119) | after |
@@ -119,14 +142,16 @@ Steps: GPU fences + non-blocking submits alone left the race at 4.4 (the waits w
 resolves writing host memory); the device-local shadow brought 20; GPU untile of resolved textures 30.
 
 ## Left
-- 1D textures as 2D; gamma textures (sign 3) and per-component signs; DXT3A_AS_1_1_1_1 and other
-  rarely used formats (logged when seen).
-- Real MSAA, EDRAM overlaps between different base/pitch/format (copy-convert), 16_16 RT range (±32 on
-  Xenos), 7e3 clamps ([0, 31.875]; RGBA16F keeps negatives and larger values), the Xenos gamma ramp.
-- 8/16 bpp resolves on the GPU (CPU readback), depth resolves to non-32 bpp formats.
+- 1D textures as 2D; mixed per-component signs (signed X picks SNORM for all components; logged);
+  DXT3A_AS_1_1_1_1 and other rarely used formats (logged when seen).
+- Real MSAA (kept at 1x: resolves, clears, copies and texture reads stay single-sample; real samples
+  would need multisampled images, resolve-time sample selection and MSAA-aware EDRAM copies).
+- EDRAM overlaps across formats or sample counts (bit-level conversion through an EDRAM-layout buffer);
+  the Xenos gamma ramp for gamma render targets (sRGB curve now).
+- 16-bit fixed resolve destinations are unorm: a game resolving negative values for signed sampling would
+  get 0 (none seen).
+- Depth resolves to non-32 bpp formats.
 - Point sprites (the title and race draw no visible points; point lists draw 1-pixel points and log
   once), alpha-to-mask, user clip planes, flat interpolation, memexport.
 - One set 1 write of 96 descriptors per distinct texture binding; texture hashing on the CP thread
   (~5 ms per race frame); pipeline creation on the CP thread with no `VkPipelineCache`.
-- The race's post-processing (a reddish haze over the scene since the aliasing fix, from resolving the
-  7e3 target "as 16_16_16_16") should be checked against footage from real hardware.

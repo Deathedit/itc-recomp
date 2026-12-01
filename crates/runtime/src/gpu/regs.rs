@@ -383,8 +383,8 @@ pub fn shader_options(regs: &[u32]) -> (xenos::Options, xenos::Options) {
     let misc = regs[SQ_CONTEXT_MISC as usize];
     let interpolator_count = (((cntl >> 20) & 0xF) + 1) as u8;
     let param_gen = (cntl >> 18) & 1 != 0;
-    let vs = xenos::Options { interpolator_count, ps_param_gen: None };
-    let ps = xenos::Options { interpolator_count, ps_param_gen: param_gen.then_some(((misc >> 8) & 0xFF) as u8) };
+    let vs = xenos::Options { interpolator_count, ps_param_gen: None, ps_dropped_outputs: 0 };
+    let ps = xenos::Options { interpolator_count, ps_param_gen: param_gen.then_some(((misc >> 8) & 0xFF) as u8), ps_dropped_outputs: 0 };
     (vs, ps)
 }
 

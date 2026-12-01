@@ -13,7 +13,9 @@
 //! memory). The CPU waits only for what it reads back: XE_SWAP's front
 //! buffer, a texture over a resolve still in flight, CPU-converted resolves.
 
+mod debug;
 mod device;
+mod edram;
 pub mod host_shaders;
 pub mod spirv;
 
@@ -26,7 +28,7 @@ use super::texture::{self, HostFormat, TextureFetch};
 use anyhow::{Context, Result, anyhow};
 use ash::vk;
 use device::Gpu;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 const RING_SIZE: u64 = 256 << 20;
@@ -64,6 +66,7 @@ struct RenderTarget {
     /// Depth targets: depth-only and stencil-only views (depth resolves).
     depth_view: vk::ImageView,
     stencil_view: vk::ImageView,
+    edram: edram::Use,
 }
 
 /// EDRAM storage format of a colour target: the _AS_ variants and gamma
@@ -369,6 +372,21 @@ pub struct Renderer {
     frame_stats: Stats,
     logged: std::collections::HashSet<String>,
     test_color: Option<[f32; 4]>,
+    /// ITC_DUMP_RESOLVES: the traced frame and where its dumps go.
+    dump: Option<debug::DumpConfig>,
+    trace_seq: u64,
+    /// EDRAM overlap tracking (`edram.rs`): the last write's number, and
+    /// overlaps copied / left unconverted.
+    write_seq: u64,
+    /// The pass whose draws haven't been recorded as writes yet, and the
+    /// rows they reached.
+    tracked_pass: Option<PassKey>,
+    tracked_rows: u32,
+    overlaps_copied: u64,
+    overlaps_unconverted: u64,
+    sync_ns: u64,
+    sync_calls: u64,
+    unconverted_pairs: HashSet<(RtKey, RtKey)>,
 }
 
 // The raw pointers are mappings owned by the renderer, used on its thread only.
@@ -380,8 +398,10 @@ fn color_vk_format(f: u32) -> vk::Format {
         K_8_8_8_8 | K_8_8_8_8_GAMMA => vk::Format::R8G8B8A8_UNORM,
         K_2_10_10_10 | K_2_10_10_10_AS_10_10_10_10 => vk::Format::A2B10G10R10_UNORM_PACK32,
         K_2_10_10_10_FLOAT | K_2_10_10_10_FLOAT_AS_16_16_16_16 | K_16_16_16_16_FLOAT => vk::Format::R16G16B16A16_SFLOAT,
-        K_16_16 => vk::Format::R16G16_SNORM,
-        K_16_16_16_16 => vk::Format::R16G16B16A16_SNORM,
+        // 16-bit fixed EDRAM formats hold -32..32: float targets keep the
+        // range (the PS clamps to it) and more than the 16 bits of precision.
+        K_16_16 => vk::Format::R32G32_SFLOAT,
+        K_16_16_16_16 => vk::Format::R32G32B32A32_SFLOAT,
         K_16_16_FLOAT => vk::Format::R16G16_SFLOAT,
         K_32_FLOAT => vk::Format::R32_SFLOAT,
         K_32_32_FLOAT => vk::Format::R32G32_SFLOAT,
@@ -425,6 +445,7 @@ fn host_vk_format(f: HostFormat) -> vk::Format {
 fn format_bytes(f: vk::Format) -> u32 {
     match f {
         vk::Format::R16G16B16A16_SFLOAT | vk::Format::R16G16B16A16_SNORM | vk::Format::R32G32_SFLOAT => 8,
+        vk::Format::R32G32B32A32_SFLOAT => 16,
         _ => 4,
     }
 }
@@ -445,7 +466,25 @@ fn decode_texel(f: vk::Format, b: &[u8]) -> [f32; 4] {
         vk::Format::R16G16_SNORM => [sn(u16s(0)), sn(u16s(2)), 0.0, 1.0],
         vk::Format::R32_SFLOAT => [f32::from_le_bytes(b[..4].try_into().unwrap()), 0.0, 0.0, 1.0],
         vk::Format::R32G32_SFLOAT => [f32::from_le_bytes(b[..4].try_into().unwrap()), f32::from_le_bytes(b[4..8].try_into().unwrap()), 0.0, 1.0],
+        vk::Format::R32G32B32A32_SFLOAT => [0, 4, 8, 12].map(|i| f32::from_le_bytes(b[i..i + 4].try_into().unwrap())),
         _ => [0.0; 4],
+    }
+}
+
+/// A signed 16-bit fixed EDRAM component (-32..32).
+fn fixed16(v: u16) -> f32 {
+    (v as i16 as f32 / 32767.0 * 32.0).max(-32.0)
+}
+
+/// PS output clamp of a colour target's EDRAM format (rgb min, rgb max,
+/// alpha min, alpha max; `xenos::SystemConstants::color_clamp`). Unorm and
+/// half-float formats are clamped by their host format already.
+fn output_clamp(format: u32) -> [f32; 4] {
+    use regs::color_format::*;
+    match format {
+        K_2_10_10_10_FLOAT | K_2_10_10_10_FLOAT_AS_16_16_16_16 => [0.0, 31.875, 0.0, 1.0],
+        K_16_16 | K_16_16_16_16 => [-32.0, 32.0, -32.0, 32.0],
+        _ => [-f32::MAX, f32::MAX, -f32::MAX, f32::MAX],
     }
 }
 
@@ -457,7 +496,17 @@ fn clear_color(format: u32, hi: u32, lo: u32) -> vk::ClearColorValue {
             [(hi & 0x3FF) as f32 / 1023.0, ((hi >> 10) & 0x3FF) as f32 / 1023.0, ((hi >> 20) & 0x3FF) as f32 / 1023.0, (hi >> 30) as f32 / 3.0]
         }
         K_16_16_FLOAT => [resolve::f16_to_f32(hi as u16), resolve::f16_to_f32((hi >> 16) as u16), 0.0, 1.0],
-        K_16_16_16_16_FLOAT | K_2_10_10_10_FLOAT_AS_16_16_16_16 | K_2_10_10_10_FLOAT => [
+        // 32 bpp 7e3: the EDRAM word, red in the low bits.
+        K_2_10_10_10_FLOAT | K_2_10_10_10_FLOAT_AS_16_16_16_16 => [
+            resolve::float10_7e3_to_f32(hi & 0x3FF),
+            resolve::float10_7e3_to_f32((hi >> 10) & 0x3FF),
+            resolve::float10_7e3_to_f32((hi >> 20) & 0x3FF),
+            (hi >> 30) as f32 / 3.0,
+        ],
+        // Signed 16-bit fixed, -32..32.
+        K_16_16 => [fixed16(hi as u16), fixed16((hi >> 16) as u16), 0.0, 1.0],
+        K_16_16_16_16 => [fixed16((hi >> 16) as u16), fixed16(hi as u16), fixed16((lo >> 16) as u16), fixed16(lo as u16)],
+        K_16_16_16_16_FLOAT => [
             resolve::f16_to_f32((hi >> 16) as u16),
             resolve::f16_to_f32(hi as u16),
             resolve::f16_to_f32((lo >> 16) as u16),
@@ -754,6 +803,16 @@ impl Renderer {
                     let c: Vec<f32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
                     (c.len() == 4).then(|| [c[0], c[1], c[2], c[3]])
                 }),
+                dump: debug::config(),
+                trace_seq: 0,
+                write_seq: 0,
+                tracked_pass: None,
+                tracked_rows: 0,
+                overlaps_copied: 0,
+                overlaps_unconverted: 0,
+                sync_ns: 0,
+                sync_calls: 0,
+                unconverted_pairs: HashSet::new(),
                 gpu,
             })
         }
@@ -1082,7 +1141,10 @@ impl Renderer {
             }
             self.barrier();
             tracing::info!("[vk] render target {key:X?}: {format:?} {w}x{h}");
-            self.rts.insert(key, RenderTarget { image, memory, view, format, width: w, height: h, srgb_view, depth_view, stencil_view });
+            self.rts.insert(
+                key,
+                RenderTarget { image, memory, view, format, width: w, height: h, srgb_view, depth_view, stencil_view, edram: Default::default() },
+            );
         }
         Ok(&self.rts[&key])
     }
@@ -1314,9 +1376,8 @@ impl Renderer {
             }
         };
         let signed = t.signed() && layout.info.host.signed().is_some();
-        if t.signs & 3 == 3 {
-            // Not seen in the title or the attract race.
-            self.log_once(format!("gamma texture (format {}) sampled as linear", t.format));
+        if (0..4).any(|c| (t.signs >> (2 * c)) & 3 == 1) && !signed {
+            self.log_once(format!("texture format {} with signed components {:02x} sampled unsigned", t.format, t.signs));
         }
         let key = TexKey {
             base: t.base,
@@ -1665,7 +1726,7 @@ impl Renderer {
             return Ok(false);
         };
         let textured_test = packet.initiator.prim_type != regs::prim::RECTANGLE_LIST;
-        let (vs_id, ps_id, vs_mod, ps_mod, ps_info) = if let Some([cv, cp, tv, tp]) = self.test_modules {
+        let (vs_id, mut ps_id, vs_mod, mut ps_mod, ps_info) = if let Some([cv, cp, tv, tp]) = self.test_modules {
             if textured_test {
                 (ShaderId::TestTextured, ShaderId::TestTextured, tv, tp, None)
             } else {
@@ -1693,6 +1754,10 @@ impl Renderer {
         let mut colors = [vk::Format::UNDEFINED; 4];
         let mut masks = [0u32; 4];
         let mut blend = [0u32; 4];
+        let (mut exp_scale, mut clamps) = {
+            let d = xenos::SystemConstants::default();
+            (d.color_exp_scale, d.color_clamp)
+        };
         if mode == regs::edram_mode::COLOR_DEPTH {
             for i in 0..4 {
                 let m = (color_mask >> (4 * i)) & 0xF;
@@ -1712,6 +1777,8 @@ impl Renderer {
                     pass.gamma[i] = true;
                 }
                 pass.colors[i] = Some(key);
+                exp_scale[i] = 2f32.powi(ci.exp_bias);
+                clamps[i] = output_clamp(ci.format);
                 masks[i] = m;
                 blend[i] = regs[regs::BLENDCONTROL[i] as usize];
             }
@@ -1727,6 +1794,22 @@ impl Renderer {
             self.stats.noop += 1;
             self.frame_stats.noop += 1;
             return Ok(false);
+        }
+        // Colours the PS writes without an attachment: a variant that doesn't
+        // export them (an unconsumed output is undefined behaviour).
+        if let Some((_, ps_c)) = &ps_info {
+            let bound = (0..4).filter(|&i| pass.colors[i].is_some()).fold(0u8, |m, i| m | 1 << i);
+            let dropped = ps_c.info.color_targets & !bound;
+            if dropped != 0 {
+                let opts = xenos::Options { ps_dropped_outputs: dropped, ..ps_opts };
+                let Some(c) = self.translations.get(&ps_m, opts) else {
+                    self.stats.skipped_shader += 1;
+                    self.frame_stats.skipped_shader += 1;
+                    return Ok(false);
+                };
+                ps_id = ShaderId::Xenos(ps_m.hash, opts);
+                ps_mod = self.shader_module(ps_id, true, &c.spirv)?;
+            }
         }
 
         // Indices.
@@ -1749,6 +1832,8 @@ impl Renderer {
         // Vertex data (mirror path) and textures.
         let mut tex_bindings = Vec::new();
         let mut stride = 0u32;
+        // Sign modes 2 (biased) and 3 (gamma) on any component: the shader applies them.
+        let mut shader_signs = false;
         match &ps_info {
             Some((vs_c, ps_c)) => {
                 for &v in &vs_c.info.vertex_fetch_constants {
@@ -1762,6 +1847,8 @@ impl Renderer {
                         xenos::TextureDim::D3 => (xenos::binding::TEX3D + u.slot as u32, 2),
                         xenos::TextureDim::Cube => (xenos::binding::TEXCUBE + u.slot as u32, 3),
                     };
+                    let signs = (regs[(regs::SHADER_CONSTANT_FETCH_00_0 + u.slot as u32 * 6) as usize] >> 2) & 0xFF;
+                    shader_signs |= (0..4).any(|c| (signs >> (2 * c)) & 2 != 0);
                     if binding < TEX_BINDINGS {
                         let t0 = std::time::Instant::now();
                         let r = self.texture(regs, u.slot as u32, dim)?;
@@ -1802,12 +1889,14 @@ impl Renderer {
         let mut sys = xenos::SystemConstants {
             ndc_scale,
             ndc_offset,
-            flags: 0,
+            flags: if shader_signs { xenos::FLAG_TEXTURE_SIGNS } else { 0 },
             alpha_func: if cc.alpha_test { cc.alpha_func } else { 7 },
             alpha_ref: regs::f(regs, regs::RB_ALPHA_REF),
             point_size: ((regs[regs::PA_SU_POINT_SIZE as usize] & 0xFFFF) as f32 / 8.0).max(1.0),
             target_size: [tw as f32, th as f32],
             _pad: [0.0; 2],
+            color_exp_scale: exp_scale,
+            color_clamp: clamps,
         };
         if self.test_modules.is_some() {
             if textured_test {
@@ -1863,7 +1952,6 @@ impl Renderer {
         self.ring.write(index_offset, &index_bytes);
 
         // Record.
-        self.begin_pass(pass)?;
         let sc = ScModeCntl::decode(regs[regs::PA_SU_SC_MODE_CNTL as usize]);
         if topology == Topology::PointList && !self.logged.contains("points") {
             self.logged.insert("points".into());
@@ -1898,6 +1986,15 @@ impl Renderer {
             regs::scissor(regs[regs::PA_SC_SCREEN_SCISSOR_TL as usize], regs[regs::PA_SC_SCREEN_SCISSOR_BR as usize]);
         let (x0, y0) = (x0.max(ax0).clamp(0, tw as i32), y0.max(ay0).clamp(0, th as i32));
         let (x1, y1) = (x1.min(ax1).clamp(x0, tw as i32), y1.min(ay1).clamp(y0, th as i32));
+        if self.tracked_pass != Some(pass) {
+            self.flush_tracked_pass();
+            for k in pass.colors.into_iter().flatten().chain(pass.depth) {
+                self.rt_sync(k, y1 as u32)?;
+            }
+            self.tracked_pass = Some(pass);
+        }
+        self.tracked_rows = self.tracked_rows.max(y1 as u32);
+        self.begin_pass(pass)?;
         let (sref, smask, swmask) = regs::stencil_ref_mask(regs[regs::RB_STENCILREFMASK as usize]);
         let (bref, bmask, bwmask) = regs::stencil_ref_mask(regs[regs::RB_STENCILREFMASK_BF as usize]);
         let cull = if topology == Topology::RectList || sc.poly_mode != 0 {
@@ -1949,6 +2046,11 @@ impl Renderer {
             d.cmd_set_depth_bias(self.cmd, bias_offset * 16_777_216.0, 0.0, bias_scale / 16.0);
             d.cmd_draw_indexed(self.cmd, indices.len() as u32, 1, 0, 0, 0);
         }
+        if self.tracing() {
+            let uses: Vec<xenos::TextureUse> =
+                ps_info.as_ref().map(|(v, p)| v.info.textures.iter().chain(p.info.textures.iter()).copied().collect()).unwrap_or_default();
+            self.trace_draw(regs, shaders, &pass, &uses, packet.initiator.prim_type, indices.len());
+        }
         self.stats.drawn += 1;
         self.frame_stats.drawn += 1;
         Ok(true)
@@ -1966,6 +2068,9 @@ impl Renderer {
         };
         self.begin()?;
         self.end_pass();
+        self.render_target(src_key)?;
+        self.flush_tracked_pass();
+        self.rt_sync(src_key, (r.rect.3 + r.src_offset.1).max(0) as u32)?;
         let (image, format, iw, ih) = {
             let rt = self.render_target(src_key)?;
             (rt.image, rt.format, rt.width, rt.height)
@@ -1976,7 +2081,12 @@ impl Renderer {
         let (w, h) = ((x1 - x0).max(0) as u32, (y1 - y0).max(0) as u32);
         let depth = src_key.is_depth();
         // Depth goes out as its 32-bit EDRAM word, whatever the 32 bpp destination format.
-        let log_bpp = if depth { (resolve::dest_bpp(r.dest.format) == Some(4)).then_some(2) } else { host_shaders::resolve_cs_log_bpp(r.dest.format) };
+        let log_bpp = if depth {
+            (resolve::dest_bpp(r.dest.format) == Some(4)).then_some(2)
+        } else {
+            // 8/16 bpp words are shared by neighbouring texels: linear rows must start on a word.
+            host_shaders::resolve_cs_log_bpp(r.dest.format).filter(|&l| l >= 2 || !r.dest.linear || (r.dest_pitch << l) % 4 == 0)
+        };
         let copy = r.control.command != 3 && resolve::dest_bpp(r.dest.format).is_some() && (!depth || (log_bpp.is_some() && self.resolve_cs.is_some()));
         if r.control.command != 3 && depth && !copy {
             self.log_once(format!("depth resolve to format {} not copied (needs the compute path, 32 bpp)", r.dest.format));
@@ -2056,7 +2166,9 @@ impl Renderer {
                 d.update_descriptor_sets(&writes, &[]);
                 d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
                 d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, playout, 0, &[set], &[]);
-                d.cmd_dispatch(self.cmd, w.div_ceil(8), h.div_ceil(8), 1);
+                // 8/16 bpp: one invocation per word of 4 or 2 texels.
+                let groups_x = if log_bpp >= 2 { w.div_ceil(8) } else { ((x0 as u32 % (4 >> log_bpp)) + w).div_ceil(4 >> log_bpp).div_ceil(8) };
+                d.cmd_dispatch(self.cmd, groups_x, h.div_ceil(8), 1);
             }
             self.dirty = true;
             self.barrier();
@@ -2113,9 +2225,15 @@ impl Renderer {
             self.readbacks.push(Readback { resolve: rr, offset, width: w, height: h, format });
             let start = r.dest_base & 0x1FFF_FFFF;
             let bpp = resolve::dest_bpp(r.dest.format).unwrap_or(4);
+            let height = if r.dest_height != 0 { r.dest_height } else { y0 as u32 + h };
+            let (_, end, _) = resolve::dest_span(start, r.dest_pitch.max(1), height.max(1), !r.dest.linear, bpp, (x0 as u32, y0 as u32, w, h));
             self.resolve_gen += 1;
-            self.resolved.push((start, start + r.dest_pitch.max(1) * r.dest_height.max(1) * bpp, self.resolve_gen));
+            self.resolved.push((start, end, self.resolve_gen));
             self.barrier();
+        }
+        if self.tracing() {
+            let bias = if depth { 0 } else { ColorInfo::decode(regs[regs::COLOR_INFO[r.control.src_select as usize & 3] as usize]).exp_bias };
+            self.trace_resolve(&r, src_key, bias, image, format, (iw, ih));
         }
         // Clears after the copy.
         if r.control.color_clear || r.control.depth_clear {
@@ -2125,6 +2243,7 @@ impl Renderer {
             };
             if r.control.color_clear && r.control.src_select < 4 {
                 let img = self.render_target(color_key)?.image;
+                self.rt_written(color_key, u32::MAX);
                 let c = clear_color(color_key.format, regs[regs::RB_COLOR_CLEAR as usize], regs[regs::RB_COLOR_CLEAR_LO as usize]);
                 let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
                 unsafe { self.gpu.device.cmd_clear_color_image(self.cmd, img, vk::ImageLayout::GENERAL, &c, &[range]) };
@@ -2133,6 +2252,7 @@ impl Renderer {
                 let di = DepthInfo::decode(regs[regs::RB_DEPTH_INFO as usize]);
                 let key = RtKey { base: di.base, pitch: surface.pitch, format: 0x100 | di.format, msaa: surface.msaa };
                 let img = self.render_target(key)?.image;
+                self.rt_written(key, u32::MAX);
                 let v = regs[regs::RB_DEPTH_CLEAR as usize];
                 let depth = if di.format == 0 { (v >> 8) as f32 / 16_777_215.0 } else { texture::float24_to_f32(v >> 8) };
                 let range = vk::ImageSubresourceRange::default()
@@ -2261,7 +2381,7 @@ impl Renderer {
     pub fn stats_line(&self) -> String {
         let s = self.stats;
         format!(
-            "{} drawn, {} skipped for shaders, {} skipped otherwise, {} no-op, {} resolves, {} pipelines, {} texture uploads, {} submits; {} shaders translated, {} failed",
+            "{} drawn, {} skipped for shaders, {} skipped otherwise, {} no-op, {} resolves, {} pipelines, {} texture uploads, {} submits; {} shaders translated, {} failed; EDRAM overlaps: {} copied, {} not converted ({} checks, {} ms)",
             s.drawn,
             s.skipped_shader,
             s.skipped_other,
@@ -2271,7 +2391,11 @@ impl Renderer {
             s.textures_uploaded,
             s.submits,
             self.translations.translated,
-            self.translations.failed
+            self.translations.failed,
+            self.overlaps_copied,
+            self.overlaps_unconverted,
+            self.sync_calls,
+            self.sync_ns / 1_000_000
         )
     }
 }
@@ -2377,5 +2501,91 @@ mod tests {
             assert!(!is_64bpp(rt_storage_format(f)) || is_64bpp(f));
         }
         assert!(!is_64bpp(K_2_10_10_10_FLOAT_AS_16_16_16_16));
+    }
+
+    /// The compute resolve against the CPU one (`resolve::write_rect`), for
+    /// 8/16/32/64 bpp formats, tiled and linear, with a rectangle that starts
+    /// and ends inside words: texels outside it keep their bytes. Skipped
+    /// without a Vulkan device.
+    #[test]
+    fn gpu_resolves_match_the_cpu() {
+        use super::texture::fmt;
+        use crate::gpu::tiling;
+        use crate::heap;
+        use crate::memory::physical;
+        crate::memory::init().unwrap();
+        let mut r = match Renderer::new() {
+            Ok(r) if r.resolve_cs.is_some() && r.imported => r,
+            _ => {
+                eprintln!("no Vulkan renderer with host import: skipped");
+                return;
+            }
+        };
+        let mut regs = vec![0u32; 0x5003];
+        let verts = heap::physical().alloc(64, 64);
+        let rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            for (i, v) in [x0 - 0.5, y0 - 0.5, x1 - 0.5, y0 - 0.5, x1 - 0.5, y1 - 0.5].iter().enumerate() {
+                tiling::gpu_store(verts + i as u32 * 4, 2, v.to_bits());
+            }
+        };
+        regs[regs::SHADER_CONSTANT_FETCH_00_0 as usize] = physical(verts) | 3;
+        regs[regs::SHADER_CONSTANT_FETCH_00_0 as usize + 1] = 6 << 2 | 2;
+        regs[regs::PA_SU_VTX_CNTL as usize] = 4;
+        regs[regs::RB_SURFACE_INFO as usize] = 64;
+        regs[regs::RB_COLOR_INFO as usize] = 0; // k_8_8_8_8 at tile 0
+        // Fill the target: a null copy with a colour clear.
+        let clear = 0x80F0_4020u32;
+        regs[regs::RB_COPY_CONTROL as usize] = 3 << 20 | 1 << 8;
+        regs[regs::RB_COLOR_CLEAR as usize] = clear;
+        rect(0.0, 0.0, 64.0, 32.0);
+        assert!(r.resolve(&regs));
+        let rgba = [0, 1, 2, 3].map(|i| ((clear >> (8 * i)) & 0xFF) as f32 / 255.0);
+        let size = 64 * 32 * 8;
+        let (dest, expect) = (heap::physical().alloc(size, 0x1000), heap::physical().alloc(size, 0x1000));
+        let formats = [
+            fmt::K_8,
+            fmt::K_8_8,
+            fmt::K_5_6_5,
+            fmt::K_1_5_5_5,
+            fmt::K_4_4_4_4,
+            fmt::K_16,
+            fmt::K_16_FLOAT,
+            fmt::K_8_8_8_8,
+            fmt::K_2_10_10_10_FLOAT_EDRAM,
+            fmt::K_10_11_11,
+            fmt::K_11_11_10,
+            fmt::K_16_16,
+            fmt::K_16_16_16_16,
+            fmt::K_16_16_16_16_FLOAT,
+        ];
+        for format in formats {
+            for (linear, endian, swap) in [(false, 2u32, false), (true, 1, true), (false, 3, true)] {
+                for i in 0..size {
+                    let b = (i * 7 + format) as u8;
+                    unsafe {
+                        crate::memory::slice_mut(dest, size as usize)[i as usize] = b;
+                        crate::memory::slice_mut(expect, size as usize)[i as usize] = b;
+                    }
+                }
+                regs[regs::RB_COPY_CONTROL as usize] = 1 << 20;
+                regs[regs::RB_COPY_DEST_PITCH as usize] = 32 << 16 | 64;
+                regs[regs::RB_COPY_DEST_INFO as usize] = (swap as u32) << 24 | format << 7 | (linear as u32) << 3 | endian;
+                rect(3.0, 1.0, 41.0, 22.0);
+                regs[regs::RB_COPY_DEST_BASE as usize] = physical(expect);
+                let cpu = resolve::decode(&regs).unwrap();
+                assert_eq!(resolve::write_rect(&cpu, |_, _| rgba), 38 * 21);
+                regs[regs::RB_COPY_DEST_BASE as usize] = physical(dest);
+                assert!(r.resolve(&regs));
+                r.flush();
+                // The CPU rewrites the destination next: forget the shadow.
+                r.end_frame(1);
+                let (got, want) = unsafe { (crate::memory::slice(dest, size as usize), crate::memory::slice(expect, size as usize)) };
+                let bad = got.iter().zip(want).position(|(a, b)| a != b);
+                assert!(bad.is_none(), "format {format} linear {linear} endian {endian}: first difference at byte {:?}", bad);
+            }
+        }
+        heap::physical().free(dest);
+        heap::physical().free(expect);
+        heap::physical().free(verts);
     }
 }

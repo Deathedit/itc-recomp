@@ -78,6 +78,7 @@ fn main() -> Result<()> {
             16
         }),
         ps_param_gen: param_gen,
+        ..Default::default()
     };
     let generated = xenos::translate_wgsl(&ucode, stage, &opts)?;
     if wgsl {
