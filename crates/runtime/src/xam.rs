@@ -202,6 +202,13 @@ fn content_dir() -> std::path::PathBuf {
     crate::vfs::user_dir().join("content")
 }
 
+/// `<package folder>.name`: the package's display name.
+fn name_file(dir: &std::path::Path) -> std::path::PathBuf {
+    let mut s = dir.as_os_str().to_owned();
+    s.push(".name");
+    s.into()
+}
+
 fn content_file_name(data: u32) -> String {
     memory::read_cstr(data + 0x108, 42)
 }
@@ -232,6 +239,12 @@ guest_import! {
             unsafe { st32(license_ptr, 0) };
         }
         if r == ERROR_SUCCESS {
+            // The display name lives beside the folder (`<name>.name`, UTF-8)
+            // for the enumerator to hand back.
+            let display = memory::read_utf16(data + 8, 128).trim_end_matches('\0').to_string();
+            if !display.is_empty() && (!exists || mode == 2) {
+                let _ = std::fs::write(name_file(&dir), &display);
+            }
             crate::vfs::mount(&format!("{root_name}:"), &dir, false);
             MOUNTED.lock().unwrap().push(root_name.to_lowercase());
         }
@@ -243,6 +256,7 @@ guest_import! {
 guest_import! {
     pub fn XamContentClose(root: u32, ov: u32) -> u32 {
         let root_name = memory::read_cstr(root, 64);
+        tracing::info!("[xam] XamContentClose({root_name}:)");
         crate::vfs::unmount(&format!("{root_name}:"));
         MOUNTED.lock().unwrap().retain(|r| *r != root_name.to_lowercase());
         complete_overlapped(ov, ERROR_SUCCESS, 0)
@@ -253,6 +267,7 @@ guest_import! {
     pub fn XamContentDelete(user: u32, data: u32, ov: u32) -> u32 {
         let ty = unsafe { ld32(data + 4) };
         let dir = content_dir().join(format!("{ty:08X}")).join(content_file_name(data));
+        let _ = std::fs::remove_file(name_file(&dir));
         let r = if std::fs::remove_dir_all(dir).is_ok() { ERROR_SUCCESS } else { ERROR_FILE_NOT_FOUND };
         complete_overlapped(ov, r, 0)
     }
@@ -267,10 +282,11 @@ guest_import! {
         if let Ok(rd) = std::fs::read_dir(content_dir().join(format!("{ty:08X}"))) {
             for e in rd.flatten().filter(|e| e.path().is_dir()) {
                 let name = e.file_name().to_string_lossy().into_owned();
+                let display = std::fs::read_to_string(name_file(&e.path())).unwrap_or_else(|_| name.clone());
                 let mut d = vec![0u8; XCONTENT_DATA_SIZE as usize];
                 d[0..4].copy_from_slice(&HDD_DEVICE.to_be_bytes());
                 d[4..8].copy_from_slice(&ty.to_be_bytes());
-                for (i, c) in name.encode_utf16().take(127).enumerate() {
+                for (i, c) in display.encode_utf16().take(127).enumerate() {
                     d[8 + i * 2..10 + i * 2].copy_from_slice(&c.to_be_bytes());
                 }
                 for (i, b) in name.bytes().take(41).enumerate() {
@@ -312,6 +328,7 @@ guest_import! { pub fn XamContentSetThumbnail(root: u32, data: u32, size: u32, o
 
 guest_import! {
     pub fn XamContentGetCreator(user: u32, data: u32, is_creator: u32, xuid: u32, ov: u32) -> u32 {
+        tracing::info!("[xam] XamContentGetCreator(\"{}\"): this user", content_file_name(data));
         unsafe {
             if is_creator != 0 {
                 st32(is_creator, 1);
@@ -762,6 +779,9 @@ mod tests {
             st32(data + 4, 1);
         }
         memory::write_cstr(data + 0x108, "SaveGame01");
+        for (i, c) in "Quest 1".encode_utf16().enumerate() {
+            unsafe { st16(data + 8 + i as u32 * 2, c) };
+        }
         let root = crate::heap::alloc(16);
         memory::write_cstr(root, "save");
         let disp = crate::heap::alloc(4);
@@ -778,6 +798,7 @@ mod tests {
         assert_eq!(call(XamEnumerate, &[h as u64, 0, buf as u64, 4 * XCONTENT_DATA_SIZE as u64, n as u64, 0]), 0);
         assert_eq!(unsafe { ld32(n) }, 1);
         assert_eq!(content_file_name(buf), "SaveGame01");
+        assert_eq!(memory::read_utf16(buf + 8, 128).trim_end_matches('\0'), "Quest 1");
         assert_eq!(call(XamEnumerate, &[h as u64, 0, buf as u64, 4 * XCONTENT_DATA_SIZE as u64, n as u64, 0]), ERROR_NO_MORE_FILES as u64);
         // With an overlapped and an event.
         let ov = crate::heap::alloc(0x1C);

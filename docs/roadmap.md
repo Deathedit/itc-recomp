@@ -11,4 +11,5 @@ Plan: `docs/plans/abi.md` (contract), the approved plan's milestones:
       loading tips and the attract race render (`docs/plans/gpu.md`, `docs/plans/gpu-renderer.md`)
 - [ ] Renderer performance in 3D: ~230 submit+wait per frame for D3D fences → GPU-written fences, no CPU waits (race 4.5 fps → 30)
 - [ ] Renderer gaps: texture mips/3D/cube, formats (10_11_11, DXT3A, CTX1, 4:2:2), MSAA, EDRAM aliasing, sRGB/gamma, depth resolves, polygon offset
-- [ ] Input (SDL3 gamepad → XamInputGetState), audio (XAudio/XMA via SDL3), saves
+- [x] Input (SDL3 gamepads with hot-plug and rumble, keyboard, --autopress/--record/--replay), audio (XAudio render driver, SDL3 output, XMA hardware + crates/xma decoder): menus, music, sounds
+- [ ] Saves: device selector + content enumeration/open work; an in-game save/load round trip is not verified yet (see notes "Saves")

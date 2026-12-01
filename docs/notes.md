@@ -201,3 +201,88 @@ Design and module list: `docs/plans/gpu-renderer.md`.
 45 s headless run, `ITC_DUMP_FRAMES=build/frames:90`: frame 90 = Ubisoft logo movie (purple tunnel),
 frame 720 = title screen ("PRESS START BUTTON", ESRB notice), frame 1170 = loading tips ("Wing Angle",
 NOW LOADING) before the attract race. 30.0 frames/s at the title with 144 draws/frame; 62 runtime tests pass.
+
+## Input/Audio/Saves (2026-12-01)
+### Input (`crates/runtime/src/input.rs`)
+- Gamepads: SDL3 gamepad subsystem, initialised in `startup` on the main thread, events off, an
+  `input` thread calls `SDL_UpdateGamepads` every 4 ms (works headless, no window needed).
+  Hot-plug: rescanned every 500 ms, the first four gamepads take ports 0-3 (logs
+  `[input] gamepad connected`). XInput deadzones (left 7849, right 8689, triggers 30); inside the
+  deadzone a value reads 0, outside it reads raw, as XInput does. The packet number moves only
+  when the state changes. XamInputSetState: the two motor speeds go to `SDL_RumbleGamepad`
+  (refreshed every 500 ms). XamInputGetCapabilities: gamepad subtype, both motors.
+- Port 0 is always connected: it merges the first gamepad with the window keyboard (keys listed
+  under "Window keys" above; the window only reports the keyboard, no extra hook was needed).
+- `--autopress`: from presented frame 150, presses for 8 frames every 90 frames, START then A in
+  turn. `ITC_AUTOPRESS_SEQ=S,A,D,U,L,R,B,X,Y,LB,RB,BACK,-` replaces the alternation with a list
+  (the last entry repeats, `-` = nothing), `ITC_AUTOPRESS_PERIOD` changes the spacing and
+  `ITC_AUTOPRESS_UNTIL` stops it. Paths that work from a fresh `--user` dir (frame numbers are
+  presented frames):
+  - plain `--autopress`: title, "Choose a Gamer Profile" (closed by A), main menu (~810),
+    Quest Mode, New Game, Car Shop (~1200).
+  - `ITC_AUTOPRESS_SEQ=S,A,S,A,S,A,S,A,S,A,S,A,D,A,A,A,S,S,S,S,A,-`: buys the RX-8 (colour,
+    plate, "Would you like to buy this car? Yes"), the story intro, then the first battle race
+    (~frame 3300; about 4.5 frames/s with the renderer as of today).
+  - `S,A,S,A,S,A,S,A,D,D,D,D,D,D,A`: the System menu.
+- `--record FILE` writes one line per changed port-0 state (`frame buttons lt rt lx ly rx ry`,
+  buttons hex); `--replay FILE` plays it back instead of live input.
+
+### Audio (`crates/runtime/src/apu/mod.rs`)
+- XAudioRegisterRenderDriverClient: the client is {callback, argument}; an `audio` host-guest
+  thread calls it whenever fewer than the target frames are queued on the SDL stream. Each call
+  submits one frame: 6 channels x 256 planar big-endian floats, 48 kHz (187.5 calls/s).
+- The game's callback (8245FBE0) wakes one XAudio worker per hardware thread and waits for all of
+  them; the workers meet at a spin barrier indexed by PCR+0x10C. That only finishes if each
+  worker's PCR processor number is its affinity: ExCreateThread's flags>>24 and
+  KeSetAffinityThread now set it (kernel/thread.rs `set_affinity`).
+- Output: SDL3 audio stream, 6 channels, works with `--headless`. Queue target = 2x the device
+  buffer (8 frames, 43 ms on PulseAudio here), `ITC_AUDIO_LATENCY=ms` overrides it.
+  `ITC_NO_AUDIO=1`: no device (the pump still runs in real time). `ITC_DUMP_AUDIO=file.wav`:
+  the mix as a 6-channel float WAV. `ITC_VOLUME` (master, applied on output),
+  `ITC_VOLUME_EFFECTS` / `ITC_VOLUME_MUSIC`: the two XAudio voice categories the game reads.
+- Every 10 s `itc.log` has `[audio] N frames/s, U underruns; mix peak, rms`.
+
+### XMA (`crates/xma`, `crates/runtime/src/apu/xma.rs`)
+- `crates/xma` is a Rust port of FFmpeg's wmaprodec.c XMA paths (Xenia's fork), LGPL-2.1-or-later,
+  see its NOTICE; kept as a separate crate. It matches stock FFmpeg 9's xma2 decoder to within
+  1 LSB. All 19 XMA banks in DATA/AUDIO decode with 0 errors, and decoded length equals the XWB
+  duration for every entry (tests in `crates/xma/tests/bgm.rs`). `cargo run -p xma --bin
+  xma-wav` writes an entry as a WAV.
+- The game drives the XMA hardware through its own HAL (no XMA* imports besides
+  XMACreateContext/XMAReleaseContext): it writes one bit per context to the kick (0x650+),
+  lock (0x690+) and clear (0x6A0+) registers and polls 0x606 (the context being decoded). The
+  register page (0x7FEA1000) is kept PROT_NONE; each access faults, the SIGSEGV handler opens the
+  page and sets the trap flag, the instruction runs once, and the SIGTRAP handler turns the
+  written values into commands and closes the page again. Linux x86-64 only; elsewhere, or with
+  `ITC_XMA_POLL=1`, a thread polls the page instead (slower, can miss back-to-back writes).
+- A decoder thread runs each kicked context (input buffers 0/1, read offset, loops with subframe
+  start/end/skip, the output ring of 256-byte blocks of big-endian s16), ported from MX vs ATV's
+  xma.cpp. Every 10 s: `[xma] 10 s: contexts, kicks, locks, clears, register faults; frames
+  (errors), buffers used, loops, ...`.
+- Measured (`ITC_DUMP_AUDIO`, 90 s, `--autopress`): Ubisoft movie peak 0.91 rms 0.14 (0-8 s),
+  title music and menu sounds from 15 s on, rms 0.02-0.04, peaks 0.25-0.52, no samples over 1.0,
+  0 XMA errors, 0 audio underruns. Race (story race): rms 0.059.
+
+### Saves (`crates/runtime/src/xam.rs`)
+- Where: `<--user dir>/content/<content type:08X>/<package file name>/`, a folder per package
+  (type 1 = saved game), plus `<package file name>.name` beside it holding the display name
+  (UTF-8) for the enumerator. The game mounts its package as `TXR360:` and its save file is
+  `TXR360:\TXR_DATA_1` (0x1F978 bytes, string at 82011EC8; the save/load calls are 8228FBA4 /
+  8228FC34 through a virtual storage object).
+- Checked with the real game, from a fresh `--user` dir: after the profile dialog (25.5 s) it
+  calls XamShowDeviceSelectorUI(user 0, type 1, flags 0x200, u64 bytes, device*, overlapped),
+  then XamContentGetDeviceData(1), XamContentCreateEnumerator(device 1, type 1, 100 at a time)
+  and XamEnumerate. The selector's arguments were wrong before (the device id was written into
+  the overlapped). With a package present the game enumerates it, opens it (XamContentCreate
+  `TXR360:`, OPEN_EXISTING) and closes it again: its storage state machine (820A5AD0) opens and
+  closes every package once as a scan.
+- Not seen yet: an in-game save. Nothing saved while buying a car or during the first story race.
+  After that race (a loss, ~360 s with the scripted autopress) the screen stays black at
+  30 frames/s with 8 draws per frame and no file activity, so the quest hub, where it presumably
+  saves, was not reached. With a hand-made package (`content/00000001/ITCSAVE/` holding junk),
+  System > Load Game Data scans it (open + close, no file read) and says "Unable to find Import
+  Tuner Challenge game data": something in the package metadata decides that before
+  `TXR_DATA_1` is opened (display name, file name or the scan flags at +0x54; to trace through
+  the virtual load call 820A0510).
+- XamUserReadProfileSettings answers source 0 (default) for all 26 settings the game asks for;
+  the game goes on with its own defaults (nothing stored per profile yet).
