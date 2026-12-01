@@ -383,3 +383,9 @@ and `ITC_DUMP_AUDIO`: 30.0 frames/s throughout (50–875 draws/frame); frame 900
 highlighted), frames 2100/2700 = Quest Mode car shop with the 3D RX-7 and the "You don't have enough CP" dialog
 (plain autopress keeps pressing A). Audio 6 ch float 48 kHz: movie peak 0.91 / RMS 0.11, menus peak 0.24–0.51 /
 RMS 0.012–0.036, no clipping.
+
+## Check on main after renderer round 3 (2026-12-01)
+77 runtime + 25 xenos tests pass. Attract race frame 1800 (75 s headless run) now shows a normally lit night
+highway: concrete walls, GP Sports / sponsor boards, green overhead signs, street lights, cars with tail lights,
+full contrast; the reddish floor is gone (cause: unorm16 resolves were packed signed). 30 fps, audio 187.5
+callbacks/s with 0 underruns.
