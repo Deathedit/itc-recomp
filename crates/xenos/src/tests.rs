@@ -997,10 +997,61 @@ fn param_gen_and_inputs() {
     let t = translate(&p, Stage::Pixel, &opts).unwrap();
     assert!(t.wgsl.contains("@location(2) i2: vec4<f32>"), "{}", t.wgsl);
     assert!(t.wgsl.contains(
-        "r5 = vec4<f32>(frag_pos.x * select(-1.0, 1.0, front_facing), frag_pos.y, 0.0, 0.0);"
+        "r5 = vec4<f32>(frag_pos.x * select(-1.0, 1.0, front_facing), frag_pos.y, vec2<f32>(0.0));"
     ));
     assert_eq!(t.info.interpolators, 3);
     spirv_val(&t.spirv, &t.wgsl);
+    // Point sprites: the point coordinate in z/w, from location 17.
+    let opts = Options {
+        ps_point_coord: true,
+        ..opts
+    };
+    let t = translate(&p, Stage::Pixel, &opts).unwrap();
+    assert!(t.wgsl.contains("@location(17) point_coord: vec2<f32>"), "{}", t.wgsl);
+    assert!(t.wgsl.contains("frag_pos.y, point_coord);"), "{}", t.wgsl);
+    spirv_val(&t.spirv, &t.wgsl);
+}
+
+/// Point sprite VS variant: runs on the guest index (vertex index >> 2),
+/// moves the position to the corner of a point_size_xy square (or oPts.x
+/// clamped to point_minmax) and exports the corner at location 17.
+#[test]
+fn point_sprite_vertex_shader() {
+    let mut c = A::new(vop::ADD, sop::RETAIN_PREV);
+    c.export = true;
+    c.vdst = 62;
+    c.vmask = 0xF;
+    let mut d = c;
+    d.vdst = 63;
+    d.vmask = 1;
+    let opts = Options {
+        vs_point_sprite: true,
+        ..Default::default()
+    };
+    for (prog, writes_size) in [(alu_prog(&[c]), false), (alu_prog(&[c, d]), true)] {
+        let t = translate(&prog, Stage::Vertex, &opts).unwrap();
+        let w = &t.wgsl;
+        assert!(w.contains("= vec4<f32>(f32((vertex_index >> 2u)), 0.0, 0.0, 0.0);"), "{w}");
+        assert!(w.contains("@location(17) point_coord: vec2<f32>,"), "{w}");
+        assert!(w.contains("let corner = vec2<f32>(f32(vertex_index & 1u), f32((vertex_index >> 1u) & 1u));"), "{w}");
+        assert!(w.contains("(corner * 2.0 - 1.0) * psize / sys.target_size * out.pos.w"), "{w}");
+        assert_eq!(w.contains("clamp(o_pts.x, sys.point_minmax.x, sys.point_minmax.y)"), writes_size, "{w}");
+        spirv_val(&t.spirv, w);
+        // SPIR-V: Location 17 decorated (OpDecorate x Location 17).
+        let s = &t.spirv;
+        let mut i = 5;
+        let mut loc17 = false;
+        while i < s.len() {
+            let n = (s[i] >> 16) as usize;
+            loc17 |= s[i] & 0xFFFF == 71 && n >= 4 && s[i + 2] == 30 && s[i + 3] == 17;
+            i += n.max(1);
+        }
+        assert!(loc17);
+    }
+    // Without the option: the plain vertex index, no point coordinate.
+    let t = translate(&alu_prog(&[c]), Stage::Vertex, &Options::default()).unwrap();
+    assert!(t.wgsl.contains("= vec4<f32>(f32(vertex_index), 0.0, 0.0, 0.0);"));
+    assert!(!t.wgsl.contains("point_coord"));
 }
 
 #[test]
@@ -1105,6 +1156,8 @@ fn structured_fuzz_always_valid() {
             },
             // Random dropped colour outputs.
             ps_dropped_outputs: (rnd() & 0xF) as u8,
+            vs_point_sprite: rnd() & 1 == 0,
+            ps_point_coord: rnd() & 1 == 0,
         };
         match translate(&p, stage, &opts) {
             Ok(t) => {

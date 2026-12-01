@@ -68,3 +68,13 @@ We port the logic to Rust; we don't link or run it.
   alpha test on oC0 still runs; `ShaderInfo::color_targets` still reports what the shader writes.
 - The renderer now sets `FLAG_TEXTURE_SIGNS` when a bound texture uses sign mode 2 or 3.
 - vfetch constant numbers clamp to 95 (select 3 is invalid).
+
+## Additions from the renderer stream, round 4 (2026-12-02)
+- `SystemConstants` grows to 160 bytes: after `color_clamp`, `point_size_xy: [f32; 2]` (sprite width and
+  height in pixels, PA_SU_POINT_SIZE) and `point_minmax: [f32; 2]` (diameter clamp for the VS oPts.x,
+  PA_SU_POINT_MINMAX). The default is 1x1 pixels, no clamp.
+- `Options::vs_point_sprite`: VS variant for point lists drawn as triangle lists over vertex indices
+  `guest index << 2 | corner`: r0.x = the guest index, the position moves to the corner of the sprite
+  square, and the corner (0/1 per axis, top-left 0) is a `vec2` output at `POINT_COORD_LOCATION` (17).
+- `Options::ps_point_coord`: the PS reads location 17 into param_gen z/w (only with a sprite VS; z/w are
+  0 otherwise, as before).
