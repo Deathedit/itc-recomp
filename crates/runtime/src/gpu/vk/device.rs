@@ -73,6 +73,7 @@ impl Gpu {
             if supported.geometry_shader != vk::TRUE {
                 tracing::warn!("[vk] no geometry shaders: rectangle lists will draw wrong");
             }
+            let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
             let priorities = [1.0f32];
             let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
@@ -83,6 +84,7 @@ impl Gpu {
                         .queue_create_infos(&queues)
                         .enabled_extension_names(&dev_exts)
                         .enabled_features(&features)
+                        .push_next(&mut f12)
                         .push_next(&mut f13),
                     None,
                 )
@@ -143,6 +145,23 @@ impl Gpu {
             d.bind_buffer_memory(buffer, memory, 0)?;
             let ptr = d.map_memory(memory, 0, size, vk::MemoryMapFlags::empty())? as *mut u8;
             Ok((buffer, memory, ptr))
+        }
+    }
+
+    /// A device-local buffer.
+    pub fn device_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory)> {
+        unsafe {
+            let d = &self.device;
+            let buffer = d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None)?;
+            let req = d.get_buffer_memory_requirements(buffer);
+            let memory = d.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::empty())?),
+                None,
+            )?;
+            d.bind_buffer_memory(buffer, memory, 0)?;
+            Ok((buffer, memory))
         }
     }
 
@@ -211,16 +230,50 @@ impl Gpu {
         usage: vk::ImageUsageFlags,
         view_type: vk::ImageViewType,
     ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
+        self.image_levels(ty, format, w, h, depth, layers, 1, usage, view_type)
+    }
+
+    /// An image with `levels` mip levels (its view covers them all).
+    #[allow(clippy::too_many_arguments)]
+    pub fn image_levels(
+        &self,
+        ty: vk::ImageType,
+        format: vk::Format,
+        w: u32,
+        h: u32,
+        depth: u32,
+        layers: u32,
+        levels: u32,
+        usage: vk::ImageUsageFlags,
+        view_type: vk::ImageViewType,
+    ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
+        self.image_flags(ty, format, w, h, depth, layers, levels, usage, view_type, vk::ImageCreateFlags::empty())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn image_flags(
+        &self,
+        ty: vk::ImageType,
+        format: vk::Format,
+        w: u32,
+        h: u32,
+        depth: u32,
+        layers: u32,
+        levels: u32,
+        usage: vk::ImageUsageFlags,
+        view_type: vk::ImageViewType,
+        extra: vk::ImageCreateFlags,
+    ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
         unsafe {
             let d = &self.device;
-            let flags = if view_type == vk::ImageViewType::CUBE { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() };
+            let flags = extra | if view_type == vk::ImageViewType::CUBE { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() };
             let image = d.create_image(
                 &vk::ImageCreateInfo::default()
                     .flags(flags)
                     .image_type(ty)
                     .format(format)
                     .extent(vk::Extent3D { width: w, height: h, depth })
-                    .mip_levels(1)
+                    .mip_levels(levels)
                     .array_layers(layers)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .tiling(vk::ImageTiling::OPTIMAL)
@@ -247,7 +300,7 @@ impl Gpu {
                     .image(image)
                     .view_type(view_type)
                     .format(format)
-                    .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(layers)),
+                    .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(levels).layer_count(layers)),
                 None,
             )?;
             Ok((image, memory, view))
@@ -262,8 +315,9 @@ impl Gpu {
         h: u32,
         usage: vk::ImageUsageFlags,
         aspect: vk::ImageAspectFlags,
+        flags: vk::ImageCreateFlags,
     ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
-        let (image, memory, view) = self.image(vk::ImageType::TYPE_2D, format, w, h, 1, 1, usage, vk::ImageViewType::TYPE_2D)?;
+        let (image, memory, view) = self.image_flags(vk::ImageType::TYPE_2D, format, w, h, 1, 1, 1, usage, vk::ImageViewType::TYPE_2D, flags)?;
         if aspect == vk::ImageAspectFlags::COLOR {
             return Ok((image, memory, view));
         }

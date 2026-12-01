@@ -11,50 +11,88 @@ draws are counted and skipped and resolves fill their destination with the last 
 | `regs.rs` | register numbers (Xenia `register_table.inc`, checked against the game's writes) and decoders: surface/colour/depth info, scissor, window offset, VTE, SC mode, depth/blend/colour control, copy control/dest, shader options, vertex fetch, `ndc_transform` |
 | `draw.rs` | DRAW_INDX(_2) packets, index reading (DMA with endian / auto / immediate), reset index, primitive expansion |
 | `shader.rs` | IM_LOAD / IM_LOAD_IMMEDIATE capture by FNV-1a hash, `ITC_DUMP_SHADERS`, the translation cache (hash, stage, `xenos::Options`) |
-| `texture.rs` | texture fetch constants, Xenos formats → host formats, CPU untile + convert, content hash |
+| `texture.rs` | texture fetch constants, Xenos formats → host formats, the memory layout (mips, packed mip tails, cube faces, stacked and tiled 3D), CPU untile + convert, content hash |
 | `resolve.rs` | resolve rectangle (vertex fetch 0's three corners + window offset), destination packing, tiling, endian, the CPU resolve |
 | `vk/device.rs` | the renderer's own instance/device (no surface), guest physical memory import, images, host buffers |
 | `vk/mod.rs` | the `Backend`: render targets, pipelines, passes, uniforms, textures, samplers, resolves, submits |
 | `vk/spirv.rs` | hand-assembled SPIR-V geometry shader for rectangle lists |
-| `vk/host_shaders.rs` | WGSL → SPIR-V (naga): the resolve compute shader and the `ITC_TEST_SHADERS` shaders |
+| `vk/host_shaders.rs` | WGSL → SPIR-V (naga): the colour and depth resolve compute shaders, the texture untile shader and the `ITC_TEST_SHADERS` shaders |
 
 ## Design
 - **Threads.** The renderer lives on the CP thread and owns its own Vulkan device; the window keeps its
   device and swapchain, so the window thread never waits on rendering. XE_SWAP still untiles the front
   buffer from guest memory on the CPU (resolves have written it), so `ITC_DUMP_FRAMES` is unchanged.
   The two devices are created under one lock (`gpu::VULKAN_INIT`): concurrent creation crashed.
-- **Batches.** One command buffer records until `flush` (submit + wait). The CP flushes before every
-  fence the CPU can see (scratch write-back, EVENT_WRITE_SHD, MEM_WRITE, REG_TO_MEM, COND_WRITE,
-  INTERRUPT), before writing RPTR and at XE_SWAP. After a flush the GPU is idle, so the upload ring
-  (64 MiB: uniforms, indices, texture staging) and the descriptor pools restart.
+- **Batches and fences.** Command buffers are submitted without waiting and signal a timeline
+  semaphore; each batch remembers its value, its descriptor pools and where it left the upload ring
+  (256 MiB, circular), and both are reclaimed once the timeline passes it. D3D fences the CPU can see
+  (EVENT_WRITE_SHD, the scratch write-back, MEM_WRITE, REG_TO_MEM, COND_WRITE's write, the RPTR
+  write-back) are recorded as `vkCmdUpdateBuffer` into the imported guest memory after a barrier, so they
+  land in order with the rendering (`Backend::write_memory`; `Cp::fence_store`). The CP kicks (submits
+  without waiting) after each ring chunk and when a WAIT_REG_MEM first fails. The CPU waits only where it
+  needs GPU results: a texture whose range a pending resolve writes (and that the GPU path cannot take),
+  CPU readback resolves, INTERRUPT, COND_WRITE polling memory and XE_SWAP. Without the import (mirror
+  fallback) fences fall back to flush + CPU store.
+- **Shadow.** Compute writes straight into host memory crossed PCIe at ~170 ms per frame, so resolves
+  write a device-local copy of guest memory (512 MiB) and then copy the destination span (whole tile
+  rows; partially covered rows are copied in first) to guest memory with one `vkCmdCopyBuffer`. Textures
+  that this frame's resolves wrote are untiled from the shadow by a compute shader into a scratch buffer
+  and copied to the image, without a CPU wait or hash.
 - **Guest memory.** Imported with VK_EXT_external_memory_host as one 512 MiB storage buffer (set 0
   binding 0). Fallback (`ITC_NO_HOST_IMPORT`, or a driver that refuses): a host-visible mirror filled per
   draw with the vertex fetch ranges in `ShaderInfo`.
-- **Render targets** are images keyed by (EDRAM base, pitch, format, MSAA), drawn at 1x in pixel
+- **Render targets** are images keyed by (EDRAM base, pitch, storage format, MSAA), drawn at 1x in pixel
   coordinates, height from the EDRAM space left after the base (≤ 4096). Everything stays in
   `GENERAL` layout; a coarse all-commands barrier separates passes, copies and dispatches.
-  Formats: 8_8_8_8(+gamma, stored linear) → RGBA8, 2_10_10_10 → A2B10G10R10, 2_10_10_10_FLOAT and
+  Formats: 8_8_8_8 → RGBA8, 2_10_10_10 → A2B10G10R10, 2_10_10_10_FLOAT and
   16_16_16_16_FLOAT → RGBA16F, 16_16(_16_16) → SNORM16, 16_16_FLOAT, 32_FLOAT, 32_32_FLOAT; depth
   D24S8 → D24S8 (or D32S8), D24FS8 → D32_SFLOAT_S8.
+  **Aliasing:** the storage format folds 8_8_8_8_GAMMA, 2_10_10_10_AS_10_10_10_10 and
+  2_10_10_10_FLOAT_AS_16_16_16_16 into their base format (as in EDRAM and Xenia), so a target drawn as
+  7e3 and resolved "as 16_16_16_16" (the race's last passes) is one image. Other overlaps (different base,
+  pitch or format on the same EDRAM tiles) are not copied: in the title and race every such reuse starts
+  with a clear or a full redraw.
+  **Gamma:** 8_8_8_8_GAMMA draws through an `R8G8B8A8_SRGB` view of the RGBA8 image (`MUTABLE_FORMAT`),
+  so blending happens in linear and the image holds gamma-encoded bits like EDRAM. That is the sRGB
+  curve, not the Xenos piecewise-linear gamma ramp (close; an approximation). Neither title nor race
+  uses a gamma target.
+  **MSAA** is rendered at 1x: the image is in pixels, MSAA only affects the EDRAM footprint (the height
+  computation). Resolve sample selection (one sample, a pair average or all four) is then trivially
+  exact, since every sample equals the pixel; the cost is no edge antialiasing. Chosen over real sample
+  counts because resolves, clears and texture reads stay single-sample everywhere.
 - **Draws.** Colour target i is bound when RB_COLOR_MASK enables it and the PS writes oC i; depth when
   z or stencil is enabled. Draws that bind nothing (the game's ~48 masked point draws per frame) are
   counted as no-ops. Pipelines are keyed by shader ids + topology + target formats + write masks +
   RB_BLENDCONTROL; viewport, scissor, blend constants, cull, front face, depth test/write/func and
-  stencil are dynamic. The Vulkan viewport covers the whole target; `ndc_scale/ndc_offset` map the
+  stencil and depth bias are dynamic. The Vulkan viewport covers the whole target; `ndc_scale/ndc_offset` map the
   Xenos viewport (VTE enables), window offset and the D3D9 half pixel (PA_SU_VTX_CNTL pix_center 0) to
   NDC, without a y flip (Xenos screen y and Vulkan framebuffer y both point down).
 - **Primitives.** Indices are converted on the CPU to u32 (offset, reset → 0xFFFFFFFF): fans, polygons,
   quad lists/strips and line loops become lists; strips use primitive restart; rectangle lists draw as
   triangle lists through `spirv::rect_list_geometry_shader` (corner opposite the longest screen edge,
   fourth vertex = a + b − corner for position and all 16 interpolators).
-- **Textures** (2D, base level): keyed by base/format/size/pitch/tiling/endian, rehashed once per frame
-  or after a resolve wrote their range (a pending resolve forces a submit first), untiled and converted
-  on the CPU, uploaded through the ring. The fetch constant swizzle is the image view's component
-  mapping. Samplers from clamp/filter/aniso/border. Set 1 holds 96 combined image samplers with dummy
-  images in unused slots.
+- **Polygon offset.** PA_SU_POLY_OFFSET_FRONT/BACK_SCALE/OFFSET with the SC mode enables, as Vulkan
+  depth bias: constant = offset × 2^24 (Xenos offsets are in depth units; with a D32 float host target
+  the scale is within 2x of the guest's), slope = scale / 16. Vulkan has one bias for both faces: the
+  front's when enabled and not culled, else the back's. The race uses it (scale −128, offset −0.0001).
+- **Textures**: keyed by base/mip address/format/size/pitch/tiling/endian/dimension/sign, with every
+  level (`texture::layout`: power-of-two mip sizes, packed mip tails, 4 KiB slices) and 2D, stacked,
+  cube (6 layers, `CUBE_COMPATIBLE`) and tiled 3D images. Rehashed once per frame or after a resolve
+  wrote their range. Resolved this frame → untiled on the GPU from the shadow (32/64/128-bit blocks and
+  24-bit depth → R32F); otherwise untiled and converted on the CPU and uploaded through the ring.
+  Formats: 8, 8_8, 8_8_8_8, 5_6_5, 1_5_5_5, 6_5_5, 4_4_4_4, 2_10_10_10, 10_11_11, 11_11_10 (and the
+  _AS_16 variants), 16(_16(_16_16)) (+float), 32 floats, DXT1/2_3/4_5 → BC1-3, DXN → BC5, DXT3A
+  (→ R8), DXT5A → BC4, CTX1 (→ RG8), 4:2:2 (both orders → RGBA8), 24_8 and 24_8_FLOAT → R32F. Sign
+  mode 1 picks the SNORM host format; gamma textures (sign 3) are sampled linear and logged (unused so
+  far). The fetch constant swizzle is the image view's component mapping. Samplers: clamp, min/mag/mip
+  filter, aniso, border, LOD bias and min/max mip. Set 1 holds 96 combined image samplers with dummy
+  images (2D, 3D, cube) in unused slots or on a dimension mismatch.
 - **Resolves.** Rectangle from vertex fetch 0 (three screen-space corners, half pixel undone, top-left
   rule), source = destination + window offset. With the import, a compute shader packs 32/64 bpp
-  formats, tiles, swaps and writes guest memory directly; otherwise (8/16 bpp, mirror) the region is
+  formats, tiles, swaps and writes the shadow (then guest memory, see above). Depth resolves read
+  depth-only and stencil-only views and write the 32-bit EDRAM word (24-bit unorm or 20e4 << 8 |
+  stencil) to a 32 bpp destination; the race resolves two 1024x1024 k_24_8_FLOAT shadow maps.
+  Otherwise (8/16 bpp, mirror) the region is
   copied to a readback buffer and converted on the CPU after the submit. Clears after the copy:
   RB_COLOR_CLEAR in the target's format (component i in bits 8i for 32 bpp), RB_DEPTH_CLEAR (24-bit
   unorm or 20e4 float, stencil in the low byte). The resolved-ranges map invalidates textures.
@@ -67,16 +105,28 @@ draws are counted and skipped and resolves fill their destination with the last 
 - `ITC_VK_VALIDATION=1`: Khronos validation layer. `ITC_NO_RENDERER`, `ITC_NO_HOST_IMPORT`,
   `ITC_CPU_RESOLVE`: fallbacks.
 
+## Performance (attract race, RTX 5080, headless)
+| | before (ff5d119) | after |
+|---|---|---|
+| race frames/s | 4.3–4.5 | 30.0 |
+| race submits / CPU waits per frame | ~250–300 / same | 4–6 / 0 (~430–570 GPU fences) |
+| race CP time in draws per frame | ~190 ms | ~11–13 ms (texture hashing ~5 ms) |
+| title frames/s | 30 | 30 |
+| title submits / waits per frame | 12 / 12 | 4–5 / 0 (CP draw time 7.4 → 0.4 ms) |
+| mirror fallback (`ITC_NO_HOST_IMPORT`) | — | works; title 11–30, race ~5 frames/s (CPU readback resolves) |
+
+Steps: GPU fences + non-blocking submits alone left the race at 4.4 (the waits were GPU time in
+resolves writing host memory); the device-local shadow brought 20; GPU untile of resolved textures 30.
+
 ## Left
-- Texture mips (base level only), 3D/stacked and cube textures (dummy bound, logged), 1D as 2D,
-  k_10_11_11 / 11_11_10 / DXT3A / CTX1 / 4:2:2 formats, signed formats (`FLAG_TEXTURE_SIGNS` unused).
-- MSAA (rendered 1x), EDRAM aliasing between render targets with different keys, gamma RT as sRGB,
-  16_16 RT range (±32 on Xenos), 7e3 clamps.
-- Depth resolves (logged and skipped), resolve sample select, 8/16 bpp resolves on the GPU.
-- Polygon offset, point sprites, alpha-to-mask, primitive restart in lists, user clip planes, flat
-  interpolation, memexport.
-- Performance: a submit + wait at every fence and RPTR update (~7 per frame at the title, ~230 in the
-  attract race, which drops it to ~4.5 frames/s). Next step: GPU-written fences (vkCmdUpdateBuffer
-  into the imported memory) and non-blocking submits with per-submission ring/pool reuse; one set 1
-  write of 96 descriptors per distinct texture binding; pipeline creation on the CP thread with no
-  `VkPipelineCache`.
+- 1D textures as 2D; gamma textures (sign 3) and per-component signs; DXT3A_AS_1_1_1_1 and other
+  rarely used formats (logged when seen).
+- Real MSAA, EDRAM overlaps between different base/pitch/format (copy-convert), 16_16 RT range (±32 on
+  Xenos), 7e3 clamps ([0, 31.875]; RGBA16F keeps negatives and larger values), the Xenos gamma ramp.
+- 8/16 bpp resolves on the GPU (CPU readback), depth resolves to non-32 bpp formats.
+- Point sprites (the title and race draw no visible points; point lists draw 1-pixel points and log
+  once), alpha-to-mask, user clip planes, flat interpolation, memexport.
+- One set 1 write of 96 descriptors per distinct texture binding; texture hashing on the CP thread
+  (~5 ms per race frame); pipeline creation on the CP thread with no `VkPipelineCache`.
+- The race's post-processing (a reddish haze over the scene since the aliasing fix, from resolving the
+  7e3 target "as 16_16_16_16") should be checked against footage from real hardware.

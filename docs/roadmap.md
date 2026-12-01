@@ -9,6 +9,6 @@ Plan: `docs/plans/abi.md` (contract), the approved plan's milestones:
 - [x] Draw path: xenos (microcode → WGSL → naga → SPIR-V, 78/78 corpus) + Vulkan renderer (host-imported guest
       memory, EDRAM RTs as images, compute resolves, texture cache). Ubisoft movie, Genki logo, title screen,
       loading tips and the attract race render (`docs/plans/gpu.md`, `docs/plans/gpu-renderer.md`)
-- [ ] Renderer performance in 3D: ~230 submit+wait per frame for D3D fences → GPU-written fences, no CPU waits (race 4.5 fps → 30)
-- [ ] Renderer gaps: texture mips/3D/cube, formats (10_11_11, DXT3A, CTX1, 4:2:2), MSAA, EDRAM aliasing, sRGB/gamma, depth resolves, polygon offset
+- [x] Renderer performance in 3D: GPU-written fences, non-blocking timeline submits, device-local resolve shadow, GPU untile (race 4.5 → 30 fps, 0 CPU waits per frame; `docs/plans/gpu-renderer.md`)
+- [ ] Renderer gaps: done: texture mips/3D/cube, formats (10_11_11, DXT3A/5A, CTX1, 4:2:2, signed), depth resolves, polygon offset, gamma RT (sRGB), _AS_ format aliasing, MSAA as 1x; left: real MSAA, cross-format EDRAM overlaps, gamma textures, 7e3 clamps, point sprites
 - [ ] Input (SDL3 gamepad → XamInputGetState), audio (XAudio/XMA via SDL3), saves

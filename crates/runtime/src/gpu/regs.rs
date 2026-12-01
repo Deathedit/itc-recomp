@@ -133,8 +133,10 @@ pub mod color_format {
     pub const K_32_FLOAT: u32 = 14;
     pub const K_32_32_FLOAT: u32 = 15;
 
+    /// EDRAM bytes per sample: the _AS_16_16_16_16 variant is stored as its
+    /// 32 bpp 7e3 base and only resolves as 16_16_16_16.
     pub fn is_64bpp(f: u32) -> bool {
-        matches!(f, K_16_16_16_16 | K_16_16_16_16_FLOAT | K_32_32_FLOAT | K_2_10_10_10_FLOAT_AS_16_16_16_16)
+        matches!(f, K_16_16_16_16 | K_16_16_16_16_FLOAT | K_32_32_FLOAT)
     }
 }
 
