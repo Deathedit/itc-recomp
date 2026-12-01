@@ -233,9 +233,9 @@ mod tests {
         assert_eq!(resolve("z:\\data\\cars\\CAR1.bin").unwrap().host, r.host);
         delete_link("\\??\\z:");
         assert!(resolve("z:\\data").is_none());
-        mount("save:", &user.join("Saves"), false);
-        assert_eq!(resolve("save:\\a").unwrap().host, user.join("Saves/a"));
-        assert!(unmount("save:"));
+        mount("vfstest:", &user.join("Saves"), false);
+        assert_eq!(resolve("vfstest:\\a").unwrap().host, user.join("Saves/a"));
+        assert!(unmount("vfstest:"));
         assert!(resolve("nope:\\x").is_none());
     }
 }
