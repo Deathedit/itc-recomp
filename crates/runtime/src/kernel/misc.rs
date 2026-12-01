@@ -13,7 +13,8 @@ guest_import! {
             0x0003_0009 => (1, 4),           // user: language (English)
             0x0003_000A => (0x0004_0000, 4), // user: video flags (widescreen)
             0x0003_000E => (103, 1),         // user: country (US)
-            0x0003_0007 => (0, 4),           // user: retail flags
+            0x0003_0001..=0x0003_0007 => (0, 4), // user: time zone (UTC: no bias, no names, no DST)
+            0x0003_000C => (0x40, 4),        // user: retail flags (dashboard set up; Xenia)
             k => {
                 tracing::warn!("[kernel] ExGetXConfigSetting({category:#x}, {setting:#x}): unknown ({k:#x}), answering 0");
                 (0, 4)

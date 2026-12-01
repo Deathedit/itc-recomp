@@ -114,6 +114,7 @@ fn main() {
     debug::init_symbols(args.symbols.exists().then_some(args.symbols.as_path()));
     debug::install_watches();
     debug::start_sampler();
+    debug::start_peeks();
 
     let xex = args.game.join("default.xex");
     let loaded = match loader::load(&xex) {
