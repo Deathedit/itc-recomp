@@ -1,0 +1,5 @@
+# Guest functions the runtime overrides. For each address the recompiler emits
+# the original as `orig_sub_X`, and the runtime must define `sub_X`.
+# Owned by the runtime stream; read by the recompiler.
+hooks = [
+]

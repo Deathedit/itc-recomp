@@ -1,0 +1,8 @@
+/game/
+/private/
+/build/
+/user/
+/target/
+/generated/*
+!/generated/guest-stub/
+*.log

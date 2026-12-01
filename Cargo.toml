@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "generated/guest-*"]
+default-members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+abi = { path = "crates/abi" }
+xex = { path = "crates/xex" }
+ppc = { path = "crates/ppc" }
+analyse = { path = "crates/analyse" }
+aes = "0.8"
+anyhow = "1"
+toml = "0.8"
+serde = { version = "1", features = ["derive"] }
+
+# Generated guest code: ~1.4M instructions in shard crates. Opt-level 0 is
+# unusable (a stack slot per temporary in huge functions), so the guest is
+# always optimised; the runtime stays debuggable in dev.
+[profile.dev]
+opt-level = 0
+panic = "unwind"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+panic = "unwind"
+debug = "line-tables-only"

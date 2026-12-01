@@ -1,0 +1,11 @@
+[package]
+name = "xex"
+description = "XEX2 loader: headers, AES decryption, basic/none compression, imports, PE sections, pdata, TLS."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes.workspace = true
+anyhow.workspace = true
