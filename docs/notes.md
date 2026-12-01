@@ -466,3 +466,12 @@ RMS 0.012–0.036, no clipping.
 highway: concrete walls, GP Sports / sponsor boards, green overhead signs, street lights, cars with tail lights,
 full contrast; the reddish floor is gone (cause: unorm16 resolves were packed signed). 30 fps, audio 187.5
 callbacks/s with 0 underruns.
+
+## Check on main after the saves merge (2026-12-01)
+79 runtime tests pass (150 runs in a row after fixing the flaky one: `profile_and_input` gave XGetVideoMode
+a 32-byte buffer for the 0x30-byte XVIDEO_MODE and zeroed 16 bytes of a neighbouring test's allocation;
+found with a gdb hardware watchpoint). Round trip from the committed scripts: run 1
+(`save_after_first_race.txt`, fresh user dir) wins the first race and saves from Garage > System
+("Game data has been saved." at frame 6300; `content/00000001/SystemData.bin/TXR_DATA_1`, 129400 bytes);
+run 2 (`continue_after_load.txt`, a copy of that user dir) opens TXR_DATA_1 at 35 s, Course In at frame 1800
+shows the saved 1,500,000 CP / Wed / 2 days, frame 2700 is the red RX-8 on the C1.
