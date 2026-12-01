@@ -65,21 +65,31 @@ struct Texture {
     memory: vk::DeviceMemory,
     views: HashMap<u32, vk::ImageView>,
     host: HostFormat,
-    hash: u64,
+    view_type: vk::ImageViewType,
+    levels: u32,
+    layers: u32,
+    /// Content hash of the guest ranges at the last upload; None after a
+    /// GPU untile (adopted at the next CPU check).
+    hash: Option<u64>,
     checked_frame: u64,
     checked_gen: u64,
-    _range: (u32, u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct TexKey {
     base: u32,
+    mip_address: u32,
     format: u32,
     width: u32,
     height: u32,
+    depth: u32,
+    dimension: u32,
     pitch: u32,
     tiled: bool,
     endian: u32,
+    packed: bool,
+    levels: u32,
+    signed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -87,9 +97,34 @@ struct SamplerKey {
     clamp: [u32; 3],
     mag: u32,
     min: u32,
+    mip: u32,
     aniso: u32,
     border: u32,
+    lod_bias: i32,
+    mip_min: u32,
+    mip_max: u32,
 }
+
+/// `host_shaders` UNTILE_CS `Params` (std140).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct UntileParams {
+    src_word: u32,
+    pitch: u32,
+    width: u32,
+    height: u32,
+    off_x: u32,
+    off_y: u32,
+    tiled: u32,
+    endian: u32,
+    log_bpb: u32,
+    dst_word: u32,
+    row_blocks: u32,
+    _pad: u32,
+}
+
+/// Device-local rows the untile shader writes before the image copy.
+const UNTILE_SCRATCH: u64 = 64 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum ShaderId {
@@ -151,6 +186,8 @@ struct Stats {
     texture_waits: u64,
     /// Textures hashed (checked against guest memory).
     textures_hashed: u64,
+    /// Textures untiled on the GPU from resolve output.
+    textures_gpu: u64,
 }
 
 /// A circular allocator in a persistently mapped host-visible buffer: the
@@ -203,6 +240,13 @@ struct ResolveCompute {
     /// per race frame).
     shadow: vk::Buffer,
     shadow_memory: vk::DeviceMemory,
+    /// The texture untile pipeline (reads the shadow) and its output rows.
+    untile_set_layout: vk::DescriptorSetLayout,
+    untile_layout: vk::PipelineLayout,
+    untile_pipeline: vk::Pipeline,
+    untile_module: vk::ShaderModule,
+    scratch: vk::Buffer,
+    scratch_memory: vk::DeviceMemory,
 }
 
 /// A submitted batch: what it holds until the GPU passes `value`.
@@ -251,7 +295,9 @@ pub struct Renderer {
     submitted: u64,
     in_flight: VecDeque<Batch>,
     recording: bool,
-    /// Something was recorded since the last full barrier.
+    /// Draws (or a new batch) since the last full barrier or fence write:
+    /// a fence needs its own leading barrier. Everything else recorded
+    /// outside passes is followed by a barrier anyway.
     dirty: bool,
     ring: Ring,
     readback: Ring,
@@ -338,6 +384,14 @@ fn host_vk_format(f: HostFormat) -> vk::Format {
         Bc3 => vk::Format::BC3_UNORM_BLOCK,
         Bc4 => vk::Format::BC4_UNORM_BLOCK,
         Bc5 => vk::Format::BC5_UNORM_BLOCK,
+        R8s => vk::Format::R8_SNORM,
+        Rg8s => vk::Format::R8G8_SNORM,
+        Rgba8s => vk::Format::R8G8B8A8_SNORM,
+        R16s => vk::Format::R16_SNORM,
+        Rg16s => vk::Format::R16G16_SNORM,
+        Rgba16s => vk::Format::R16G16B16A16_SNORM,
+        Bc4s => vk::Format::BC4_SNORM_BLOCK,
+        Bc5s => vk::Format::BC5_SNORM_BLOCK,
     }
 }
 
@@ -569,7 +623,33 @@ impl Renderer {
                     device::PHYSICAL_SIZE,
                     vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
                 )?;
-                Some(ResolveCompute { set_layout, layout, pipeline, module, shadow, shadow_memory })
+                let sb = |i: u32, ty: vk::DescriptorType| {
+                    vk::DescriptorSetLayoutBinding::default().binding(i).descriptor_type(ty).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)
+                };
+                let ub = [sb(0, vk::DescriptorType::STORAGE_BUFFER), sb(1, vk::DescriptorType::STORAGE_BUFFER), sb(2, vk::DescriptorType::UNIFORM_BUFFER)];
+                let untile_set_layout = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&ub), None)?;
+                let untile_layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[untile_set_layout]), None)?;
+                let untile_module = gpu.shader_module(&host_shaders::untile_cs()?)?;
+                let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(untile_module).name(c"main");
+                let untile_pipeline = d
+                    .create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(untile_layout)], None)
+                    .map_err(|(_, e)| anyhow!("untile compute pipeline: {e}"))?[0];
+                let (scratch, scratch_memory) =
+                    gpu.device_buffer(UNTILE_SCRATCH, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC)?;
+                Some(ResolveCompute {
+                    set_layout,
+                    layout,
+                    pipeline,
+                    module,
+                    shadow,
+                    shadow_memory,
+                    untile_set_layout,
+                    untile_layout,
+                    untile_pipeline,
+                    untile_module,
+                    scratch,
+                    scratch_memory,
+                })
             } else {
                 None
             };
@@ -704,7 +784,7 @@ impl Renderer {
         }
         let sizes = [
             vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: POOL_SETS * TEX_BINDINGS },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: POOL_SETS },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: POOL_SETS * 2 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: POOL_SETS },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: POOL_SETS },
         ];
@@ -760,12 +840,8 @@ impl Renderer {
         Ok(())
     }
 
-    /// Everything before against everything after (coarse but simple);
-    /// skipped when nothing was recorded since the last one.
+    /// Everything before against everything after (coarse but simple).
     fn barrier(&mut self) {
-        if !self.dirty {
-            return;
-        }
         self.dirty = false;
         let mb = [vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
@@ -788,7 +864,10 @@ impl Renderer {
     fn record_memory_write(&mut self, physical: u32, bytes: &[u8]) -> Result<()> {
         self.begin()?;
         self.end_pass();
-        self.barrier();
+        // Back-to-back fences share the previous one's barrier.
+        if self.dirty {
+            self.barrier();
+        }
         let offset = (physical & 0x1FFF_FFFC) as u64;
         for (i, chunk) in bytes.chunks(65536).enumerate() {
             unsafe { self.gpu.device.cmd_update_buffer(self.cmd, self.physical, offset + i as u64 * 65536, chunk) };
@@ -1078,23 +1157,39 @@ impl Renderer {
         }
         unsafe { self.gpu.device.cmd_begin_rendering(self.cmd, &info) };
         self.pass = Some(key);
+        self.dirty = true;
         Ok(())
     }
 
     fn sampler(&mut self, t: &TextureFetch) -> Result<vk::Sampler> {
-        let key = SamplerKey { clamp: t.clamp, mag: t.mag_filter, min: t.min_filter, aniso: t.aniso, border: t.border_color };
+        let key = SamplerKey {
+            clamp: t.clamp,
+            mag: t.mag_filter,
+            min: t.min_filter,
+            mip: t.mip_filter,
+            aniso: t.aniso,
+            border: t.border_color,
+            lod_bias: t.lod_bias,
+            mip_min: t.mip_min,
+            mip_max: t.mip_max,
+        };
         if let Some(s) = self.samplers.get(&key) {
             return Ok(*s);
         }
         let filter = |f: u32| if f == 1 { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+        // Mip filter 2 is "base map": level mip_min only.
+        let min_lod = key.mip_min as f32;
+        let max_lod = if key.mip == 2 { min_lod + 0.25 } else { (key.mip_max as f32).max(min_lod) };
         let mut info = vk::SamplerCreateInfo::default()
             .mag_filter(filter(key.mag))
             .min_filter(filter(key.min))
-            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+            .mipmap_mode(if key.mip == 1 { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST })
             .address_mode_u(address_mode(key.clamp[0]))
             .address_mode_v(address_mode(key.clamp[1]))
             .address_mode_w(address_mode(key.clamp[2]))
-            .max_lod(0.25)
+            .mip_lod_bias((key.lod_bias as f32 / 32.0).clamp(-15.0, 15.0))
+            .min_lod(min_lod)
+            .max_lod(max_lod)
             .border_color(match key.border {
                 0 => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
                 1 => vk::BorderColor::FLOAT_OPAQUE_WHITE,
@@ -1134,45 +1229,88 @@ impl Renderer {
         })
     }
 
-    /// The image view for texture slot `slot` (2D only for now).
-    fn texture(&mut self, regs: &[u32], slot: u32) -> Result<Option<(vk::ImageView, vk::Sampler)>> {
+    /// The image view for texture slot `slot`, sampled by the shader as
+    /// `dim` (1 = 1D/2D, 2 = 3D, 3 = cube): mips, cube faces and volumes,
+    /// loaded on the CPU, or on the GPU from the shadow when this frame's
+    /// resolves wrote it.
+    fn texture(&mut self, regs: &[u32], slot: u32, dim: u32) -> Result<Option<(vk::ImageView, vk::Sampler)>> {
         let base = (regs::SHADER_CONSTANT_FETCH_00_0 + slot * 6) as usize;
         let t = TextureFetch::decode(&regs[base..base + 6]);
         if t.kind != 2 {
             return Ok(None);
         }
-        let Some(info) = texture::format_info(t.format) else {
-            self.log_once(format!("texture format {} not supported (slot {slot})", t.format));
-            return Ok(None);
-        };
-        if t.dimension > 1 {
-            self.log_once(format!("texture dimension {} not supported yet (format {})", t.dimension, t.format));
+        let fetch_dim = t.dimension.max(1);
+        if fetch_dim != dim {
+            self.log_once(format!("texture slot {slot}: fetch dimension {} sampled as {dim}", t.dimension));
             return Ok(None);
         }
-        let key = TexKey { base: t.base, format: t.format, width: t.width, height: t.height, pitch: t.pitch, tiled: t.tiled, endian: t.endian };
-        let size = t.base_size(&info);
-        let range = (t.base & 0x1FFF_FFFF, (t.base & 0x1FFF_FFFF) + size);
+        let layout = match texture::layout(&t) {
+            Ok(l) => l,
+            Err(e) => {
+                self.log_once(format!("texture not loaded (slot {slot}, format {}, dimension {}): {e}", t.format, t.dimension));
+                return Ok(None);
+            }
+        };
+        let signed = t.signed() && layout.info.host.signed().is_some();
+        let key = TexKey {
+            base: t.base,
+            mip_address: t.mip_address,
+            format: t.format,
+            width: t.width,
+            height: t.height,
+            depth: t.depth,
+            dimension: t.dimension,
+            pitch: t.pitch,
+            tiled: t.tiled,
+            endian: t.endian,
+            packed: t.packed_mips,
+            levels: layout.level_count(),
+            signed,
+        };
+        let ranges = layout.ranges();
         let frame = self.frame;
-        let resolved_since = |since: u64| self.resolved.iter().any(|&(s, e, g)| g > since && s < range.1 && range.0 < e);
+        let overlaps = |s: u32, e: u32| ranges.iter().any(|&(a, b)| s < b && a < e);
         let needs_check = match self.textures.get(&key) {
             None => true,
-            Some(tex) => tex.checked_frame != frame || resolved_since(tex.checked_gen),
+            Some(tex) => tex.checked_frame != frame || self.resolved.iter().any(|&(s, e, g)| g > tex.checked_gen && overlaps(s, e)),
         };
         if needs_check {
-            self.wait_resolves(range.0, range.1)?;
-            self.frame_stats.textures_hashed += 1;
-            let guest = crate::memory::physical_to_guest(range.0);
-            // Hash the guest bytes in place (unswapped): copies only on a change.
-            let th = std::time::Instant::now();
-            let hash = texture::hash_bytes(unsafe { crate::memory::slice(guest, size as usize) });
-            self.frame_stats.us_hash += th.elapsed().as_micros() as u64;
-            let stale = self.textures.get(&key).is_none_or(|tex| tex.hash != hash);
-            if stale {
-                let tu = std::time::Instant::now();
-                let src = texture::read_swapped(guest, size, t.endian);
-                let data = texture::untile_convert(&src, &t, &info, t.width, t.height);
-                self.frame_stats.us_untile += tu.elapsed().as_micros() as u64;
-                self.upload_texture(key, &t, info.host, &data, hash, range)?;
+            let covered = ranges.iter().all(|&(a, b)| self.shadow_valid.iter().any(|&(s, e)| s <= a && b <= e));
+            let any_resolved = self.resolved.iter().any(|&(s, e, _)| overlaps(s, e));
+            if any_resolved && covered && self.gpu_untile_ok(&layout) {
+                self.ensure_texture(key, &t, &layout, signed)?;
+                self.untile_on_gpu(key, &t, &layout)?;
+                if let Some(tex) = self.textures.get_mut(&key) {
+                    tex.hash = None;
+                }
+            } else {
+                for &(a, b) in &ranges {
+                    self.wait_resolves(a, b)?;
+                }
+                self.frame_stats.textures_hashed += 1;
+                // Hash the guest bytes in place (unswapped): converts only on a change.
+                let th = std::time::Instant::now();
+                let mut hash = 0u64;
+                for &(a, b) in &ranges {
+                    let bytes = unsafe { crate::memory::slice(crate::memory::physical_to_guest(a), (b - a) as usize) };
+                    hash = hash.rotate_left(17) ^ texture::hash_bytes(bytes);
+                }
+                self.frame_stats.us_hash += th.elapsed().as_micros() as u64;
+                match self.textures.get_mut(&key) {
+                    Some(tex) if tex.hash == Some(hash) => {}
+                    // Loaded on the GPU from what these bytes now hold.
+                    Some(tex) if tex.hash.is_none() => tex.hash = Some(hash),
+                    _ => {
+                        let tu = std::time::Instant::now();
+                        let (data, subs) = texture::convert(&t, &layout);
+                        self.frame_stats.us_untile += tu.elapsed().as_micros() as u64;
+                        self.ensure_texture(key, &t, &layout, signed)?;
+                        self.upload_texture(key, &t, &layout, &data, &subs)?;
+                        if let Some(tex) = self.textures.get_mut(&key) {
+                            tex.hash = Some(hash);
+                        }
+                    }
+                }
             }
             if let Some(tex) = self.textures.get_mut(&key) {
                 tex.checked_frame = frame;
@@ -1191,14 +1329,21 @@ impl Renderer {
                     b: swizzle_component(sw >> 6),
                     a: swizzle_component(sw >> 9),
                 };
+                // Stacked 2D textures show their first layer.
+                let layers = if tex.view_type == vk::ImageViewType::CUBE { tex.layers } else { 1 };
                 let v = unsafe {
                     self.gpu.device.create_image_view(
                         &vk::ImageViewCreateInfo::default()
                             .image(tex.image)
-                            .view_type(vk::ImageViewType::TYPE_2D)
+                            .view_type(tex.view_type)
                             .format(host_vk_format(tex.host))
                             .components(components)
-                            .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1)),
+                            .subresource_range(
+                                vk::ImageSubresourceRange::default()
+                                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                    .level_count(tex.levels)
+                                    .layer_count(layers),
+                            ),
                         None,
                     )?
                 };
@@ -1209,39 +1354,187 @@ impl Renderer {
         Ok(Some((view, sampler)))
     }
 
-    fn upload_texture(&mut self, key: TexKey, t: &TextureFetch, host: HostFormat, data: &[u8], hash: u64, range: (u32, u32)) -> Result<()> {
+    /// The texture's image, created on first use.
+    fn ensure_texture(&mut self, key: TexKey, t: &TextureFetch, layout: &texture::Layout, signed: bool) -> Result<()> {
+        if self.textures.contains_key(&key) {
+            return Ok(());
+        }
+        self.begin()?;
+        self.end_pass();
+        let host = if signed { layout.info.host.signed().unwrap() } else { layout.info.host };
+        let levels = layout.level_count();
+        let (ty, view_type, depth, layers) = if layout.volume {
+            (vk::ImageType::TYPE_3D, vk::ImageViewType::TYPE_3D, layout.slices, 1)
+        } else if layout.cube {
+            (vk::ImageType::TYPE_2D, vk::ImageViewType::CUBE, 1, 6)
+        } else {
+            (vk::ImageType::TYPE_2D, vk::ImageViewType::TYPE_2D, 1, layout.slices)
+        };
+        let (image, memory, view) = self.gpu.image_levels(
+            ty,
+            host_vk_format(host),
+            t.width,
+            t.height,
+            depth,
+            layers,
+            levels,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            if view_type == vk::ImageViewType::TYPE_2D && layers > 1 { vk::ImageViewType::TYPE_2D_ARRAY } else { view_type },
+        )?;
+        unsafe { self.gpu.device.destroy_image_view(view, None) };
+        let b = [vk::ImageMemoryBarrier::default()
+            .image(image)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(levels).layer_count(layers))];
+        unsafe {
+            self.gpu.device.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &b,
+            )
+        };
+        self.textures.insert(
+            key,
+            Texture { image, memory, views: HashMap::new(), host, view_type, levels, layers, hash: None, checked_frame: 0, checked_gen: 0 },
+        );
+        Ok(())
+    }
+
+    /// The image region of a subresource: Vulkan's level size (from the
+    /// base size), which the guest level (from the power-of-two size) holds.
+    fn level_extent(t: &TextureFetch, layout: &texture::Layout, level: u32) -> vk::Extent3D {
+        vk::Extent3D {
+            width: (t.width >> level).max(1),
+            height: (t.height >> level).max(1),
+            depth: if layout.volume { (layout.slices >> level).max(1) } else { 1 },
+        }
+    }
+
+    fn upload_texture(&mut self, key: TexKey, t: &TextureFetch, layout: &texture::Layout, data: &[u8], subs: &[texture::Subresource]) -> Result<()> {
         self.ensure_ring(data.len() as u64 + 256)?;
         self.begin()?;
-        let offset = self.ring.alloc(data.len() as u64, 16).ok_or_else(|| anyhow!("texture of {} bytes doesn't fit the upload ring", data.len()))?;
-        self.ring.write(offset, data);
         self.end_pass();
-        if !self.textures.contains_key(&key) {
-            let format = host_vk_format(host);
-            let (image, memory, view) = self.gpu.image(
-                vk::ImageType::TYPE_2D,
-                format,
-                t.width,
-                t.height,
-                1,
-                1,
-                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-                vk::ImageViewType::TYPE_2D,
-            )?;
-            unsafe { self.gpu.device.destroy_image_view(view, None) };
-            self.to_general(image, vk::ImageAspectFlags::COLOR, 1);
-            self.textures.insert(key, Texture { image, memory, views: HashMap::new(), host, hash, checked_frame: 0, checked_gen: 0, _range: range });
-        }
-        let tex = self.textures.get_mut(&key).unwrap();
-        tex.hash = hash;
-        let image = tex.image;
-        let region = vk::BufferImageCopy::default()
-            .buffer_offset(offset)
-            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
-            .image_extent(vk::Extent3D { width: t.width, height: t.height, depth: 1 });
-        unsafe { self.gpu.device.cmd_copy_buffer_to_image(self.cmd, self.ring.buffer, image, vk::ImageLayout::GENERAL, &[region]) };
+        let offset = self.ring.alloc(data.len() as u64, 256).ok_or_else(|| anyhow!("texture of {} bytes doesn't fit the upload ring", data.len()))?;
+        self.ring.write(offset, data);
+        let block = layout.info.host.block_size();
+        let regions: Vec<vk::BufferImageCopy> = subs
+            .iter()
+            .map(|s| {
+                vk::BufferImageCopy::default()
+                    .buffer_offset(offset + s.offset as u64)
+                    .buffer_row_length(s.row_texels)
+                    .buffer_image_height(s.rows * block)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .mip_level(s.level)
+                            .base_array_layer(if layout.volume { 0 } else { s.slice })
+                            .layer_count(1),
+                    )
+                    .image_extent(Self::level_extent(t, layout, s.level))
+            })
+            .collect();
+        let image = self.textures[&key].image;
+        unsafe { self.gpu.device.cmd_copy_buffer_to_image(self.cmd, self.ring.buffer, image, vk::ImageLayout::GENERAL, &regions) };
         self.barrier();
         self.stats.textures_uploaded += 1;
         self.frame_stats.textures_uploaded += 1;
+        Ok(())
+    }
+
+    /// Whether the untile shader can load this texture from the shadow.
+    fn gpu_untile_ok(&self, layout: &texture::Layout) -> bool {
+        let i = &layout.info;
+        if self.resolve_cs.is_none() || layout.volume || i.convert != texture::Convert::Copy || !matches!(i.bpb, 4 | 8 | 16) {
+            return false;
+        }
+        let bytes: u64 = layout.levels.iter().map(|l| (l.width_blocks as u64 * l.height_blocks as u64 * i.bpb as u64).next_multiple_of(256)).sum();
+        bytes * layout.slices as u64 <= UNTILE_SCRATCH
+    }
+
+    /// Untiles every subresource from the shadow into the scratch rows on
+    /// the GPU, then copies them into the image.
+    fn untile_on_gpu(&mut self, key: TexKey, t: &TextureFetch, layout: &texture::Layout) -> Result<()> {
+        let count = layout.levels.len() as u64 * layout.slices as u64;
+        self.ensure_ring(count * (self.ubo_align + 64))?;
+        self.begin()?;
+        self.end_pass();
+        // Earlier resolves into the shadow, and earlier copies out of the scratch.
+        self.barrier();
+        let i = layout.info;
+        let (shadow, scratch, set_layout, pipeline, playout) = {
+            let c = self.resolve_cs.as_ref().unwrap();
+            (c.shadow, c.scratch, c.untile_set_layout, c.untile_pipeline, c.untile_layout)
+        };
+        let image = self.textures[&key].image;
+        let mut offset = 0u64;
+        let mut regions = Vec::new();
+        unsafe { self.gpu.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline) };
+        for (li, level) in layout.levels.iter().enumerate() {
+            for slice in 0..layout.slices {
+                let params = UntileParams {
+                    src_word: (level.address + slice * level.slice_size) / 4,
+                    pitch: level.pitch_blocks,
+                    width: level.width_blocks,
+                    height: level.height_blocks,
+                    off_x: level.offset_x,
+                    off_y: level.offset_y,
+                    tiled: t.tiled as u32,
+                    endian: t.endian,
+                    log_bpb: i.bpb.trailing_zeros(),
+                    dst_word: (offset / 4) as u32,
+                    row_blocks: level.width_blocks,
+                    _pad: 0,
+                };
+                let bytes = unsafe { std::slice::from_raw_parts(&params as *const _ as *const u8, std::mem::size_of::<UntileParams>()) };
+                let off = self.ring.alloc(bytes.len() as u64, self.ubo_align).unwrap();
+                self.ring.write(off, bytes);
+                let set = self.alloc_set(set_layout)?;
+                let src = [vk::DescriptorBufferInfo { buffer: shadow, offset: 0, range: vk::WHOLE_SIZE }];
+                let dst = [vk::DescriptorBufferInfo { buffer: scratch, offset: 0, range: vk::WHOLE_SIZE }];
+                let ubo = [vk::DescriptorBufferInfo { buffer: self.ring.buffer, offset: off, range: bytes.len() as u64 }];
+                let writes = [
+                    vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&src),
+                    vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&dst),
+                    vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&ubo),
+                ];
+                unsafe {
+                    let d = &self.gpu.device;
+                    d.update_descriptor_sets(&writes, &[]);
+                    d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, playout, 0, &[set], &[]);
+                    d.cmd_dispatch(self.cmd, level.width_blocks.div_ceil(8), level.height_blocks.div_ceil(8), 1);
+                }
+                regions.push(
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(offset)
+                        .buffer_row_length(level.width_blocks * i.block_w)
+                        .buffer_image_height(level.height_blocks * i.block_h)
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .mip_level(li as u32)
+                                .base_array_layer(slice)
+                                .layer_count(1),
+                        )
+                        .image_extent(Self::level_extent(t, layout, li as u32)),
+                );
+                offset += (level.width_blocks as u64 * level.height_blocks as u64 * i.bpb as u64).next_multiple_of(256);
+            }
+        }
+        self.barrier();
+        unsafe { self.gpu.device.cmd_copy_buffer_to_image(self.cmd, scratch, image, vk::ImageLayout::GENERAL, &regions) };
+        self.barrier();
+        self.stats.textures_uploaded += 1;
+        self.frame_stats.textures_uploaded += 1;
+        self.frame_stats.textures_gpu += 1;
         Ok(())
     }
 
@@ -1388,14 +1681,14 @@ impl Renderer {
                 }
                 let uses: Vec<xenos::TextureUse> = vs_c.info.textures.iter().chain(ps_c.info.textures.iter()).copied().collect();
                 for u in uses {
-                    let binding = match u.dim {
-                        xenos::TextureDim::D1 | xenos::TextureDim::D2 => u.slot as u32,
-                        xenos::TextureDim::D3 => xenos::binding::TEX3D + u.slot as u32,
-                        xenos::TextureDim::Cube => xenos::binding::TEXCUBE + u.slot as u32,
+                    let (binding, dim) = match u.dim {
+                        xenos::TextureDim::D1 | xenos::TextureDim::D2 => (u.slot as u32, 1),
+                        xenos::TextureDim::D3 => (xenos::binding::TEX3D + u.slot as u32, 2),
+                        xenos::TextureDim::Cube => (xenos::binding::TEXCUBE + u.slot as u32, 3),
                     };
-                    if binding < 32 {
+                    if binding < TEX_BINDINGS {
                         let t0 = std::time::Instant::now();
-                        let r = self.texture(regs, u.slot as u32)?;
+                        let r = self.texture(regs, u.slot as u32, dim)?;
                         self.frame_stats.us_texture += t0.elapsed().as_micros() as u64;
                         if let Some((v, s)) = r {
                             tex_bindings.push((binding, v, s));
@@ -1404,7 +1697,7 @@ impl Renderer {
                 }
             }
             None if textured_test => {
-                if let Some((v, s)) = self.texture(regs, 0)? {
+                if let Some((v, s)) = self.texture(regs, 0, 1)? {
                     tex_bindings.push((0, v, s));
                 }
             }
@@ -1816,7 +2109,7 @@ impl Backend for Renderer {
         self.frame = frame;
         let s = std::mem::take(&mut self.frame_stats);
         let line = format!(
-            "frame {frame}: {} drawn, {} skipped (shader {}, other {}), {} no-op, {} resolves, {} pipelines, {} textures uploaded ({} hashed); {} submits, {} GPU fences, {} waits ({} for textures); ms: draws {:.1} (textures {:.1}: hash {:.1}, untile {:.1}) resolves {:.1} submits {:.1} waits {:.1}",
+            "frame {frame}: {} drawn, {} skipped (shader {}, other {}), {} no-op, {} resolves, {} pipelines, {} textures uploaded ({} on the GPU, {} hashed); {} submits, {} GPU fences, {} waits ({} for textures); ms: draws {:.1} (textures {:.1}: hash {:.1}, untile {:.1}) resolves {:.1} submits {:.1} waits {:.1}",
             s.drawn,
             s.skipped_shader + s.skipped_other,
             s.skipped_shader,
@@ -1825,6 +2118,7 @@ impl Backend for Renderer {
             s.resolves,
             s.pipelines,
             s.textures_uploaded,
+            s.textures_gpu,
             s.textures_hashed,
             s.submits,
             s.fences,
@@ -1894,6 +2188,12 @@ impl Drop for Renderer {
                 d.destroy_descriptor_set_layout(c.set_layout, None);
                 d.destroy_buffer(c.shadow, None);
                 d.free_memory(c.shadow_memory, None);
+                d.destroy_pipeline(c.untile_pipeline, None);
+                d.destroy_shader_module(c.untile_module, None);
+                d.destroy_pipeline_layout(c.untile_layout, None);
+                d.destroy_descriptor_set_layout(c.untile_set_layout, None);
+                d.destroy_buffer(c.scratch, None);
+                d.free_memory(c.scratch_memory, None);
             }
             for (_, rt) in self.rts.drain() {
                 d.destroy_image_view(rt.view, None);

@@ -85,6 +85,72 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 "#;
 
+/// Texture untile: one invocation per block of a level slice; reads the
+/// device-local copy of guest memory (where resolves leave their output),
+/// swaps and untiles, and writes tight rows for vkCmdCopyBufferToImage.
+/// Same-format textures with 4, 8 or 16 bytes per block.
+const UNTILE_CS: &str = r#"
+struct Params {
+    src_word: u32,
+    pitch: u32,
+    width: u32,
+    height: u32,
+    off_x: u32,
+    off_y: u32,
+    tiled: u32,
+    endian: u32,
+    log_bpb: u32,
+    dst_word: u32,
+    row_blocks: u32,
+    _pad: u32,
+}
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(2) var<uniform> p: Params;
+
+fn swap_endian(v: u32, e: u32) -> u32 {
+    switch e {
+        case 1u: { return ((v & 0x00FF00FFu) << 8u) | ((v >> 8u) & 0x00FF00FFu); }
+        case 2u: { return ((v & 0xFFu) << 24u) | ((v & 0xFF00u) << 8u) | ((v >> 8u) & 0xFF00u) | (v >> 24u); }
+        case 3u: { return (v << 16u) | (v >> 16u); }
+        default: { return v; }
+    }
+}
+
+fn tiled_offset(x: i32, y: i32, width: i32, log_bpb: u32) -> i32 {
+    let aligned = (width + 31) & ~31;
+    let macro_ = ((x >> 5u) + (y >> 5u) * (aligned >> 5u)) << (log_bpb + 7u);
+    let micro = ((x & 7) + ((y & 0xE) << 2u)) << log_bpb;
+    let offset = macro_ + ((micro & ~0xF) << 1u) + (micro & 0xF) + ((y & 1) << 4u);
+    let bytes = ((offset & ~0x1FF) << 3u) + ((y & 16) << 7u) + ((offset & 0x1C0) << 2u)
+        + (((((y & 8) >> 2u) + (x >> 3u)) & 3) << 6u) + (offset & 0x3F);
+    return bytes >> log_bpb;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.width || id.y >= p.height) { return; }
+    let gx = id.x + p.off_x;
+    let gy = id.y + p.off_y;
+    var block: u32;
+    if (p.tiled != 0u) {
+        block = u32(tiled_offset(i32(gx), i32(gy), i32(p.pitch), p.log_bpb));
+    } else {
+        block = gy * p.pitch + gx;
+    }
+    let words = 1u << (p.log_bpb - 2u);
+    let s = p.src_word + block * words;
+    let d = p.dst_word + (id.y * p.row_blocks + id.x) * words;
+    for (var k = 0u; k < words; k++) {
+        dst[d + k] = swap_endian(src[s + k], p.endian);
+    }
+}
+"#;
+
+pub fn untile_cs() -> Result<Vec<u32>> {
+    compile(UNTILE_CS)
+}
+
 /// Destination formats the resolve compute shader packs, with log2 bytes.
 pub fn resolve_cs_log_bpp(format: u32) -> Option<u32> {
     match format {

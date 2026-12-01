@@ -230,6 +230,23 @@ impl Gpu {
         usage: vk::ImageUsageFlags,
         view_type: vk::ImageViewType,
     ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
+        self.image_levels(ty, format, w, h, depth, layers, 1, usage, view_type)
+    }
+
+    /// An image with `levels` mip levels (its view covers them all).
+    #[allow(clippy::too_many_arguments)]
+    pub fn image_levels(
+        &self,
+        ty: vk::ImageType,
+        format: vk::Format,
+        w: u32,
+        h: u32,
+        depth: u32,
+        layers: u32,
+        levels: u32,
+        usage: vk::ImageUsageFlags,
+        view_type: vk::ImageViewType,
+    ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
         unsafe {
             let d = &self.device;
             let flags = if view_type == vk::ImageViewType::CUBE { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() };
@@ -239,7 +256,7 @@ impl Gpu {
                     .image_type(ty)
                     .format(format)
                     .extent(vk::Extent3D { width: w, height: h, depth })
-                    .mip_levels(1)
+                    .mip_levels(levels)
                     .array_layers(layers)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .tiling(vk::ImageTiling::OPTIMAL)
@@ -266,7 +283,7 @@ impl Gpu {
                     .image(image)
                     .view_type(view_type)
                     .format(format)
-                    .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(layers)),
+                    .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(levels).layer_count(layers)),
                 None,
             )?;
             Ok((image, memory, view))
