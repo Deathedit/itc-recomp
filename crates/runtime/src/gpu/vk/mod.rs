@@ -153,8 +153,38 @@ impl Ring {
     }
 }
 
+/// The resolve compute pipeline (imported physical memory only).
+struct ResolveCompute {
+    set_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    module: vk::ShaderModule,
+    pool: vk::DescriptorPool,
+}
+
+/// `host_shaders` RESOLVE_CS `Params` (std140).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ResolveParams {
+    src: [i32; 2],
+    dst: [u32; 2],
+    size: [u32; 2],
+    dest_word: u32,
+    pitch: u32,
+    tiled: u32,
+    endian: u32,
+    format: u32,
+    swap: u32,
+    scale: f32,
+    log_bpp: u32,
+    _pad: [u32; 2],
+}
+
 pub struct Renderer {
     gpu: Gpu,
+    resolve_cs: Option<ResolveCompute>,
+    /// Guest ranges compute resolves write in the current batch.
+    pending: Vec<(u32, u32)>,
     /// Guest physical memory as a buffer (imported, or a host-visible mirror).
     physical: vk::Buffer,
     physical_memory: vk::DeviceMemory,
@@ -442,12 +472,50 @@ impl Renderer {
                 gpu.image(vk::ImageType::TYPE_2D, vk::Format::R8G8B8A8_UNORM, 1, 1, 1, 6, vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, vk::ImageViewType::CUBE)?,
             ];
             let dummy_sampler = d.create_sampler(&vk::SamplerCreateInfo::default(), None)?;
+            let resolve_cs = if imported && std::env::var("ITC_CPU_RESOLVE").is_err() {
+                let b = [
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(0)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(1)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(2)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                ];
+                let set_layout = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&b), None)?;
+                let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]), None)?;
+                let module = gpu.shader_module(&host_shaders::resolve_cs()?)?;
+                let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+                let pipeline = d
+                    .create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None)
+                    .map_err(|(_, e)| anyhow!("resolve compute pipeline: {e}"))?[0];
+                let sizes = [
+                    vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1024 },
+                    vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 1024 },
+                    vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 1024 },
+                ];
+                let pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1024).pool_sizes(&sizes), None)?;
+                Some(ResolveCompute { set_layout, layout, pipeline, module, pool })
+            } else {
+                None
+            };
             tracing::info!(
-                "[vk] renderer on {}: guest physical memory {}",
+                "[vk] renderer on {}: resolves {}; guest physical memory {}",
                 gpu.name,
+                if resolve_cs.is_some() { "by compute shader into guest memory" } else { "read back and converted on the CPU" },
                 if imported { "imported with VK_EXT_external_memory_host (zero copy)" } else { "mirrored in a host-visible buffer (ranges copied per draw)" }
             );
             Ok(Renderer {
+                resolve_cs,
+                pending: Vec::new(),
                 physical,
                 physical_memory,
                 imported,
@@ -589,7 +657,11 @@ impl Renderer {
             d.wait_for_fences(&[self.fence], true, u64::MAX)?;
             d.reset_fences(&[self.fence])?;
             d.reset_descriptor_pool(self.pool, vk::DescriptorPoolResetFlags::empty())?;
+            if let Some(c) = &self.resolve_cs {
+                d.reset_descriptor_pool(c.pool, vk::DescriptorPoolResetFlags::empty())?;
+            }
         }
+        self.pending.clear();
         self.recording = false;
         self.stats.submits += 1;
         self.ring.head = 0;
@@ -824,7 +896,8 @@ impl Renderer {
 
     /// A pending (not yet written back) resolve overlaps [a, b).
     fn pending_resolve_overlaps(&self, a: u32, b: u32) -> bool {
-        self.readbacks.iter().any(|r| {
+        self.pending.iter().any(|&(s, e)| s < b && a < e)
+            || self.readbacks.iter().any(|r| {
             let s = r.resolve.dest_base & 0x1FFF_FFFF;
             let bpp = resolve::dest_bpp(r.resolve.dest.format).unwrap_or(4);
             let e = s + r.resolve.dest_pitch.max(1) * r.resolve.dest_height.max(1) * bpp;
@@ -1301,7 +1374,68 @@ impl Renderer {
             self.log_once(format!("resolve destination format {} not supported", r.dest.format));
         }
         let (sx, sy) = (x0 + r.src_offset.0, y0 + r.src_offset.1);
-        if copy && w > 0 && h > 0 && sx >= 0 && sy >= 0 {
+        let log_bpp = host_shaders::resolve_cs_log_bpp(r.dest.format);
+        if copy && w > 0 && h > 0 && sx >= 0 && sy >= 0 && self.resolve_cs.is_some() && log_bpp.is_some() {
+            // Clipped to the source image and the destination surface.
+            let w = w.min(iw.saturating_sub(sx as u32)).min(r.dest_pitch.saturating_sub(x0 as u32));
+            let h = h.min(ih.saturating_sub(sy as u32)).min(if r.dest_height != 0 { r.dest_height.saturating_sub(y0 as u32) } else { u32::MAX });
+            let log_bpp = log_bpp.unwrap();
+            let params = ResolveParams {
+                src: [sx, sy],
+                dst: [x0 as u32, y0 as u32],
+                size: [w, h],
+                dest_word: (r.dest_base & 0x1FFF_FFFF) / 4,
+                pitch: r.dest_pitch,
+                tiled: (!r.dest.linear) as u32,
+                endian: r.dest.endian & 3,
+                format: r.dest.format,
+                swap: r.dest.swap as u32,
+                scale: 2f32.powi(r.dest.exp_bias),
+                log_bpp,
+                _pad: [0; 2],
+            };
+            let bytes = unsafe { std::slice::from_raw_parts(&params as *const _ as *const u8, std::mem::size_of::<ResolveParams>()) };
+            let off = match self.ring.alloc(bytes.len() as u64, self.ubo_align) {
+                Some(o) => o,
+                None => {
+                    self.submit()?;
+                    self.begin()?;
+                    self.ring.alloc(bytes.len() as u64, self.ubo_align).unwrap()
+                }
+            };
+            self.ring.write(off, bytes);
+            let view = self.rts[&src_key].view;
+            let c = self.resolve_cs.as_ref().unwrap();
+            let d = &self.gpu.device;
+            let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(c.pool).set_layouts(&[c.set_layout])) };
+            let set = match set {
+                Ok(s) => s[0],
+                Err(_) => {
+                    self.submit()?;
+                    self.begin()?;
+                    return self.try_resolve(regs);
+                }
+            };
+            let buf = [vk::DescriptorBufferInfo { buffer: self.physical, offset: 0, range: vk::WHOLE_SIZE }];
+            let img = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }];
+            let ubo = [vk::DescriptorBufferInfo { buffer: self.ring.buffer, offset: off, range: bytes.len() as u64 }];
+            let writes = [
+                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buf),
+                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&img),
+                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&ubo),
+            ];
+            unsafe {
+                d.update_descriptor_sets(&writes, &[]);
+                d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, c.pipeline);
+                d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, c.layout, 0, &[set], &[]);
+                d.cmd_dispatch(self.cmd, w.div_ceil(8), h.div_ceil(8), 1);
+            }
+            let start = r.dest_base & 0x1FFF_FFFF;
+            let end = start + r.dest_pitch.max(1) * r.dest_height.max(1) * (1 << log_bpp);
+            self.pending.push((start, end));
+            self.resolved.insert(start, (end, self.frame));
+            self.barrier();
+        } else if copy && w > 0 && h > 0 && sx >= 0 && sy >= 0 {
             let w = w.min(iw.saturating_sub(sx as u32));
             let h = h.min(ih.saturating_sub(sy as u32));
             let bpp = format_bytes(format) as u64;
@@ -1460,6 +1594,13 @@ impl Drop for Renderer {
                 d.destroy_shader_module(m, None);
             }
             d.destroy_shader_module(self.gs, None);
+            if let Some(c) = self.resolve_cs.take() {
+                d.destroy_pipeline(c.pipeline, None);
+                d.destroy_shader_module(c.module, None);
+                d.destroy_pipeline_layout(c.layout, None);
+                d.destroy_descriptor_set_layout(c.set_layout, None);
+                d.destroy_descriptor_pool(c.pool, None);
+            }
             for (_, rt) in self.rts.drain() {
                 d.destroy_image_view(rt.view, None);
                 d.destroy_image(rt.image, None);

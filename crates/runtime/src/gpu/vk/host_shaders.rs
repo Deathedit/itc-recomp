@@ -1,7 +1,102 @@
 //! Host-side shaders in WGSL, compiled to SPIR-V with naga at startup: the
-//! `ITC_TEST_SHADERS=1` stand-ins for translated Xenos shaders.
+//! resolve compute shader and the `ITC_TEST_SHADERS=1` stand-ins for
+//! translated Xenos shaders.
 
 use anyhow::{Result, anyhow};
+
+/// Resolve: one invocation per destination texel; reads the render target,
+/// applies the exponent bias and red/blue swap, packs the destination
+/// format, tiles and endian-swaps, and writes guest physical memory (the
+/// imported buffer). 32 and 64 bpp formats; the rest go through the CPU.
+const RESOLVE_CS: &str = r#"
+struct Params {
+    src: vec2<i32>,
+    dst: vec2<u32>,
+    size: vec2<u32>,
+    dest_word: u32,
+    pitch: u32,
+    tiled: u32,
+    endian: u32,
+    format: u32,
+    swap: u32,
+    scale: f32,
+    log_bpp: u32,
+    _pad: vec2<u32>,
+}
+@group(0) @binding(0) var<storage, read_write> mem: array<u32>;
+@group(0) @binding(1) var src_image: texture_2d<f32>;
+@group(0) @binding(2) var<uniform> p: Params;
+
+fn swap_endian(v: u32, e: u32) -> u32 {
+    switch e {
+        case 1u: { return ((v & 0x00FF00FFu) << 8u) | ((v >> 8u) & 0x00FF00FFu); }
+        case 2u: { return ((v & 0xFFu) << 24u) | ((v & 0xFF00u) << 8u) | ((v >> 8u) & 0xFF00u) | (v >> 24u); }
+        case 3u: { return (v << 16u) | (v >> 16u); }
+        default: { return v; }
+    }
+}
+
+// XGAddress2DTiledOffset, in blocks.
+fn tiled_offset(x: i32, y: i32, width: i32, log_bpb: u32) -> i32 {
+    let aligned = (width + 31) & ~31;
+    let macro_ = ((x >> 5u) + (y >> 5u) * (aligned >> 5u)) << (log_bpb + 7u);
+    let micro = ((x & 7) + ((y & 0xE) << 2u)) << log_bpb;
+    let offset = macro_ + ((micro & ~0xF) << 1u) + (micro & 0xF) + ((y & 1) << 4u);
+    let bytes = ((offset & ~0x1FF) << 3u) + ((y & 16) << 7u) + ((offset & 0x1C0) << 2u)
+        + (((((y & 8) >> 2u) + (x >> 3u)) & 3) << 6u) + (offset & 0x3F);
+    return bytes >> log_bpb;
+}
+
+fn to_unorm(v: f32, bits: u32) -> u32 {
+    let m = f32((1u << bits) - 1u);
+    return u32(clamp(v, 0.0, 1.0) * m + 0.5);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.size.x || id.y >= p.size.y) { return; }
+    var c = textureLoad(src_image, p.src + vec2<i32>(id.xy), 0) * p.scale;
+    if (p.swap != 0u) { c = c.zyxw; }
+    var w0 = 0u;
+    var w1 = 0u;
+    switch p.format {
+        case 7u, 54u: { w0 = to_unorm(c.x, 10u) | (to_unorm(c.y, 10u) << 10u) | (to_unorm(c.z, 10u) << 20u) | (to_unorm(c.w, 2u) << 30u); }
+        case 25u: { w0 = pack2x16snorm(c.xy); }
+        case 31u: { w0 = pack2x16float(c.xy); }
+        case 36u: { w0 = bitcast<u32>(c.x); }
+        case 26u: { w0 = pack2x16snorm(c.xy); w1 = pack2x16snorm(c.zw); }
+        case 32u: { w0 = pack2x16float(c.xy); w1 = pack2x16float(c.zw); }
+        case 37u: { w0 = bitcast<u32>(c.x); w1 = bitcast<u32>(c.y); }
+        default: { w0 = to_unorm(c.x, 8u) | (to_unorm(c.y, 8u) << 8u) | (to_unorm(c.z, 8u) << 16u) | (to_unorm(c.w, 8u) << 24u); }
+    }
+    let x = i32(p.dst.x + id.x);
+    let y = i32(p.dst.y + id.y);
+    var block: u32;
+    if (p.tiled != 0u) {
+        block = u32(tiled_offset(x, y, i32(p.pitch), p.log_bpp));
+    } else {
+        block = u32(y) * p.pitch + u32(x);
+    }
+    let word = p.dest_word + (block << (p.log_bpp - 2u));
+    mem[word] = swap_endian(w0, p.endian);
+    if (p.log_bpp == 3u) {
+        mem[word + 1u] = swap_endian(w1, p.endian);
+    }
+}
+"#;
+
+/// Destination formats the resolve compute shader packs, with log2 bytes.
+pub fn resolve_cs_log_bpp(format: u32) -> Option<u32> {
+    match format {
+        6 | 14 | 50 | 62 | 7 | 54 | 25 | 31 | 36 => Some(2),
+        26 | 32 | 37 => Some(3),
+        _ => None,
+    }
+}
+
+pub fn resolve_cs() -> Result<Vec<u32>> {
+    compile(RESOLVE_CS)
+}
 
 /// WGSL → SPIR-V (no coordinate-space adjustment: the renderer's
 /// `ndc_scale/ndc_offset` already produce Vulkan clip space).
@@ -160,7 +255,7 @@ pub fn textured_ps() -> Result<Vec<u32>> {
 mod tests {
     #[test]
     fn test_shaders_compile() {
-        for s in [super::test_vs(), super::test_ps(), super::textured_vs(), super::textured_ps()] {
+        for s in [super::resolve_cs(), super::test_vs(), super::test_ps(), super::textured_vs(), super::textured_ps()] {
             assert_eq!(s.unwrap()[0], 0x0723_0203);
         }
     }
