@@ -5,6 +5,7 @@
 pub mod cp;
 pub mod tiling;
 pub mod vd;
+pub mod window;
 
 use crate::kernel::thread;
 use crate::memory::{self, GPU_MMIO_BASE};
@@ -189,6 +190,45 @@ pub fn log_totals() {
         VBLANKS.load(Ordering::Relaxed),
         INTERRUPTS.load(Ordering::Relaxed)
     );
+}
+
+/// Colour bars over a grid, drawn into a tiled k_8_8_8_8 surface and shown
+/// through the same path as the game's frames: a VdSwap packet run by a
+/// command processor (a fake XE_SWAP).
+pub fn test_pattern() -> Frame {
+    struct Collect(Option<Frame>);
+    impl Host for Collect {
+        fn interrupt(&mut self, _: u32, _: u32) {}
+        fn swap(&mut self, frame: Frame) {
+            self.0 = Some(frame);
+        }
+    }
+    let (w, h) = (1280u32, 720u32);
+    let pitch = (w + 31) & !31;
+    let surface = crate::heap::physical().alloc(pitch * ((h + 31) & !31) * 4, 0x1000);
+    const BARS: [u32; 8] = [0xFFC0C0C0, 0xFFC0C000, 0xFF00C0C0, 0xFF00C000, 0xFFC000C0, 0xFFC00000, 0xFF0000C0, 0xFF101010];
+    for y in 0..h {
+        for x in 0..w {
+            let mut c = BARS[(x * 8 / w) as usize];
+            if x % 80 == 0 || y % 80 == 0 {
+                c = 0xFFFFFFFF;
+            }
+            if y >= h * 3 / 4 {
+                let v = x * 255 / (w - 1);
+                c = 0xFF00_0000 | v << 16 | v << 8 | v;
+            }
+            tiling::gpu_store(surface + tiling::tiled_offset_2d(x, y, pitch, 2) * 4, 2, c);
+        }
+    }
+    let fetch = [1 << 31 | (pitch / 32) << 22, surface | 2 << 6 | 6, (h - 1) << 13 | (w - 1), 0, 0, 0];
+    let packet = crate::heap::physical().alloc(64 * 4, 32);
+    vd::write_swap_packet(packet, fetch, w, h);
+    let mut cp = Cp::new();
+    let mut host = Collect(None);
+    cp.execute_indirect(&mut host, memory::physical(packet), 64);
+    crate::heap::physical().free(packet);
+    crate::heap::physical().free(surface);
+    host.0.expect("the fake XE_SWAP presented nothing")
 }
 
 #[cfg(test)]

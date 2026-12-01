@@ -33,7 +33,22 @@ pub enum Outcome {
 
 /// The main thread's loop until the guest entry returns, time is up or the
 /// window closes.
-pub fn main_loop(entry_done: &Receiver<u32>, deadline: Option<Instant>, _headless: bool) -> Outcome {
+pub fn main_loop(entry_done: &Receiver<u32>, deadline: Option<Instant>, headless: bool) -> Outcome {
+    let mut window = None;
+    if !headless {
+        match gpu::window::Window::new("Import Tuner Challenge", 1280, 720) {
+            Ok(mut w) => {
+                if let Err(e) = w.present(gpu::test_pattern()) {
+                    tracing::warn!("[window] the test pattern: {e:#}");
+                }
+                window = Some(w);
+            }
+            Err(e) => tracing::warn!("[window] no window ({e:#}); running headless"),
+        }
+    }
+    if let Some(w) = window.as_mut() {
+        return window_loop(w, entry_done, deadline);
+    }
     loop {
         let wait = deadline.map_or(Duration::from_millis(100), |d| {
             d.saturating_duration_since(Instant::now()).min(Duration::from_millis(100))
@@ -45,6 +60,39 @@ pub fn main_loop(entry_done: &Receiver<u32>, deadline: Option<Instant>, _headles
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Outcome::TimeUp;
+        }
+    }
+}
+
+fn window_loop(w: &mut gpu::window::Window, entry_done: &Receiver<u32>, deadline: Option<Instant>) -> Outcome {
+    let mut seen = 0;
+    let mut last_title = Instant::now();
+    let mut title_frames = 0;
+    loop {
+        if let gpu::window::Poll::Closed = w.poll() {
+            return Outcome::WindowClosed;
+        }
+        match entry_done.try_recv() {
+            Ok(code) => return Outcome::EntryReturned(code),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return Outcome::EntryReturned(0xFFFF_FFFF),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Outcome::TimeUp;
+        }
+        if let Some((n, frame)) = gpu::take_frame(seen) {
+            seen = n;
+            if let Err(e) = w.present(frame) {
+                tracing::warn!("[window] present: {e:#}");
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if last_title.elapsed() >= Duration::from_secs(1) {
+            let f = gpu::frames();
+            w.set_title(&format!("Import Tuner Challenge - {} fps", f - title_frames));
+            title_frames = f;
+            last_title = Instant::now();
         }
     }
 }

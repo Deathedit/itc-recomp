@@ -237,3 +237,13 @@ fn unknown_and_overlong_packets_do_not_hang() {
     let mut h = TestHost::default();
     assert_eq!(cp.execute_ring(&mut h, physical(r), 16, 0, n), n);
 }
+
+#[test]
+fn test_pattern_goes_through_the_swap_path() {
+    memory::init().unwrap();
+    let f = super::test_pattern();
+    assert_eq!((f.width, f.height), (1280, 720));
+    assert_eq!(f.argb[1281], 0xFFC0C0C0);
+    assert_eq!(f.argb[1280 * 361 + 1278], 0xFF101010);
+    assert_eq!(f.argb[1280 * 719 + 1279], 0xFFFFFFFF);
+}

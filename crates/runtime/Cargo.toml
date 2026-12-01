@@ -21,7 +21,7 @@ anyhow.workspace = true
 guest = { package = "guest-stub", path = "../../generated/guest-stub" }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "registry"] }
-sdl3 = "0.17"
+sdl3 = { version = "0.17", features = ["ash"] }
 ash = { version = "0.38", features = ["loaded"] }
 
 [target.'cfg(unix)'.dependencies]

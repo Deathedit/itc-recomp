@@ -1,0 +1,489 @@
+//! The SDL3 window and its Vulkan (ash) swapchain. Each front buffer the
+//! command processor untiles is uploaded to an image of its size and blitted,
+//! letterboxed, to the swapchain image. The keyboard drives the pad.
+
+use super::cp::Frame;
+use crate::input::{self, Pad, buttons};
+use anyhow::{Context, Result, anyhow};
+use ash::vk;
+use sdl3::event::{Event, WindowEvent};
+use sdl3::keyboard::Scancode;
+use std::ffi::{CStr, CString};
+
+pub struct Window {
+    _sdl: sdl3::Sdl,
+    _video: sdl3::VideoSubsystem,
+    window: sdl3::video::Window,
+    events: sdl3::EventPump,
+    _entry: ash::Entry,
+    instance: ash::Instance,
+    surface_fn: ash::khr::surface::Instance,
+    surface: vk::SurfaceKHR,
+    physical: vk::PhysicalDevice,
+    device: ash::Device,
+    queue: vk::Queue,
+    swapchain_fn: ash::khr::swapchain::Device,
+    swapchain: vk::SwapchainKHR,
+    images: Vec<vk::Image>,
+    extent: vk::Extent2D,
+    format: vk::Format,
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+    acquired: vk::Semaphore,
+    rendered: Vec<vk::Semaphore>,
+    fence: vk::Fence,
+    source: Option<Source>,
+    last: Option<Frame>,
+    dirty: bool,
+}
+
+/// The frame-sized image and its staging buffer.
+struct Source {
+    width: u32,
+    height: u32,
+    image: vk::Image,
+    image_memory: vk::DeviceMemory,
+    buffer: vk::Buffer,
+    buffer_memory: vk::DeviceMemory,
+    mapped: *mut u32,
+}
+
+pub enum Poll {
+    Running,
+    Closed,
+}
+
+fn memory_type(instance: &ash::Instance, pd: vk::PhysicalDevice, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32> {
+    let props = unsafe { instance.get_physical_device_memory_properties(pd) };
+    (0..props.memory_type_count)
+        .find(|&i| bits & (1 << i) != 0 && props.memory_types[i as usize].property_flags.contains(flags))
+        .ok_or_else(|| anyhow!("no Vulkan memory type {flags:?}"))
+}
+
+impl Window {
+    pub fn new(title: &str, width: u32, height: u32) -> Result<Window> {
+        let sdl = sdl3::init().map_err(|e| anyhow!("SDL_Init: {e}"))?;
+        let video = sdl.video().map_err(|e| anyhow!("SDL video: {e}"))?;
+        let window = video.window(title, width, height).vulkan().resizable().build().context("SDL window")?;
+        let events = sdl.event_pump().map_err(|e| anyhow!("SDL events: {e}"))?;
+        let entry = unsafe { ash::Entry::load() }.context("loading Vulkan")?;
+        let ext_names: Vec<CString> = window
+            .vulkan_instance_extensions()
+            .map_err(|e| anyhow!("SDL_Vulkan_GetInstanceExtensions: {e}"))?
+            .into_iter()
+            .map(|s| CString::new(s).unwrap())
+            .collect();
+        let ext_ptrs: Vec<*const i8> = ext_names.iter().map(|s| s.as_ptr()).collect();
+        let app = vk::ApplicationInfo::default()
+            .application_name(c"Import Tuner Challenge")
+            .engine_name(c"itc-runtime")
+            .api_version(vk::make_api_version(0, 1, 1, 0));
+        let instance = unsafe {
+            entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&ext_ptrs), None)
+        }
+        .context("vkCreateInstance")?;
+        let surface = unsafe { window.vulkan_create_surface(instance.handle()) }.map_err(|e| anyhow!("SDL_Vulkan_CreateSurface: {e}"))?;
+        let surface_fn = ash::khr::surface::Instance::new(&entry, &instance);
+
+        let mut chosen = None;
+        for pd in unsafe { instance.enumerate_physical_devices()? } {
+            let families = unsafe { instance.get_physical_device_queue_family_properties(pd) };
+            for (i, f) in families.iter().enumerate() {
+                let present = unsafe { surface_fn.get_physical_device_surface_support(pd, i as u32, surface) }.unwrap_or(false);
+                if present && f.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
+                    let discrete = unsafe { instance.get_physical_device_properties(pd) }.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
+                    if chosen.is_none() || discrete {
+                        chosen = Some((pd, i as u32));
+                    }
+                    break;
+                }
+            }
+        }
+        let (physical, family) = chosen.ok_or_else(|| anyhow!("no Vulkan device can present to the window"))?;
+        let props = unsafe { instance.get_physical_device_properties(physical) };
+        let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy().into_owned();
+        let priorities = [1.0f32];
+        let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
+        let dev_exts = [ash::khr::swapchain::NAME.as_ptr()];
+        let device = unsafe {
+            instance.create_device(physical, &vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&dev_exts), None)
+        }
+        .context("vkCreateDevice")?;
+        let queue = unsafe { device.get_device_queue(family, 0) };
+        let swapchain_fn = ash::khr::swapchain::Device::new(&instance, &device);
+        let pool = unsafe {
+            device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )?
+        };
+        let cmd = unsafe {
+            device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))?[0]
+        };
+        let acquired = unsafe { device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)? };
+        let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)? };
+        let mut w = Window {
+            _sdl: sdl,
+            _video: video,
+            window,
+            events,
+            _entry: entry,
+            instance,
+            surface_fn,
+            surface,
+            physical,
+            device,
+            queue,
+            swapchain_fn,
+            swapchain: vk::SwapchainKHR::null(),
+            images: Vec::new(),
+            extent: vk::Extent2D::default(),
+            format: vk::Format::B8G8R8A8_UNORM,
+            pool,
+            cmd,
+            acquired,
+            rendered: Vec::new(),
+            fence,
+            source: None,
+            last: None,
+            dirty: true,
+        };
+        w.create_swapchain()?;
+        tracing::info!("[window] {width}x{height}, Vulkan on {name}, swapchain {:?} {}x{}", w.format, w.extent.width, w.extent.height);
+        Ok(w)
+    }
+
+    fn create_swapchain(&mut self) -> Result<()> {
+        unsafe {
+            self.device.device_wait_idle()?;
+            let caps = self.surface_fn.get_physical_device_surface_capabilities(self.physical, self.surface)?;
+            let formats = self.surface_fn.get_physical_device_surface_formats(self.physical, self.surface)?;
+            let format = formats
+                .iter()
+                .find(|f| f.format == vk::Format::B8G8R8A8_UNORM)
+                .or_else(|| formats.iter().find(|f| f.format == vk::Format::R8G8B8A8_UNORM))
+                .unwrap_or(&formats[0]);
+            let (pw, ph) = self.window.size_in_pixels();
+            let extent = if caps.current_extent.width != u32::MAX {
+                caps.current_extent
+            } else {
+                vk::Extent2D {
+                    width: pw.clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+                    height: ph.clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+                }
+            };
+            if extent.width == 0 || extent.height == 0 {
+                return Ok(()); // minimised
+            }
+            let count = if caps.max_image_count == 0 { caps.min_image_count + 1 } else { (caps.min_image_count + 1).min(caps.max_image_count) };
+            let old = self.swapchain;
+            let info = vk::SwapchainCreateInfoKHR::default()
+                .surface(self.surface)
+                .min_image_count(count)
+                .image_format(format.format)
+                .image_color_space(format.color_space)
+                .image_extent(extent)
+                .image_array_layers(1)
+                .image_usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                .pre_transform(caps.current_transform)
+                .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+                .present_mode(vk::PresentModeKHR::FIFO)
+                .clipped(true)
+                .old_swapchain(old);
+            self.swapchain = self.swapchain_fn.create_swapchain(&info, None).context("vkCreateSwapchainKHR")?;
+            if old != vk::SwapchainKHR::null() {
+                self.swapchain_fn.destroy_swapchain(old, None);
+            }
+            self.images = self.swapchain_fn.get_swapchain_images(self.swapchain)?;
+            for s in self.rendered.drain(..) {
+                self.device.destroy_semaphore(s, None);
+            }
+            for _ in &self.images {
+                self.rendered.push(self.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?);
+            }
+            self.extent = extent;
+            self.format = format.format;
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    fn ensure_source(&mut self, width: u32, height: u32) -> Result<()> {
+        if self.source.as_ref().is_some_and(|s| s.width == width && s.height == height) {
+            return Ok(());
+        }
+        unsafe {
+            self.device.device_wait_idle()?;
+            if let Some(s) = self.source.take() {
+                self.destroy_source(s);
+            }
+            let d = &self.device;
+            let image = d.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk::Format::B8G8R8A8_UNORM)
+                    .extent(vk::Extent3D { width, height, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC),
+                None,
+            )?;
+            let req = d.get_image_memory_requirements(image);
+            let image_memory = d.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(memory_type(&self.instance, self.physical, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?),
+                None,
+            )?;
+            d.bind_image_memory(image, image_memory, 0)?;
+            let size = (width * height * 4) as u64;
+            let buffer = d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(vk::BufferUsageFlags::TRANSFER_SRC), None)?;
+            let req = d.get_buffer_memory_requirements(buffer);
+            let buffer_memory = d.allocate_memory(
+                &vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(memory_type(
+                    &self.instance,
+                    self.physical,
+                    req.memory_type_bits,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )?),
+                None,
+            )?;
+            d.bind_buffer_memory(buffer, buffer_memory, 0)?;
+            let mapped = d.map_memory(buffer_memory, 0, size, vk::MemoryMapFlags::empty())? as *mut u32;
+            self.source = Some(Source { width, height, image, image_memory, buffer, buffer_memory, mapped });
+        }
+        Ok(())
+    }
+
+    unsafe fn destroy_source(&self, s: Source) {
+        unsafe {
+            self.device.unmap_memory(s.buffer_memory);
+            self.device.destroy_buffer(s.buffer, None);
+            self.device.free_memory(s.buffer_memory, None);
+            self.device.destroy_image(s.image, None);
+            self.device.free_memory(s.image_memory, None);
+        }
+    }
+
+    /// Shows a frame (ARGB words, which are BGRA bytes in host order).
+    pub fn present(&mut self, frame: Frame) -> Result<()> {
+        self.last = Some(frame);
+        self.dirty = true;
+        self.redraw()
+    }
+
+    fn redraw(&mut self) -> Result<()> {
+        let Some(frame) = self.last.take() else { return Ok(()) };
+        let r = self.draw(&frame);
+        self.last = Some(frame);
+        r
+    }
+
+    fn draw(&mut self, frame: &Frame) -> Result<()> {
+        if self.swapchain == vk::SwapchainKHR::null() || self.extent.width == 0 {
+            self.create_swapchain()?;
+            if self.swapchain == vk::SwapchainKHR::null() {
+                return Ok(());
+            }
+        }
+        self.ensure_source(frame.width, frame.height)?;
+        let d = &self.device;
+        unsafe {
+            d.wait_for_fences(&[self.fence], true, u64::MAX)?;
+            let src = self.source.as_ref().unwrap();
+            std::ptr::copy_nonoverlapping(frame.argb.as_ptr(), src.mapped, frame.argb.len());
+            let index = match self.swapchain_fn.acquire_next_image(self.swapchain, u64::MAX, self.acquired, vk::Fence::null()) {
+                Ok((i, _)) => i,
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    self.create_swapchain()?;
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            };
+            d.reset_fences(&[self.fence])?;
+            let target = self.images[index as usize];
+            let cmd = self.cmd;
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+            let barrier = |image, old, new, src_access, dst_access| {
+                vk::ImageMemoryBarrier::default()
+                    .image(image)
+                    .old_layout(old)
+                    .new_layout(new)
+                    .src_access_mask(src_access)
+                    .dst_access_mask(dst_access)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .subresource_range(range)
+            };
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[
+                    barrier(src.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE),
+                    barrier(target, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE),
+                ],
+            );
+            let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+            d.cmd_copy_buffer_to_image(
+                cmd,
+                src.buffer,
+                src.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[vk::BufferImageCopy::default()
+                    .image_subresource(layers)
+                    .image_extent(vk::Extent3D { width: src.width, height: src.height, depth: 1 })],
+            );
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier(
+                    src.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                )],
+            );
+            d.cmd_clear_color_image(
+                cmd,
+                target,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
+                &[range],
+            );
+            // Letterboxed, keeping the frame's aspect ratio.
+            let (ew, eh) = (self.extent.width as f64, self.extent.height as f64);
+            let scale = (ew / src.width as f64).min(eh / src.height as f64);
+            let (w, h) = ((src.width as f64 * scale) as i32, (src.height as f64 * scale) as i32);
+            let (x, y) = ((ew as i32 - w) / 2, (eh as i32 - h) / 2);
+            d.cmd_blit_image(
+                cmd,
+                src.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                target,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[vk::ImageBlit::default()
+                    .src_subresource(layers)
+                    .src_offsets([vk::Offset3D::default(), vk::Offset3D { x: src.width as i32, y: src.height as i32, z: 1 }])
+                    .dst_subresource(layers)
+                    .dst_offsets([vk::Offset3D { x, y, z: 0 }, vk::Offset3D { x: x + w.max(1), y: y + h.max(1), z: 1 }])],
+                vk::Filter::LINEAR,
+            );
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier(target, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::empty())],
+            );
+            d.end_command_buffer(cmd)?;
+            let waits = [self.acquired];
+            let stages = [vk::PipelineStageFlags::TRANSFER];
+            let cmds = [cmd];
+            let signals = [self.rendered[index as usize]];
+            d.queue_submit(
+                self.queue,
+                &[vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cmds).signal_semaphores(&signals)],
+                self.fence,
+            )?;
+            let swapchains = [self.swapchain];
+            let indices = [index];
+            match self.swapchain_fn.queue_present(
+                self.queue,
+                &vk::PresentInfoKHR::default().wait_semaphores(&signals).swapchains(&swapchains).image_indices(&indices),
+            ) {
+                Ok(false) => self.dirty = false,
+                Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.create_swapchain()?,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Window events and the keyboard pad; redraws after a resize.
+    pub fn poll(&mut self) -> Poll {
+        let mut resized = false;
+        for e in self.events.poll_iter() {
+            match e {
+                Event::Quit { .. } => return Poll::Closed,
+                Event::Window { win_event: WindowEvent::PixelSizeChanged(..) | WindowEvent::Resized(..), .. } => resized = true,
+                _ => {}
+            }
+        }
+        let k = self.events.keyboard_state();
+        let on = |s| k.is_scancode_pressed(s);
+        let mut pad = Pad::default();
+        for (s, b) in [
+            (Scancode::Up, buttons::DPAD_UP),
+            (Scancode::Down, buttons::DPAD_DOWN),
+            (Scancode::Left, buttons::DPAD_LEFT),
+            (Scancode::Right, buttons::DPAD_RIGHT),
+            (Scancode::Return, buttons::START),
+            (Scancode::Backspace, buttons::BACK),
+            (Scancode::Space, buttons::A),
+            (Scancode::Z, buttons::A),
+            (Scancode::X, buttons::B),
+            (Scancode::Escape, buttons::B),
+            (Scancode::C, buttons::X),
+            (Scancode::V, buttons::Y),
+            (Scancode::Q, buttons::LEFT_SHOULDER),
+            (Scancode::E, buttons::RIGHT_SHOULDER),
+        ] {
+            if on(s) {
+                pad.buttons |= b;
+            }
+        }
+        let axis = |neg, pos| (if on(pos) { i16::MAX } else { 0 }).saturating_add(if on(neg) { i16::MIN + 1 } else { 0 });
+        pad.thumbs = [axis(Scancode::A, Scancode::D), axis(Scancode::S, Scancode::W), axis(Scancode::J, Scancode::L), axis(Scancode::K, Scancode::I)];
+        pad.right_trigger = if on(Scancode::LShift) { 255 } else { 0 };
+        pad.left_trigger = if on(Scancode::LCtrl) { 255 } else { 0 };
+        input::set(pad);
+        if resized {
+            if let Err(e) = self.create_swapchain().and_then(|_| self.redraw()) {
+                tracing::warn!("[window] after a resize: {e:#}");
+            }
+        } else if self.dirty && self.last.is_some() {
+            let _ = self.redraw();
+        }
+        Poll::Running
+    }
+
+    pub fn set_title(&mut self, title: &str) {
+        let _ = self.window.set_title(title);
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            if let Some(s) = self.source.take() {
+                self.destroy_source(s);
+            }
+            for s in self.rendered.drain(..) {
+                self.device.destroy_semaphore(s, None);
+            }
+            self.device.destroy_semaphore(self.acquired, None);
+            self.device.destroy_fence(self.fence, None);
+            self.device.destroy_command_pool(self.pool, None);
+            self.swapchain_fn.destroy_swapchain(self.swapchain, None);
+            self.device.destroy_device(None);
+            self.surface_fn.destroy_surface(self.surface, None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}

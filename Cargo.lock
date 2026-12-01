@@ -199,6 +199,7 @@ version = "0.6.8+SDL-3.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b97e3d18c4994224aec3fb2d3d189f5fc88af0958fb8ed7b569272fde558f033"
 dependencies = [
+ "ash",
  "pkg-config",
  "vcpkg",
 ]

@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn registry_has_no_duplicates() {
-        assert!(implemented().len() >= 90);
+        assert!(implemented().len() >= 170);
         assert!(lookup("NtClose").is_some());
     }
 }
