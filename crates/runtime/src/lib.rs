@@ -5,12 +5,14 @@ pub mod debug;
 pub mod gpu;
 pub mod heap;
 pub mod imports;
+pub mod input;
 pub mod kernel;
 pub mod loader;
 pub mod log;
 pub mod memory;
 pub mod platform;
 pub mod runtime;
+pub mod vfs;
 pub mod xam;
 
 use std::path::Path;
@@ -19,7 +21,9 @@ use std::time::{Duration, Instant};
 
 /// After loading: the file system, the GPU front end (and the window
 /// unless headless).
-pub fn startup(_game: &Path, _user: &Path, _headless: bool) {}
+pub fn startup(game: &Path, user: &Path, _headless: bool) {
+    vfs::init(game, user);
+}
 
 pub enum Outcome {
     EntryReturned(u32),
