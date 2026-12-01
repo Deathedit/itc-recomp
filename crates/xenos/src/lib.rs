@@ -10,6 +10,14 @@
 
 use anyhow::Result;
 
+pub mod container;
+mod spv;
+mod translate;
+pub mod ucode;
+
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stage {
     Vertex,
@@ -56,6 +64,9 @@ pub struct ShaderInfo {
     pub writes_point_size: bool,
     /// Highest interpolator register exported (VS) or read (PS), plus one.
     pub interpolators: u8,
+    /// Approximations and unsupported features this shader hit (for logs):
+    /// memexport, unknown opcodes, emulated filtering, ...
+    pub notes: Vec<String>,
 }
 
 pub struct Translated {
@@ -66,8 +77,32 @@ pub struct Translated {
 }
 
 /// Translate one shader. The entry point is named `main`.
-pub fn translate(_ucode: &[u32], _stage: Stage, _opts: &Options) -> Result<Translated> {
-    anyhow::bail!("xenos::translate not implemented yet")
+pub fn translate(ucode: &[u32], stage: Stage, opts: &Options) -> Result<Translated> {
+    let wgsl = translate_wgsl(ucode, stage, opts)?;
+    let spirv = spv::compile(&wgsl.wgsl, stage)?;
+    Ok(Translated {
+        spirv,
+        info: wgsl.info,
+        wgsl: wgsl.wgsl,
+    })
+}
+
+/// The WGSL and `ShaderInfo` of a shader, without compiling it.
+pub struct Wgsl {
+    pub wgsl: String,
+    pub info: ShaderInfo,
+    /// Opcodes the shader uses, as `cf:exec`, `v:mad`, `s:rcp`,
+    /// `f:tfetch2D`, `vf:<vertex format>` (statistics, tests).
+    pub opcodes: std::collections::BTreeSet<String>,
+}
+
+pub fn translate_wgsl(ucode: &[u32], stage: Stage, opts: &Options) -> Result<Wgsl> {
+    let (out, opcodes) = translate::generate(ucode, stage, opts)?;
+    Ok(Wgsl {
+        wgsl: out.wgsl,
+        info: out.info,
+        opcodes,
+    })
 }
 
 /// Descriptor set 0 (both stages), see docs/plans/gpu.md.
@@ -117,3 +152,9 @@ pub struct SystemConstants {
 }
 
 pub const FLAG_W_IS_RCP: u32 = 1;
+/// The shader applies the texture fetch constants' sign modes 2 (biased:
+/// 2x - 1) and 3 (gamma: the Xenos piecewise-linear degamma) itself, per
+/// component after the constant's swizzle (so the renderer applies the
+/// swizzle in the image view and leaves those modes to the shader). Off:
+/// the renderer handles them (or ignores them).
+pub const FLAG_TEXTURE_SIGNS: u32 = translate::FLAG_TEXTURE_SIGNS;

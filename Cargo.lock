@@ -1107,6 +1107,7 @@ name = "xenos"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "naga",
 ]
 
 [[package]]
