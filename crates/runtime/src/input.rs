@@ -138,7 +138,7 @@ pub fn set_autopress(on: bool) {
     if on {
         tracing::info!(
             "[input] --autopress: {} for 8 frames every {} frames from frame {AUTOPRESS_FROM}{}",
-            if autopress_sequence().is_empty() { "START then A in turn".to_string() } else { format!("{} buttons from ITC_AUTOPRESS_SEQ", autopress_sequence().len()) },
+            if autopress_sequence().is_empty() { "START then A in turn".to_string() } else { format!("{} steps from ITC_AUTOPRESS_SEQ", autopress_sequence().len()) },
             PERIOD.load(Ordering::Relaxed),
             match AUTOPRESS_UNTIL.load(Ordering::Relaxed) {
                 u64::MAX => String::new(),
@@ -154,53 +154,117 @@ static PERIOD: AtomicU64 = AtomicU64::new(AUTOPRESS_PERIOD);
 const AUTOPRESS_HOLD: u64 = 8;
 
 /// What --autopress holds at presented frame `frame`: START, then A, ... for
-/// AUTOPRESS_HOLD frames every AUTOPRESS_PERIOD frames (3 s at 30 fps).
+/// AUTOPRESS_HOLD frames every AUTOPRESS_PERIOD frames (3 s at 30 fps), or
+/// the ITC_AUTOPRESS_SEQ steps in turn.
 pub fn autopress_pad(frame: u64) -> Pad {
     if !AUTOPRESS.load(Ordering::Relaxed) || frame < AUTOPRESS_FROM || frame >= AUTOPRESS_UNTIL.load(Ordering::Relaxed) {
         return Pad::IDLE;
     }
     let period = PERIOD.load(Ordering::Relaxed).max(AUTOPRESS_HOLD + 1);
     let n = (frame - AUTOPRESS_FROM) / period;
-    if (frame - AUTOPRESS_FROM) % period >= AUTOPRESS_HOLD {
-        return Pad::IDLE;
-    }
+    let in_hold = (frame - AUTOPRESS_FROM) % period < AUTOPRESS_HOLD;
     let seq = autopress_sequence();
-    let b = if seq.is_empty() {
-        if n % 2 == 0 { buttons::START } else { buttons::A }
-    } else {
-        seq[(n as usize).min(seq.len() - 1)]
-    };
-    Pad { buttons: b, ..Pad::IDLE }
+    if seq.is_empty() {
+        if !in_hold {
+            return Pad::IDLE;
+        }
+        return Pad { buttons: if n % 2 == 0 { buttons::START } else { buttons::A }, ..Pad::IDLE };
+    }
+    let step = &seq[(n as usize).min(seq.len() - 1)];
+    if in_hold || step.whole_period { step.pad } else { Pad::IDLE }
 }
 
-/// ITC_AUTOPRESS_SEQ=START,A,DOWN,...: the buttons --autopress presses in
-/// turn (the last one repeats); START and A alternate without it.
-fn autopress_sequence() -> &'static [u16] {
-    static SEQ: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
-    SEQ.get_or_init(|| std::env::var("ITC_AUTOPRESS_SEQ").map(|s| parse_buttons(&s)).unwrap_or_default())
+/// One step of ITC_AUTOPRESS_SEQ: what is pressed, for the first
+/// AUTOPRESS_HOLD frames of the period or (`!`) all of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Step {
+    pub pad: Pad,
+    pub whole_period: bool,
 }
 
+/// ITC_AUTOPRESS_SEQ=START,A,DOWN,...: the steps --autopress takes in turn
+/// (the last one repeats); START and A alternate without it.
+/// `ITC_AUTOPRESS_SEQ=@file` reads them from a file (scripts/autopress/).
+fn autopress_sequence() -> &'static [Step] {
+    static SEQ: std::sync::OnceLock<Vec<Step>> = std::sync::OnceLock::new();
+    SEQ.get_or_init(|| {
+        let Ok(v) = std::env::var("ITC_AUTOPRESS_SEQ") else { return Vec::new() };
+        match v.strip_prefix('@') {
+            Some(path) => match std::fs::read_to_string(path) {
+                Ok(text) => parse_steps(&text),
+                Err(e) => {
+                    tracing::warn!("[input] ITC_AUTOPRESS_SEQ: can't read {path}: {e}");
+                    Vec::new()
+                }
+            },
+            None => parse_steps(&v),
+        }
+    })
+}
+
+/// Steps separated by commas, spaces or new lines; `#` starts a comment.
+/// A step is buttons joined by `+` (S/START, BACK, A, B, X, Y, U/UP, D/DOWN,
+/// L/LEFT, R/RIGHT, LB, RB, LT, RT (triggers fully pressed), `-`/NONE),
+/// then `!` to hold it for the whole period, then `*N` to repeat it N times.
+/// `RT!*20`: the accelerator held for 20 periods; `A+RT`: both at once.
+pub fn parse_steps(text: &str) -> Vec<Step> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        for word in line.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()) {
+            let (body, count) = match word.split_once('*') {
+                Some((b, n)) => (b, n.parse::<usize>().unwrap_or(1)),
+                None => (word, 1),
+            };
+            let (body, whole_period) = match body.strip_suffix('!') {
+                Some(b) => (b, true),
+                None => (body, false),
+            };
+            let mut pad = Pad::IDLE;
+            let mut ok = true;
+            for b in body.split('+') {
+                match b.trim().to_ascii_uppercase().as_str() {
+                    "LT" => pad.left_trigger = 255,
+                    "RT" => pad.right_trigger = 255,
+                    name => match button(name) {
+                        Some(bits) => pad.buttons |= bits,
+                        None => ok = false,
+                    },
+                }
+            }
+            if !ok {
+                tracing::warn!("[input] ITC_AUTOPRESS_SEQ: unknown step \"{word}\"");
+                continue;
+            }
+            out.extend(std::iter::repeat_n(Step { pad, whole_period }, count));
+        }
+    }
+    out
+}
+
+fn button(name: &str) -> Option<u16> {
+    Some(match name {
+        "START" | "S" => buttons::START,
+        "BACK" => buttons::BACK,
+        "A" => buttons::A,
+        "B" => buttons::B,
+        "X" => buttons::X,
+        "Y" => buttons::Y,
+        "UP" | "U" => buttons::DPAD_UP,
+        "DOWN" | "D" => buttons::DPAD_DOWN,
+        "LEFT" | "L" => buttons::DPAD_LEFT,
+        "RIGHT" | "R" => buttons::DPAD_RIGHT,
+        "LB" => buttons::LEFT_SHOULDER,
+        "RB" => buttons::RIGHT_SHOULDER,
+        "-" | "NONE" => 0,
+        _ => return None,
+    })
+}
+
+/// The buttons of a comma-separated list (ITC_AUTOPRESS_SEQ without
+/// triggers or modifiers).
 pub fn parse_buttons(s: &str) -> Vec<u16> {
-    s.split(',')
-        .filter_map(|b| {
-            Some(match b.trim().to_ascii_uppercase().as_str() {
-                "START" | "S" => buttons::START,
-                "BACK" => buttons::BACK,
-                "A" => buttons::A,
-                "B" => buttons::B,
-                "X" => buttons::X,
-                "Y" => buttons::Y,
-                "UP" | "U" => buttons::DPAD_UP,
-                "DOWN" | "D" => buttons::DPAD_DOWN,
-                "LEFT" | "L" => buttons::DPAD_LEFT,
-                "RIGHT" | "R" => buttons::DPAD_RIGHT,
-                "LB" => buttons::LEFT_SHOULDER,
-                "RB" => buttons::RIGHT_SHOULDER,
-                "-" | "NONE" => 0,
-                _ => return None,
-            })
-        })
-        .collect()
+    s.split(',').filter_map(|b| button(&b.trim().to_ascii_uppercase())).collect()
 }
 
 // ---- --record / --replay (port 0; the clock is presented frames) ----
@@ -445,6 +509,22 @@ mod tests {
         assert_eq!(autopress_pad(AUTOPRESS_FROM + AUTOPRESS_PERIOD + 1).buttons, buttons::A);
         AUTOPRESS.store(false, Ordering::Relaxed);
         assert_eq!(autopress_pad(AUTOPRESS_FROM).buttons, 0);
+    }
+
+    #[test]
+    fn autopress_steps() {
+        let s = parse_steps("S,A # title\nD*2 RT!*3 A+RT bogus -\n");
+        assert_eq!(s.len(), 9);
+        assert_eq!(s[0].pad.buttons, buttons::START);
+        assert_eq!(s[2].pad.buttons, buttons::DPAD_DOWN);
+        assert_eq!(s[3].pad.buttons, buttons::DPAD_DOWN);
+        assert!(s[4].whole_period && s[6].whole_period);
+        assert_eq!(s[4].pad.right_trigger, 255);
+        assert_eq!(s[7].pad.buttons, buttons::A);
+        assert_eq!(s[7].pad.right_trigger, 255);
+        assert!(!s[7].whole_period);
+        assert_eq!(s[8].pad, Pad::IDLE);
+        assert_eq!(parse_buttons("S, a,x,nope"), vec![buttons::START, buttons::A, buttons::X]);
     }
 
     #[test]

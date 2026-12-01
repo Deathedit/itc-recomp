@@ -53,6 +53,22 @@ pub fn lookup(name: &str) -> Option<GuestFn> {
 }
 
 pub static TRACE_ALL: AtomicBool = AtomicBool::new(false);
+
+/// ITC_TRACE_FRAMES=from[:to]: trace every import call (as --trace-imports)
+/// while the presented frame count is in [from, to), to look at one window
+/// of a long run. Imports are bound through trampolines when it is set.
+fn trace_window() -> Option<(u64, u64)> {
+    static W: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    *W.get_or_init(|| {
+        let v = std::env::var("ITC_TRACE_FRAMES").ok()?;
+        let (a, b) = v.split_once(':').unwrap_or((&v, ""));
+        Some((a.trim().parse().ok()?, b.trim().parse().unwrap_or(u64::MAX)))
+    })
+}
+
+fn tracing_now() -> bool {
+    TRACE_ALL.load(Ordering::Relaxed) || trace_window().is_some_and(|(a, b)| (a..b).contains(&crate::gpu::frames()))
+}
 static BREAKS: RwLock<Option<HashSet<String>>> = RwLock::new(None);
 
 pub fn set_breaks(names: &[String]) {
@@ -129,7 +145,7 @@ unsafe extern "C-unwind" fn trampoline<const N: usize>(ctx: &mut PpcContext) {
     let e = ENTRIES[N].get().expect("import trampoline without an entry");
     match e.f {
         Some(f) => {
-            let trace = TRACE_ALL.load(Ordering::Relaxed);
+            let trace = tracing_now();
             if trace {
                 log_call(e, ctx, "import");
             }
@@ -142,7 +158,7 @@ unsafe extern "C-unwind" fn trampoline<const N: usize>(ctx: &mut PpcContext) {
             }
         }
         None => {
-            if !e.logged.swap(true, Ordering::Relaxed) || TRACE_ALL.load(Ordering::Relaxed) {
+            if !e.logged.swap(true, Ordering::Relaxed) || tracing_now() {
                 log_call(e, ctx, "stub");
             }
             if e.brk {
@@ -221,7 +237,7 @@ fn entry_fn(name: &str, f: Option<GuestFn>) -> GuestFn {
 /// trampoline when traced or broken on), or a logging stub.
 pub fn bind(name: &str) -> (GuestFn, bool) {
     match lookup(name) {
-        Some(f) if !TRACE_ALL.load(Ordering::Relaxed) && !is_break(name) => (f, true),
+        Some(f) if !TRACE_ALL.load(Ordering::Relaxed) && trace_window().is_none() && !is_break(name) => (f, true),
         Some(f) => (entry_fn(name, Some(f)), true),
         None => (entry_fn(name, None), false),
     }

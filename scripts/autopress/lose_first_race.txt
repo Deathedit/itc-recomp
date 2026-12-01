@@ -1,0 +1,9 @@
+# From a fresh --user dir: title, profile, Quest Mode, New Game, buy the RX-8,
+# story intro, the first battle race (lost: nothing pressed), then A to go on.
+# One step every 90 presented frames from frame 150 (see README.md).
+S A S A S A        # title, "Choose a Gamer Profile", main menu: Quest Mode
+S A S A S A        # New Game, the car shop
+D A A A            # the RX-8: colour, plate, buy
+S S S S A          # "Would you like to buy this car? Yes", the story intro
+-*26               # the race (about frames 3100-4270): nothing pressed, lost
+A                  # after the race: A from here on
