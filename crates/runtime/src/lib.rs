@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 /// unless headless).
 pub fn startup(game: &Path, user: &Path, _headless: bool) {
     vfs::init(game, user);
+    // SDL's gamepad subsystem, on the main thread before the window's SDL.
+    input::init();
 }
 
 pub enum Outcome {
