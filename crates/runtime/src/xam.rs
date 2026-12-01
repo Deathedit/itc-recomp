@@ -954,7 +954,7 @@ mod tests {
         crate::runtime::test_init();
         assert_eq!(call(XamUserGetSigninState, &[0]), 1);
         assert_eq!(call(XamUserGetSigninState, &[1]), 0);
-        let b = crate::heap::alloc(32);
+        let b = crate::heap::alloc(0x30); // XVIDEO_MODE (XGetVideoMode below) is 0x30 bytes
         assert_eq!(call(XamUserGetName, &[0, b as u64, 32]), 0);
         assert_eq!(memory::read_cstr(b, 32), PLAYER_NAME);
         assert_eq!(call(XamUserGetXUID, &[0, 1, b as u64]), 0);
