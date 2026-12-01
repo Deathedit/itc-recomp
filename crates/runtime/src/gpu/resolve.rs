@@ -228,8 +228,56 @@ pub fn write_rect(r: &Resolve, mut texel: impl FnMut(u32, u32) -> [f32; 4]) -> u
     n
 }
 
+/// Where a resolve's destination surface lies in memory: the byte span
+/// [start, end) (tiled: whole 32-row tile rows, which are contiguous), and
+/// the parts of it the rectangle (x0, y0, w, h) doesn't fully overwrite (to
+/// keep their contents when the span is written back whole).
+pub fn dest_span(base: u32, pitch: u32, height: u32, tiled: bool, bpp: u32, rect: (u32, u32, u32, u32)) -> (u32, u32, Vec<(u32, u32)>) {
+    let (x0, y0, w, h) = rect;
+    let (row_bytes, rows, rows_per, width) = if tiled {
+        let aligned = (pitch + 31) & !31;
+        (aligned * 32 * bpp, height.div_ceil(32), 32, aligned)
+    } else {
+        (pitch * bpp, height, 1, pitch)
+    };
+    let end = base + rows * row_bytes;
+    let full_width = x0 == 0 && w >= width;
+    let first = y0.div_ceil(rows_per);
+    let last = ((y0 + h) / rows_per).min(rows);
+    let mut keep = Vec::new();
+    if !full_width || first >= last {
+        keep.push((base, end));
+    } else {
+        if first > 0 {
+            keep.push((base, base + first * row_bytes));
+        }
+        if last < rows {
+            keep.push((base + last * row_bytes, end));
+        }
+    }
+    (base, end, keep)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dest_span_keeps_partial_rows() {
+        use super::dest_span;
+        // 1280x720 tiled 32 bpp, whole surface: the last tile row (rows 704..735) is partial.
+        let (s, e, keep) = dest_span(0x1000, 1280, 720, true, 4, (0, 0, 1280, 720));
+        let row = 1280 * 32 * 4;
+        assert_eq!((s, e), (0x1000, 0x1000 + 23 * row));
+        assert_eq!(keep, vec![(0x1000 + 22 * row, 0x1000 + 23 * row)]);
+        // Exactly tile-aligned: nothing to keep.
+        assert!(dest_span(0, 512, 512, true, 4, (0, 0, 512, 512)).2.is_empty());
+        // Part of the width: keep everything.
+        assert_eq!(dest_span(0, 512, 64, true, 4, (0, 0, 256, 64)).2, vec![(0, 512 * 64 * 4)]);
+        // Linear rows 10..20 of 40.
+        let (_, e, keep) = dest_span(0, 100, 40, false, 4, (0, 10, 100, 10));
+        assert_eq!(e, 100 * 40 * 4);
+        assert_eq!(keep, vec![(0, 10 * 400), (20 * 400, 40 * 400)]);
+    }
+
     use super::*;
 
     #[test]

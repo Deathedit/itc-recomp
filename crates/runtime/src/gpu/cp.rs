@@ -100,8 +100,19 @@ pub trait Backend {
     /// A resolve (copy mode); false lets the CPU fallback do it.
     fn resolve(&mut self, regs: &[u32]) -> bool;
     /// Waits until the GPU work so far is done and its memory writes are
-    /// visible (before fences the CPU can see, and swaps).
+    /// visible (swaps, and fences when `write_memory` can't order them).
     fn flush(&mut self);
+    /// Submits the work recorded so far without waiting for it.
+    fn kick(&mut self) {
+        self.flush();
+    }
+    /// Writes host-order bytes (the GPU endian swap already applied) to guest
+    /// physical memory once the GPU work before is done, without making the
+    /// CPU wait (a D3D fence). False: not supported, the caller must `flush`
+    /// and store on the CPU.
+    fn write_memory(&mut self, _physical: u32, _bytes: &[u8]) -> bool {
+        false
+    }
     /// Called at each XE_SWAP after `flush` (per-frame summaries).
     fn end_frame(&mut self, _frame: u64) {}
     /// Totals for the logs.
@@ -142,6 +153,8 @@ pub struct Cp {
     unknown_logged: [bool; 128],
     /// WAIT_REG_MEM gives up after this long (tests); None waits forever.
     pub wait_limit: Option<Duration>,
+    /// Fence writes recorded into the GPU's command stream.
+    pub gpu_fences: u64,
 }
 
 impl Default for Cp {
@@ -205,6 +218,7 @@ impl Cp {
             edram_color: None,
             unknown_logged: [false; 128],
             wait_limit: None,
+            gpu_fences: 0,
         }
     }
 
@@ -213,9 +227,39 @@ impl Cp {
         tiling::gpu_load(g, e)
     }
 
-    fn store_mem(a: u32, v: u32) {
-        let (g, e) = mem_addr(a);
-        tiling::gpu_store(g, e, v);
+    /// Stores dwords (one endian mode, from `a`'s low bits) once the GPU
+    /// work before them is done: recorded into the GPU's command stream when
+    /// the renderer can, otherwise after a flush, on the CPU.
+    fn fence_store(&mut self, a: u32, values: &[u32]) {
+        let e = a & 3;
+        let p = physical(a & !3);
+        if let Some(b) = self.backend.as_mut() {
+            let bytes: Vec<u8> = values.iter().flat_map(|&v| tiling::gpu_swap(v, e).to_le_bytes()).collect();
+            if b.write_memory(p, &bytes) {
+                self.gpu_fences += 1;
+                return;
+            }
+            b.flush();
+        }
+        for (i, &v) in values.iter().enumerate() {
+            tiling::gpu_store(physical_to_guest(p + i as u32 * 4), e, v);
+        }
+    }
+
+    /// The ring read pointer's write-back (physical address, 0 = none):
+    /// ordered after the GPU work like a fence.
+    pub fn write_rptr_writeback(&mut self, wb: u32, read: u32) {
+        if wb != 0 {
+            self.fence_store((wb & !3) | 2, &[read]);
+        }
+    }
+
+    /// Submits recorded GPU work without waiting (the CP is idle or about
+    /// to wait for memory the GPU may write).
+    pub fn kick(&mut self) {
+        if let Some(b) = self.backend.as_mut() {
+            b.kick();
+        }
     }
 
     pub fn write_register(&mut self, host: &mut dyn Host, index: u32, mut value: u32) {
@@ -325,10 +369,16 @@ impl Cp {
                 r.skip(count - 5);
                 let start = Instant::now();
                 let mut reported = false;
+                let mut kicked = false;
                 loop {
                     let v = if info & 0x10 != 0 { Self::load_mem(poll) } else { self.regs[poll as usize % REGISTER_COUNT] };
                     if compare(info, v & mask, reference) {
                         break;
+                    }
+                    if !kicked {
+                        // The value may be a fence in work not yet submitted.
+                        kicked = true;
+                        self.kick();
                     }
                     let waited = start.elapsed();
                     if !reported && waited > Duration::from_secs(2) {
@@ -360,25 +410,24 @@ impl Cp {
             op::REG_TO_MEM => {
                 let (index, addr) = (r.read(), r.read());
                 r.skip(count - 2);
-                self.sync();
-                Self::store_mem(addr, self.regs[index as usize % REGISTER_COUNT]);
+                let v = self.regs[index as usize % REGISTER_COUNT];
+                self.fence_store(addr, &[v]);
             }
             op::MEM_WRITE => {
-                self.sync();
                 let addr = r.read();
-                for i in 1..count {
-                    let v = r.read();
-                    Self::store_mem(addr + (i - 1) * 4, v);
-                }
+                let values: Vec<u32> = (1..count).map(|_| r.read()).collect();
+                self.fence_store(addr, &values);
             }
             op::COND_WRITE => {
                 let (info, poll, reference, mask, waddr, data) = (r.read(), r.read(), r.read(), r.read(), r.read(), r.read());
                 r.skip(count - 6);
+                if info & 0x10 != 0 {
+                    self.sync(); // the polled memory may be a GPU fence
+                }
                 let v = if info & 0x10 != 0 { Self::load_mem(poll) } else { self.regs[poll as usize % REGISTER_COUNT] };
                 if compare(info, v & mask, reference) {
-                    self.sync();
                     if info & 0x100 != 0 {
-                        Self::store_mem(waddr, data);
+                        self.fence_store(waddr, &[data]);
                     } else {
                         self.write_register(host, waddr, data);
                     }
@@ -393,10 +442,9 @@ impl Cp {
                 // A fence: the value (or the frame counter) once the work before is done.
                 let (initiator, addr, value) = (r.read(), r.read(), r.read());
                 r.skip(count - 3);
-                self.sync();
                 self.write_register(host, reg::VGT_EVENT_INITIATOR, initiator & 0x3F);
                 let v = if initiator >> 31 & 1 != 0 { (self.frames + host.vblanks()) as u32 } else { value };
-                Self::store_mem(addr, v);
+                self.fence_store(addr, &[v]);
             }
             op::EVENT_WRITE_EXT => {
                 // Screen extents (8 in 16): the whole 8192x8192 range, z 0..1.

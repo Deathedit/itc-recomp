@@ -73,6 +73,7 @@ impl Gpu {
             if supported.geometry_shader != vk::TRUE {
                 tracing::warn!("[vk] no geometry shaders: rectangle lists will draw wrong");
             }
+            let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
             let priorities = [1.0f32];
             let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
@@ -83,6 +84,7 @@ impl Gpu {
                         .queue_create_infos(&queues)
                         .enabled_extension_names(&dev_exts)
                         .enabled_features(&features)
+                        .push_next(&mut f12)
                         .push_next(&mut f13),
                     None,
                 )
@@ -143,6 +145,23 @@ impl Gpu {
             d.bind_buffer_memory(buffer, memory, 0)?;
             let ptr = d.map_memory(memory, 0, size, vk::MemoryMapFlags::empty())? as *mut u8;
             Ok((buffer, memory, ptr))
+        }
+    }
+
+    /// A device-local buffer.
+    pub fn device_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory)> {
+        unsafe {
+            let d = &self.device;
+            let buffer = d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None)?;
+            let req = d.get_buffer_memory_requirements(buffer);
+            let memory = d.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::empty())?),
+                None,
+            )?;
+            d.bind_buffer_memory(buffer, memory, 0)?;
+            Ok((buffer, memory))
         }
     }
 

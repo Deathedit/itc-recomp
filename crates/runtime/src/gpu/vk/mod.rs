@@ -5,9 +5,13 @@
 //! resolves read the image back and the CPU converts, tiles and stores it in
 //! guest memory, where XE_SWAP's untile and the texture cache find it.
 //!
-//! Work is recorded into one command buffer and submitted (and waited for)
-//! at `flush`: before every fence the CPU can see and at swaps. After a
-//! flush the GPU is idle, so the upload ring and descriptor pool restart.
+//! Work is recorded into a command buffer per batch and submitted without
+//! waiting (`kick`, after each stretch of the ring); each batch signals a
+//! timeline semaphore value, and its command buffer, descriptor pools and
+//! upload ring space are recycled once the GPU has passed it. D3D fences are
+//! written by the GPU itself (`vkCmdUpdateBuffer` into the imported guest
+//! memory). The CPU waits only for what it reads back: XE_SWAP's front
+//! buffer, a texture over a resolve still in flight, CPU-converted resolves.
 
 mod device;
 pub mod host_shaders;
@@ -22,12 +26,13 @@ use super::texture::{self, HostFormat, TextureFetch};
 use anyhow::{Context, Result, anyhow};
 use ash::vk;
 use device::Gpu;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-const RING_SIZE: u64 = 64 << 20;
+const RING_SIZE: u64 = 256 << 20;
 const READBACK_SIZE: u64 = 64 << 20;
-const MAX_SETS: u32 = 2048;
+/// Sets per descriptor pool (pools are recycled per batch).
+const POOL_SETS: u32 = 256;
 const TEX_BINDINGS: u32 = 96;
 
 /// A render target key: EDRAM base, pitch, format (colour format, or
@@ -129,34 +134,57 @@ struct Stats {
     textures_uploaded: u64,
     resolves: u64,
     submits: u64,
-    /// Microseconds in draws, texture checks/uploads, submits (waits), resolves.
+    /// CPU waits for the GPU (and the microseconds they took).
+    waits: u64,
+    us_wait: u64,
+    /// GPU-written fences.
+    fences: u64,
+    /// Microseconds in draws, texture checks/uploads, submits, resolves.
     us_draw: u64,
     us_texture: u64,
     us_submit: u64,
     us_resolve: u64,
+    /// Of us_texture: hashing guest memory, untiling/converting.
+    us_hash: u64,
+    us_untile: u64,
     /// Submits forced by a texture read of a pending resolve's output.
     texture_waits: u64,
     /// Textures hashed (checked against guest memory).
     textures_hashed: u64,
 }
 
-/// Linear allocator in a persistently mapped host-visible buffer.
+/// A circular allocator in a persistently mapped host-visible buffer: the
+/// bytes in use run from `tail` (the oldest batch still on the GPU) to
+/// `head`, wrapping; `head == tail` is empty.
 struct Ring {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     ptr: *mut u8,
     size: u64,
     head: u64,
+    tail: u64,
 }
 
 impl Ring {
-    fn alloc(&mut self, size: u64, align: u64) -> Option<u64> {
+    fn place(&self, size: u64, align: u64) -> Option<u64> {
         let start = self.head.next_multiple_of(align);
-        if start + size > self.size {
-            return None;
+        if self.head >= self.tail {
+            if start + size <= self.size {
+                return Some(start);
+            }
+            // Wrap: strictly below the tail, so head never meets it.
+            (size < self.tail).then_some(0)
+        } else {
+            (start + size < self.tail).then_some(start)
         }
+    }
+    fn alloc(&mut self, size: u64, align: u64) -> Option<u64> {
+        let start = self.place(size, align)?;
         self.head = start + size;
         Some(start)
+    }
+    fn fits(&self, size: u64) -> bool {
+        self.place(size, 256).is_some()
     }
     fn write(&mut self, offset: u64, data: &[u8]) {
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(offset as usize), data.len()) };
@@ -169,7 +197,20 @@ struct ResolveCompute {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     module: vk::ShaderModule,
-    pool: vk::DescriptorPool,
+    /// A device-local copy of guest physical memory (same offsets) that
+    /// resolves write; the span is then copied to the imported memory in
+    /// bulk (shader writes straight to host memory over PCIe were ~170 ms
+    /// per race frame).
+    shadow: vk::Buffer,
+    shadow_memory: vk::DeviceMemory,
+}
+
+/// A submitted batch: what it holds until the GPU passes `value`.
+struct Batch {
+    value: u64,
+    cmd: vk::CommandBuffer,
+    pools: Vec<vk::DescriptorPool>,
+    ring_end: u64,
 }
 
 /// `host_shaders` RESOLVE_CS `Params` (std140).
@@ -193,23 +234,37 @@ struct ResolveParams {
 pub struct Renderer {
     gpu: Gpu,
     resolve_cs: Option<ResolveCompute>,
-    /// Guest ranges compute resolves write in the current batch.
-    pending: Vec<(u32, u32)>,
+    /// Guest ranges compute resolves write, with the batch (timeline value)
+    /// that writes them; dropped once the GPU has passed it.
+    pending: Vec<(u32, u32, u64)>,
     /// Guest physical memory as a buffer (imported, or a host-visible mirror).
     physical: vk::Buffer,
     physical_memory: vk::DeviceMemory,
     imported: bool,
     mirror: *mut u8,
     cmd_pool: vk::CommandPool,
+    /// The batch being recorded (valid while `recording`).
     cmd: vk::CommandBuffer,
-    fence: vk::Fence,
+    free_cmds: Vec<vk::CommandBuffer>,
+    /// Batch n signals n; `submitted` is the newest submitted value.
+    timeline: vk::Semaphore,
+    submitted: u64,
+    in_flight: VecDeque<Batch>,
     recording: bool,
+    /// Something was recorded since the last full barrier.
+    dirty: bool,
     ring: Ring,
     readback: Ring,
     ubo_align: u64,
     static_pool: vk::DescriptorPool,
-    pool: vk::DescriptorPool,
-    sets_used: u32,
+    /// Descriptor pools of the current batch (the last one is allocated
+    /// from) and pools free for reuse.
+    batch_pools: Vec<vk::DescriptorPool>,
+    free_pools: Vec<vk::DescriptorPool>,
+    /// Set 1 contents already written in this batch.
+    set1_cache: HashMap<Vec<(vk::ImageView, vk::Sampler)>, vk::DescriptorSet>,
+    /// The last uniform blocks uploaded in this batch (bytes, ring offset).
+    last_blocks: [(Vec<u8>, u32); 4],
     set0_layout: vk::DescriptorSetLayout,
     set1_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
@@ -228,13 +283,15 @@ pub struct Renderer {
     dummy: [(vk::Image, vk::DeviceMemory, vk::ImageView); 3],
     dummy_sampler: vk::Sampler,
     dummies_ready: bool,
-    last_set1: Option<(Vec<(vk::ImageView, vk::Sampler)>, vk::DescriptorSet)>,
     readbacks: Vec<Readback>,
     /// Resolve destinations by guest physical address: (end, frame).
     /// Resolve destinations this frame: (start, end, generation). Textures
     /// overlapping one newer than their last check are checked again.
     resolved: Vec<(u32, u32, u64)>,
     resolve_gen: u64,
+    /// Guest ranges whose shadow copy matches guest memory (resolved this
+    /// frame).
+    shadow_valid: Vec<(u32, u32)>,
     frame: u64,
     stats: Stats,
     frame_stats: Stats,
@@ -399,16 +456,16 @@ impl Renderer {
                 &vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
                 None,
             )?;
-            let cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(cmd_pool).command_buffer_count(1))?[0];
-            let fence = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let mut type_info = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+            let timeline = d.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut type_info), None)?;
             let (rb, rm, rp) = gpu.host_buffer(
                 RING_SIZE,
                 vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::STORAGE_BUFFER,
                 false,
             )?;
-            let ring = Ring { buffer: rb, memory: rm, ptr: rp, size: RING_SIZE, head: 0 };
+            let ring = Ring { buffer: rb, memory: rm, ptr: rp, size: RING_SIZE, head: 0, tail: 0 };
             let (bb, bm, bp) = gpu.host_buffer(READBACK_SIZE, vk::BufferUsageFlags::TRANSFER_DST, true)?;
-            let readback = Ring { buffer: bb, memory: bm, ptr: bp, size: READBACK_SIZE, head: 0 };
+            let readback = Ring { buffer: bb, memory: bm, ptr: bp, size: READBACK_SIZE, head: 0, tail: 0 };
             let ubo_align = gpu.limits.min_uniform_buffer_offset_alignment.max(256);
 
             // Set 0: physical memory + four dynamic uniform buffers. Set 1: textures.
@@ -465,8 +522,6 @@ impl Renderer {
                 );
             }
             d.update_descriptor_sets(&writes, &[]);
-            let pool_sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: MAX_SETS * TEX_BINDINGS }];
-            let pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(MAX_SETS).pool_sizes(&pool_sizes), None)?;
 
             let gs = gpu.shader_module(&spirv::rect_list_geometry_shader())?;
             let test_modules = if std::env::var("ITC_TEST_SHADERS").is_ok_and(|v| v != "0") {
@@ -510,13 +565,11 @@ impl Renderer {
                 let pipeline = d
                     .create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None)
                     .map_err(|(_, e)| anyhow!("resolve compute pipeline: {e}"))?[0];
-                let sizes = [
-                    vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1024 },
-                    vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: 1024 },
-                    vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 1024 },
-                ];
-                let pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1024).pool_sizes(&sizes), None)?;
-                Some(ResolveCompute { set_layout, layout, pipeline, module, pool })
+                let (shadow, shadow_memory) = gpu.device_buffer(
+                    device::PHYSICAL_SIZE,
+                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                )?;
+                Some(ResolveCompute { set_layout, layout, pipeline, module, shadow, shadow_memory })
             } else {
                 None
             };
@@ -534,15 +587,21 @@ impl Renderer {
                 imported,
                 mirror,
                 cmd_pool,
-                cmd,
-                fence,
+                cmd: vk::CommandBuffer::null(),
+                free_cmds: Vec::new(),
+                timeline,
+                submitted: 0,
+                in_flight: VecDeque::new(),
                 recording: false,
+                dirty: false,
                 ring,
                 readback,
                 ubo_align,
                 static_pool,
-                pool,
-                sets_used: 0,
+                batch_pools: Vec::new(),
+                free_pools: Vec::new(),
+                set1_cache: HashMap::new(),
+                last_blocks: Default::default(),
                 set0_layout,
                 set1_layout,
                 layout,
@@ -560,10 +619,10 @@ impl Renderer {
                 dummy,
                 dummy_sampler,
                 dummies_ready: false,
-                last_set1: None,
                 readbacks: Vec::new(),
                 resolved: Vec::new(),
                 resolve_gen: 0,
+                shadow_valid: Vec::new(),
                 frame: 0,
                 stats: Stats::default(),
                 frame_stats: Stats::default(),
@@ -583,10 +642,101 @@ impl Renderer {
         }
     }
 
+    /// The newest timeline value the GPU has passed.
+    fn completed(&self) -> u64 {
+        unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }.unwrap_or(0)
+    }
+
+    /// Waits until the GPU has passed `value` (submitted already).
+    fn wait_value(&mut self, value: u64) -> Result<()> {
+        if value == 0 || self.completed() >= value {
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        let sems = [self.timeline];
+        let values = [value];
+        unsafe { self.gpu.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&values), u64::MAX)? };
+        let us = t0.elapsed().as_micros() as u64;
+        self.stats.waits += 1;
+        self.frame_stats.waits += 1;
+        self.stats.us_wait += us;
+        self.frame_stats.us_wait += us;
+        Ok(())
+    }
+
+    /// Recycles what the batches the GPU has finished held.
+    fn reclaim(&mut self) {
+        let done = self.completed();
+        while self.in_flight.front().is_some_and(|b| b.value <= done) {
+            let b = self.in_flight.pop_front().unwrap();
+            self.free_cmds.push(b.cmd);
+            for p in b.pools {
+                unsafe { self.gpu.device.reset_descriptor_pool(p, vk::DescriptorPoolResetFlags::empty()).ok() };
+                self.free_pools.push(p);
+            }
+            self.ring.tail = b.ring_end;
+        }
+        self.pending.retain(|p| p.2 > done);
+    }
+
+    /// Room for `need` bytes in the upload ring: waits for old batches, or
+    /// (true) submits the current one when it alone fills the ring.
+    fn ensure_ring(&mut self, need: u64) -> Result<bool> {
+        loop {
+            if self.ring.fits(need) {
+                return Ok(false);
+            }
+            if let Some(v) = self.in_flight.front().map(|b| b.value) {
+                self.wait_value(v)?;
+                self.reclaim();
+            } else if self.recording {
+                self.submit(true)?;
+                return Ok(true);
+            } else {
+                return Err(anyhow!("{need} bytes don't fit the upload ring"));
+            }
+        }
+    }
+
+    fn new_pool(&mut self) -> Result<vk::DescriptorPool> {
+        if let Some(p) = self.free_pools.pop() {
+            return Ok(p);
+        }
+        let sizes = [
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: POOL_SETS * TEX_BINDINGS },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: POOL_SETS },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: POOL_SETS },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: POOL_SETS },
+        ];
+        Ok(unsafe { self.gpu.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(POOL_SETS).pool_sizes(&sizes), None)? })
+    }
+
+    /// A descriptor set from the current batch's pools.
+    fn alloc_set(&mut self, layout: vk::DescriptorSetLayout) -> Result<vk::DescriptorSet> {
+        let layouts = [layout];
+        if let Some(&p) = self.batch_pools.last() {
+            if let Ok(s) = unsafe { self.gpu.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(p).set_layouts(&layouts)) } {
+                return Ok(s[0]);
+            }
+        }
+        let p = self.new_pool()?;
+        self.batch_pools.push(p);
+        Ok(unsafe { self.gpu.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(p).set_layouts(&layouts))? }[0])
+    }
+
     fn begin(&mut self) -> Result<()> {
         if self.recording {
             return Ok(());
         }
+        self.reclaim();
+        self.cmd = match self.free_cmds.pop() {
+            Some(c) => c,
+            None => unsafe {
+                self.gpu
+                    .device
+                    .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.cmd_pool).command_buffer_count(1))?[0]
+            },
+        };
         unsafe {
             self.gpu.device.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
             self.gpu
@@ -594,6 +744,7 @@ impl Renderer {
                 .begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
         }
         self.recording = true;
+        self.dirty = true;
         if !self.dummies_ready {
             self.dummies_ready = true;
             for (img, _, _) in self.dummy {
@@ -609,8 +760,13 @@ impl Renderer {
         Ok(())
     }
 
-    /// Everything before against everything after (coarse but simple).
-    fn barrier(&self) {
+    /// Everything before against everything after (coarse but simple);
+    /// skipped when nothing was recorded since the last one.
+    fn barrier(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
         let mb = [vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
@@ -627,7 +783,37 @@ impl Renderer {
         };
     }
 
-    fn to_general(&self, image: vk::Image, aspect: vk::ImageAspectFlags, layers: u32) {
+    /// Records a write of guest physical memory after all work so far (a
+    /// D3D fence), made visible to the host and to later commands.
+    fn record_memory_write(&mut self, physical: u32, bytes: &[u8]) -> Result<()> {
+        self.begin()?;
+        self.end_pass();
+        self.barrier();
+        let offset = (physical & 0x1FFF_FFFC) as u64;
+        for (i, chunk) in bytes.chunks(65536).enumerate() {
+            unsafe { self.gpu.device.cmd_update_buffer(self.cmd, self.physical, offset + i as u64 * 65536, chunk) };
+        }
+        let mb = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+        unsafe {
+            self.gpu.device.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &mb,
+                &[],
+                &[],
+            )
+        };
+        self.stats.fences += 1;
+        self.frame_stats.fences += 1;
+        Ok(())
+    }
+
+    fn to_general(&mut self, image: vk::Image, aspect: vk::ImageAspectFlags, layers: u32) {
+        self.dirty = true;
         let b = [vk::ImageMemoryBarrier::default()
             .image(image)
             .old_layout(vk::ImageLayout::UNDEFINED)
@@ -653,39 +839,48 @@ impl Renderer {
     fn end_pass(&mut self) {
         if self.pass.take().is_some() {
             unsafe { self.gpu.device.cmd_end_rendering(self.cmd) };
+            self.dirty = true;
             self.barrier();
         }
     }
 
-    /// Submits and waits; then the CPU half of the resolves.
-    fn submit(&mut self) -> Result<()> {
+    /// Submits the current batch; with `wait` (or CPU resolves to finish)
+    /// waits until the GPU has done everything submitted.
+    fn submit(&mut self, wait: bool) -> Result<()> {
         if !self.recording {
+            if wait {
+                self.wait_value(self.submitted)?;
+                self.reclaim();
+            }
             return Ok(());
         }
         self.end_pass();
         let t0 = std::time::Instant::now();
+        let value = self.submitted + 1;
         unsafe {
             let d = &self.gpu.device;
             d.end_command_buffer(self.cmd)?;
             let cmds = [self.cmd];
-            d.queue_submit(self.gpu.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence)?;
-            d.wait_for_fences(&[self.fence], true, u64::MAX)?;
-            d.reset_fences(&[self.fence])?;
-            d.reset_descriptor_pool(self.pool, vk::DescriptorPoolResetFlags::empty())?;
-            if let Some(c) = &self.resolve_cs {
-                d.reset_descriptor_pool(c.pool, vk::DescriptorPoolResetFlags::empty())?;
-            }
+            let sems = [self.timeline];
+            let values = [value];
+            let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+            let info = vk::SubmitInfo::default().command_buffers(&cmds).signal_semaphores(&sems).push_next(&mut timeline_info);
+            d.queue_submit(self.gpu.queue, &[info], vk::Fence::null())?;
         }
-        self.pending.clear();
+        self.submitted = value;
+        self.in_flight.push_back(Batch { value, cmd: self.cmd, pools: std::mem::take(&mut self.batch_pools), ring_end: self.ring.head });
         self.recording = false;
+        self.set1_cache.clear();
+        self.last_blocks = Default::default();
         self.stats.submits += 1;
         self.frame_stats.submits += 1;
         let us = t0.elapsed().as_micros() as u64;
         self.stats.us_submit += us;
         self.frame_stats.us_submit += us;
-        self.ring.head = 0;
-        self.sets_used = 0;
-        self.last_set1 = None;
+        if wait || !self.readbacks.is_empty() {
+            self.wait_value(value)?;
+        }
+        self.reclaim();
         for rb in std::mem::take(&mut self.readbacks) {
             let bpp = format_bytes(rb.format) as usize;
             let base = unsafe { self.readback.ptr.add(rb.offset as usize) };
@@ -913,10 +1108,25 @@ impl Renderer {
         Ok(s)
     }
 
-    /// A pending (not yet written back) resolve overlaps [a, b).
-    fn pending_resolve_overlaps(&self, a: u32, b: u32) -> bool {
-        self.pending.iter().any(|&(s, e)| s < b && a < e)
-            || self.readbacks.iter().any(|r| {
+    /// Waits for resolves still on the GPU (or still to be converted on the
+    /// CPU) that write [a, b): the CPU is about to read that memory.
+    fn wait_resolves(&mut self, a: u32, b: u32) -> Result<()> {
+        let value = self.pending.iter().filter(|&&(s, e, _)| s < b && a < e).map(|p| p.2).max();
+        if value.is_none() && !self.readback_overlaps(a, b) {
+            return Ok(());
+        }
+        self.frame_stats.texture_waits += 1;
+        let value = value.unwrap_or(0);
+        if value > self.submitted || self.readback_overlaps(a, b) {
+            self.submit(false)?;
+        }
+        self.wait_value(value)?;
+        self.reclaim();
+        Ok(())
+    }
+
+    fn readback_overlaps(&self, a: u32, b: u32) -> bool {
+        self.readbacks.iter().any(|r| {
             let s = r.resolve.dest_base & 0x1FFF_FFFF;
             let bpp = resolve::dest_bpp(r.resolve.dest.format).unwrap_or(4);
             let e = s + r.resolve.dest_pitch.max(1) * r.resolve.dest_height.max(1) * bpp;
@@ -949,18 +1159,19 @@ impl Renderer {
             Some(tex) => tex.checked_frame != frame || resolved_since(tex.checked_gen),
         };
         if needs_check {
-            if self.pending_resolve_overlaps(range.0, range.1) {
-                self.frame_stats.texture_waits += 1;
-                self.submit()?;
-            }
+            self.wait_resolves(range.0, range.1)?;
             self.frame_stats.textures_hashed += 1;
             let guest = crate::memory::physical_to_guest(range.0);
             // Hash the guest bytes in place (unswapped): copies only on a change.
+            let th = std::time::Instant::now();
             let hash = texture::hash_bytes(unsafe { crate::memory::slice(guest, size as usize) });
+            self.frame_stats.us_hash += th.elapsed().as_micros() as u64;
             let stale = self.textures.get(&key).is_none_or(|tex| tex.hash != hash);
             if stale {
+                let tu = std::time::Instant::now();
                 let src = texture::read_swapped(guest, size, t.endian);
                 let data = texture::untile_convert(&src, &t, &info, t.width, t.height);
+                self.frame_stats.us_untile += tu.elapsed().as_micros() as u64;
                 self.upload_texture(key, &t, info.host, &data, hash, range)?;
             }
             if let Some(tex) = self.textures.get_mut(&key) {
@@ -999,18 +1210,9 @@ impl Renderer {
     }
 
     fn upload_texture(&mut self, key: TexKey, t: &TextureFetch, host: HostFormat, data: &[u8], hash: u64, range: (u32, u32)) -> Result<()> {
+        self.ensure_ring(data.len() as u64 + 256)?;
         self.begin()?;
-        let offset = match self.ring.alloc(data.len() as u64, 16) {
-            Some(o) => o,
-            None => {
-                self.submit()?;
-                self.begin()?;
-                match self.ring.alloc(data.len() as u64, 16) {
-                    Some(o) => o,
-                    None => return Err(anyhow!("texture of {} bytes doesn't fit the upload ring", data.len())),
-                }
-            }
-        };
+        let offset = self.ring.alloc(data.len() as u64, 16).ok_or_else(|| anyhow!("texture of {} bytes doesn't fit the upload ring", data.len()))?;
         self.ring.write(offset, data);
         self.end_pass();
         if !self.textures.contains_key(&key) {
@@ -1050,20 +1252,10 @@ impl Renderer {
         for &(b, v, s) in bindings {
             list[b as usize] = (v, s);
         }
-        if let Some((l, set)) = &self.last_set1 {
-            if *l == list {
-                return Ok(*set);
-            }
+        if let Some(set) = self.set1_cache.get(&list) {
+            return Ok(*set);
         }
-        if self.sets_used >= MAX_SETS {
-            return Err(anyhow!("descriptor pool full"));
-        }
-        let set = unsafe {
-            self.gpu
-                .device
-                .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.set1_layout]))?[0]
-        };
-        self.sets_used += 1;
+        let set = self.alloc_set(self.set1_layout)?;
         let infos: Vec<[vk::DescriptorImageInfo; 1]> = list
             .iter()
             .map(|&(v, s)| [vk::DescriptorImageInfo { sampler: s, image_view: v, image_layout: vk::ImageLayout::GENERAL }])
@@ -1080,7 +1272,7 @@ impl Renderer {
             })
             .collect();
         unsafe { self.gpu.device.update_descriptor_sets(&writes, &[]) };
-        self.last_set1 = Some((list, set));
+        self.set1_cache.insert(list, set);
         Ok(set)
     }
 
@@ -1223,16 +1415,7 @@ impl Renderer {
                 stride = (s / 4) / max.max(1);
             }
         }
-        let set1 = match self.set1(&tex_bindings) {
-            Ok(s) => s,
-            Err(_) => {
-                self.submit()?;
-                self.begin()?;
-                self.set1(&tex_bindings)?
-            }
-        };
-
-        // Texture uploads may have submitted (a pending resolve was read).
+        // Texture checks may have submitted (a pending resolve was read).
         self.begin()?;
 
         // Pipeline.
@@ -1289,16 +1472,23 @@ impl Renderer {
         ];
         let index_bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
         let need = 4 * self.ubo_align + 8192 + 1024 + index_bytes.len() as u64 + 64;
-        if self.ring.head + need > self.ring.size {
-            self.submit()?;
-            self.begin()?;
+        if self.ensure_ring(need)? {
             return self.try_draw(regs, shaders, packet);
         }
+        self.begin()?;
+        // Set 1 after the last possible submit (its pool belongs to the batch).
+        let set1 = self.set1(&tex_bindings)?;
         let mut offsets = [0u32; 4];
-        for (i, b) in blocks.iter().enumerate() {
+        for (i, b) in blocks.into_iter().enumerate() {
+            // The same constants as the previous draw in this batch: reuse them.
+            if self.last_blocks[i].0 == b {
+                offsets[i] = self.last_blocks[i].1;
+                continue;
+            }
             let o = self.ring.alloc(b.len() as u64, self.ubo_align).unwrap();
-            self.ring.write(o, b);
+            self.ring.write(o, &b);
             offsets[i] = o as u32;
+            self.last_blocks[i] = (b, o as u32);
         }
         let index_offset = self.ring.alloc(index_bytes.len() as u64, 4).unwrap();
         self.ring.write(index_offset, &index_bytes);
@@ -1421,28 +1611,37 @@ impl Renderer {
                 _pad: [0; 2],
             };
             let bytes = unsafe { std::slice::from_raw_parts(&params as *const _ as *const u8, std::mem::size_of::<ResolveParams>()) };
-            let off = match self.ring.alloc(bytes.len() as u64, self.ubo_align) {
-                Some(o) => o,
-                None => {
-                    self.submit()?;
-                    self.begin()?;
-                    self.ring.alloc(bytes.len() as u64, self.ubo_align).unwrap()
-                }
-            };
+            self.ensure_ring(bytes.len() as u64 + self.ubo_align)?;
+            self.begin()?;
+            self.end_pass();
+            let off = self.ring.alloc(bytes.len() as u64, self.ubo_align).unwrap();
             self.ring.write(off, bytes);
+            // The destination span in the shadow: what the dispatch won't
+            // overwrite comes from guest memory first (unless a resolve this
+            // frame left it there), then the span goes back whole.
+            let height = if r.dest_height != 0 { r.dest_height } else { y0 as u32 + h };
+            let (start, end, keep) =
+                resolve::dest_span(r.dest_base & 0x1FFF_FFFF, r.dest_pitch, height, !r.dest.linear, 1 << log_bpp, (x0 as u32, y0 as u32, w, h));
+            let end = end.min(device::PHYSICAL_SIZE as u32);
+            let shadow = self.resolve_cs.as_ref().unwrap().shadow;
+            let known = self.shadow_valid.iter().any(|&(s, e)| s <= start && end <= e);
+            let regions: Vec<vk::BufferCopy> = keep
+                .iter()
+                .filter(|_| !known)
+                .filter(|&&(s, e)| e.min(end) > s)
+                .map(|&(s, e)| vk::BufferCopy { src_offset: s as u64, dst_offset: s as u64, size: (e.min(end) - s) as u64 })
+                .collect();
+            if !regions.is_empty() {
+                unsafe { self.gpu.device.cmd_copy_buffer(self.cmd, self.physical, shadow, &regions) };
+                self.dirty = true;
+                self.barrier();
+            }
             let view = self.rts[&src_key].view;
+            let set_layout = self.resolve_cs.as_ref().unwrap().set_layout;
+            let set = self.alloc_set(set_layout)?;
             let c = self.resolve_cs.as_ref().unwrap();
             let d = &self.gpu.device;
-            let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(c.pool).set_layouts(&[c.set_layout])) };
-            let set = match set {
-                Ok(s) => s[0],
-                Err(_) => {
-                    self.submit()?;
-                    self.begin()?;
-                    return self.try_resolve(regs);
-                }
-            };
-            let buf = [vk::DescriptorBufferInfo { buffer: self.physical, offset: 0, range: vk::WHOLE_SIZE }];
+            let buf = [vk::DescriptorBufferInfo { buffer: shadow, offset: 0, range: vk::WHOLE_SIZE }];
             let img = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }];
             let ubo = [vk::DescriptorBufferInfo { buffer: self.ring.buffer, offset: off, range: bytes.len() as u64 }];
             let writes = [
@@ -1456,12 +1655,36 @@ impl Renderer {
                 d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, c.layout, 0, &[set], &[]);
                 d.cmd_dispatch(self.cmd, w.div_ceil(8), h.div_ceil(8), 1);
             }
-            let start = r.dest_base & 0x1FFF_FFFF;
-            let end = start + r.dest_pitch.max(1) * r.dest_height.max(1) * (1 << log_bpp);
-            self.pending.push((start, end));
+            self.dirty = true;
+            self.barrier();
+            unsafe {
+                self.gpu.device.cmd_copy_buffer(
+                    self.cmd,
+                    shadow,
+                    self.physical,
+                    &[vk::BufferCopy { src_offset: start as u64, dst_offset: start as u64, size: (end - start) as u64 }],
+                )
+            };
+            let mb = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+            unsafe {
+                self.gpu.device.cmd_pipeline_barrier(
+                    self.cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &mb,
+                    &[],
+                    &[],
+                )
+            };
+            if !known {
+                self.shadow_valid.push((start, end));
+            }
+            self.pending.push((start, end, self.submitted + 1));
             self.resolve_gen += 1;
             self.resolved.push((start, end, self.resolve_gen));
-            self.barrier();
         } else if copy && w > 0 && h > 0 && sx >= 0 && sy >= 0 {
             let w = w.min(iw.saturating_sub(sx as u32));
             let h = h.min(ih.saturating_sub(sy as u32));
@@ -1470,8 +1693,9 @@ impl Renderer {
             let offset = match self.readback.alloc(size, 16) {
                 Some(o) => o,
                 None => {
-                    self.submit()?;
+                    self.submit(true)?;
                     self.begin()?;
+                    self.end_pass();
                     self.readback.alloc(size, 16).ok_or_else(|| anyhow!("resolve of {size} bytes doesn't fit the readback buffer"))?
                 }
             };
@@ -1558,12 +1782,33 @@ impl Backend for Renderer {
     }
 
     fn flush(&mut self) {
-        if let Err(e) = self.submit() {
+        if let Err(e) = self.submit(true) {
             self.log_once(format!("submit failed: {e:#}"));
             self.recording = false;
             self.readbacks.clear();
-            self.ring.head = 0;
             self.readback.head = 0;
+        }
+    }
+
+    fn kick(&mut self) {
+        if let Err(e) = self.submit(false) {
+            self.log_once(format!("submit failed: {e:#}"));
+            self.recording = false;
+            self.readbacks.clear();
+            self.readback.head = 0;
+        }
+    }
+
+    fn write_memory(&mut self, physical: u32, bytes: &[u8]) -> bool {
+        if !self.imported {
+            return false;
+        }
+        match self.record_memory_write(physical, bytes) {
+            Ok(()) => true,
+            Err(e) => {
+                self.log_once(format!("fence write failed: {e:#}"));
+                false
+            }
         }
     }
 
@@ -1571,7 +1816,7 @@ impl Backend for Renderer {
         self.frame = frame;
         let s = std::mem::take(&mut self.frame_stats);
         let line = format!(
-            "frame {frame}: {} drawn, {} skipped (shader {}, other {}), {} no-op, {} resolves, {} pipelines, {} textures uploaded ({} hashed); {} submits ({} for textures); ms: draws {:.1} (textures {:.1}) resolves {:.1} submits {:.1}",
+            "frame {frame}: {} drawn, {} skipped (shader {}, other {}), {} no-op, {} resolves, {} pipelines, {} textures uploaded ({} hashed); {} submits, {} GPU fences, {} waits ({} for textures); ms: draws {:.1} (textures {:.1}: hash {:.1}, untile {:.1}) resolves {:.1} submits {:.1} waits {:.1}",
             s.drawn,
             s.skipped_shader + s.skipped_other,
             s.skipped_shader,
@@ -1582,11 +1827,16 @@ impl Backend for Renderer {
             s.textures_uploaded,
             s.textures_hashed,
             s.submits,
+            s.fences,
+            s.waits,
             s.texture_waits,
             s.us_draw as f64 / 1000.0,
             s.us_texture as f64 / 1000.0,
+            s.us_hash as f64 / 1000.0,
+            s.us_untile as f64 / 1000.0,
             s.us_resolve as f64 / 1000.0,
             s.us_submit as f64 / 1000.0,
+            s.us_wait as f64 / 1000.0,
         );
         if frame <= 5 || frame % 150 == 0 {
             tracing::info!("[vk] {line}");
@@ -1595,6 +1845,7 @@ impl Backend for Renderer {
         }
         // Every texture is checked again next frame anyway.
         self.resolved.clear();
+        self.shadow_valid.clear();
     }
 
     fn summary(&self) -> String {
@@ -1641,7 +1892,8 @@ impl Drop for Renderer {
                 d.destroy_shader_module(c.module, None);
                 d.destroy_pipeline_layout(c.layout, None);
                 d.destroy_descriptor_set_layout(c.set_layout, None);
-                d.destroy_descriptor_pool(c.pool, None);
+                d.destroy_buffer(c.shadow, None);
+                d.free_memory(c.shadow_memory, None);
             }
             for (_, rt) in self.rts.drain() {
                 d.destroy_image_view(rt.view, None);
@@ -1664,7 +1916,12 @@ impl Drop for Renderer {
                 d.destroy_sampler(s, None);
             }
             d.destroy_sampler(self.dummy_sampler, None);
-            d.destroy_descriptor_pool(self.pool, None);
+            for b in self.in_flight.drain(..) {
+                self.batch_pools.extend(b.pools);
+            }
+            for p in self.batch_pools.drain(..).chain(self.free_pools.drain(..)) {
+                d.destroy_descriptor_pool(p, None);
+            }
             d.destroy_descriptor_pool(self.static_pool, None);
             d.destroy_pipeline_layout(self.layout, None);
             d.destroy_descriptor_set_layout(self.set0_layout, None);
@@ -1675,7 +1932,7 @@ impl Drop for Renderer {
             }
             d.destroy_buffer(self.physical, None);
             d.free_memory(self.physical_memory, None);
-            d.destroy_fence(self.fence, None);
+            d.destroy_semaphore(self.timeline, None);
             d.destroy_command_pool(self.cmd_pool, None);
         }
     }

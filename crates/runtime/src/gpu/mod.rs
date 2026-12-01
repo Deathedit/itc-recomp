@@ -155,13 +155,12 @@ fn command_processor(ctx: &mut PpcContext) {
         } else {
             let mut host = GuestHost { ctx: &mut *ctx };
             read = cp.execute_ring(&mut host, ring, dwords, read, write);
-            // The GPU has consumed what it read before D3D may reuse it.
-            cp.sync();
             cp.write_register(&mut host, reg::CP_RB_RPTR, read);
-            let wb = RPTR_WRITEBACK.load(Ordering::Acquire);
-            if wb != 0 {
-                unsafe { memory::st32(memory::physical_to_guest(wb), read) };
-            }
+            // The write-back reaches memory once the GPU has done the work
+            // read so far (D3D may then reuse what it referenced); then the
+            // batch is submitted without waiting.
+            cp.write_rptr_writeback(RPTR_WRITEBACK.load(Ordering::Acquire), read);
+            cp.kick();
             DRAWS.store(cp.draws, Ordering::Relaxed);
             PACKETS.store(cp.packets, Ordering::Relaxed);
         }
