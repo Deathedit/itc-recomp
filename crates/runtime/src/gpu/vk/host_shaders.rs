@@ -61,10 +61,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     var w1 = 0u;
     switch p.format {
         case 7u, 54u: { w0 = to_unorm(c.x, 10u) | (to_unorm(c.y, 10u) << 10u) | (to_unorm(c.z, 10u) << 20u) | (to_unorm(c.w, 2u) << 30u); }
-        case 25u: { w0 = pack2x16snorm(c.xy); }
+        case 25u: { w0 = pack2x16unorm(c.xy); }
         case 31u: { w0 = pack2x16float(c.xy); }
         case 36u: { w0 = bitcast<u32>(c.x); }
-        case 26u: { w0 = pack2x16snorm(c.xy); w1 = pack2x16snorm(c.zw); }
+        case 26u: { w0 = pack2x16unorm(c.xy); w1 = pack2x16unorm(c.zw); }
         case 32u: { w0 = pack2x16float(c.xy); w1 = pack2x16float(c.zw); }
         case 37u: { w0 = bitcast<u32>(c.x); w1 = bitcast<u32>(c.y); }
         default: { w0 = to_unorm(c.x, 8u) | (to_unorm(c.y, 8u) << 8u) | (to_unorm(c.z, 8u) << 16u) | (to_unorm(c.w, 8u) << 24u); }

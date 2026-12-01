@@ -88,9 +88,6 @@ fn unorm(v: f32, bits: u32) -> u64 {
     (v.clamp(0.0, 1.0) * max + 0.5) as u64
 }
 
-fn snorm16(v: f32) -> u64 {
-    ((v.clamp(-1.0, 1.0) * 32767.0).round() as i16) as u16 as u64
-}
 
 pub fn f32_to_f16(f: f32) -> u16 {
     let b = f.to_bits();
@@ -172,9 +169,13 @@ pub fn pack(format: u32, rgba: [f32; 4], swap: bool, exp_bias: i32) -> u64 {
         fmt::K_2_10_10_10_FLOAT_EDRAM => {
             f32_to_float10_7e3(r) | f32_to_float10_7e3(g) << 10 | f32_to_float10_7e3(b) << 20 | unorm(a, 2) << 30
         }
-        fmt::K_16_16 => snorm16(r) | snorm16(g) << 16,
+        // Fixed-point 16-bit destinations are unorm, like 8_8_8_8: the race
+        // resolves its 7e3 scene to k_16_16_16_16 with exp bias -3 and
+        // samples it unsigned with vertex colour 8 to undo the bias, and its
+        // motion vectors (0.5 = still) go through k_16_16 the same way.
+        fmt::K_16_16 => unorm(r, 16) | unorm(g, 16) << 16,
         fmt::K_16_16_FLOAT => f32_to_f16(r) as u64 | (f32_to_f16(g) as u64) << 16,
-        fmt::K_16_16_16_16 => snorm16(r) | snorm16(g) << 16 | snorm16(b) << 32 | snorm16(a) << 48,
+        fmt::K_16_16_16_16 => unorm(r, 16) | unorm(g, 16) << 16 | unorm(b, 16) << 32 | unorm(a, 16) << 48,
         fmt::K_16_16_16_16_FLOAT => {
             f32_to_f16(r) as u64 | (f32_to_f16(g) as u64) << 16 | (f32_to_f16(b) as u64) << 32 | (f32_to_f16(a) as u64) << 48
         }
@@ -291,6 +292,9 @@ mod tests {
         assert_eq!(pack(fmt::K_16_16_FLOAT, [1.0, -2.0, 0.0, 0.0], false, 0), 0xC000_3C00);
         assert_eq!(pack(fmt::K_8_8_8_8, [0.25, 0.0, 0.0, 0.0], false, 1), 0x80);
         assert_eq!(f32_to_float10_7e3(1.0), 3 << 7);
+        // 16-bit fixed destinations are unorm (sampled back unsigned), clamped to 0..1.
+        assert_eq!(pack(fmt::K_16_16, [0.5, 2.0, 0.0, 0.0], false, 0), 0xFFFF_8000);
+        assert_eq!(pack(fmt::K_16_16_16_16, [4.0, -1.0, 1.0, 0.0], false, -3), 0x0000_2000_0000_8000);
         for h in [0x3C00u16, 0xC000, 0x3555, 0x0001, 0x7BFF] {
             assert_eq!(f32_to_f16(f16_to_f32(h)), h);
         }

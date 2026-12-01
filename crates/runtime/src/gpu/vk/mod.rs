@@ -13,6 +13,7 @@
 //! memory). The CPU waits only for what it reads back: XE_SWAP's front
 //! buffer, a texture over a resolve still in flight, CPU-converted resolves.
 
+mod debug;
 mod device;
 pub mod host_shaders;
 pub mod spirv;
@@ -369,6 +370,9 @@ pub struct Renderer {
     frame_stats: Stats,
     logged: std::collections::HashSet<String>,
     test_color: Option<[f32; 4]>,
+    /// ITC_DUMP_RESOLVES: the traced frame and where its dumps go.
+    dump: Option<debug::DumpConfig>,
+    trace_seq: u64,
 }
 
 // The raw pointers are mappings owned by the renderer, used on its thread only.
@@ -754,6 +758,8 @@ impl Renderer {
                     let c: Vec<f32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
                     (c.len() == 4).then(|| [c[0], c[1], c[2], c[3]])
                 }),
+                dump: debug::config(),
+                trace_seq: 0,
                 gpu,
             })
         }
@@ -1949,6 +1955,11 @@ impl Renderer {
             d.cmd_set_depth_bias(self.cmd, bias_offset * 16_777_216.0, 0.0, bias_scale / 16.0);
             d.cmd_draw_indexed(self.cmd, indices.len() as u32, 1, 0, 0, 0);
         }
+        if self.tracing() {
+            let uses: Vec<xenos::TextureUse> =
+                ps_info.as_ref().map(|(v, p)| v.info.textures.iter().chain(p.info.textures.iter()).copied().collect()).unwrap_or_default();
+            self.trace_draw(regs, shaders, &pass, &uses, packet.initiator.prim_type, indices.len());
+        }
         self.stats.drawn += 1;
         self.frame_stats.drawn += 1;
         Ok(true)
@@ -2116,6 +2127,10 @@ impl Renderer {
             self.resolve_gen += 1;
             self.resolved.push((start, start + r.dest_pitch.max(1) * r.dest_height.max(1) * bpp, self.resolve_gen));
             self.barrier();
+        }
+        if self.tracing() {
+            let bias = if depth { 0 } else { ColorInfo::decode(regs[regs::COLOR_INFO[r.control.src_select as usize & 3] as usize]).exp_bias };
+            self.trace_resolve(&r, src_key, bias, image, format, (iw, ih));
         }
         // Clears after the copy.
         if r.control.color_clear || r.control.depth_clear {
