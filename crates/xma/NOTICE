@@ -1,0 +1,24 @@
+xma: an XMA audio decoder for Rust.
+
+This crate is a Rust port of parts of FFmpeg's libavcodec, as found in
+Xenia's FFmpeg fork: the WMA Pro decoder in its XMA frame mode
+(wmaprodec.c, AV_CODEC_ID_XMAFRAMES), wma.c (run level decoding),
+wmaprodata.h (Huffman and coefficient tables, converted to src/tables.rs by
+tools/gen_tables.py), mdct_template.c (inverse MDCT), sinewin_tablegen.h
+(sine windows) and get_bits.h / bitstream.c (bit reader, VLC tables).
+
+  Copyright (c) 2007 Baptiste Coudurier, Benjamin Larsson, Ulion
+  Copyright (c) 2008 - 2011 Sascha Sommer, Benjamin Larsson
+  Copyright (c) 2002 Fabrice Bellard and the FFmpeg developers (mdct, fft,
+  wma, get_bits)
+
+FFmpeg is free software; you can redistribute it and/or modify it under the
+terms of the GNU Lesser General Public License as published by the Free
+Software Foundation; either version 2.1 of the License, or (at your option)
+any later version. This port is distributed under the same terms
+(LGPL-2.1-or-later), unlike the rest of the workspace (MIT).
+
+It is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+A PARTICULAR PURPOSE. See the GNU Lesser General Public License
+(https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html) for more details.

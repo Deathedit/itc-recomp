@@ -322,15 +322,17 @@ guest_import! {
 // ---- system UI: closes at once ----
 
 guest_import! {
-    pub fn XamShowDeviceSelectorUI(user: u32, ty: u32, flags: u32, size_lo: u32, size_hi: u32, device_ptr: u32, ov: u32) -> u32 {
-        // The early XDK's argument list is unsure: the device pointer is
-        // the last one before the overlapped that looks like an address.
-        let ptr = if device_ptr >= 0x10000 { device_ptr } else if size_hi >= 0x10000 { size_hi } else { 0 };
-        if ptr != 0 {
-            unsafe { st32(ptr, HDD_DEVICE) };
+    /// (user, content type, content flags, bytes requested (u64, one
+    /// register), device id*, overlapped): the hard drive, chosen at once,
+    /// with XN_SYS_UI around it as the system UI does. (Checked against the
+    /// game's call: r7 and r8 are stack addresses, r9 is left over.)
+    pub fn XamShowDeviceSelectorUI(user: u32, ty: u32, flags: u32, bytes: u64, device_ptr: u32, ov: u32) -> u32 {
+        tracing::info!("[xam] XamShowDeviceSelectorUI(user {user}, type {ty}, flags {flags:#x}, {bytes} bytes, device* {device_ptr:#x}, ov {ov:#x}): the hard drive");
+        broadcast(XN_SYS_UI, 1);
+        if device_ptr != 0 {
+            unsafe { st32(device_ptr, HDD_DEVICE) };
         }
-        tracing::info!("[xam] XamShowDeviceSelectorUI(user {user}, type {ty}, flags {flags:#x}, {size_lo:#x}, {size_hi:#x}, {device_ptr:#x}, ov {ov:#x}): the hard drive");
-        let ov = if ov >= 0x10000 { ov } else if device_ptr >= 0x10000 && size_hi >= 0x10000 { device_ptr } else { 0 };
+        broadcast(XN_SYS_UI, 0);
         complete_overlapped(ov, ERROR_SUCCESS, 0)
     }
 }

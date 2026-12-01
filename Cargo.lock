@@ -620,6 +620,7 @@ dependencies = [
  "windows-sys",
  "xenos",
  "xex",
+ "xma",
 ]
 
 [[package]]
@@ -1117,6 +1118,10 @@ dependencies = [
  "aes",
  "anyhow",
 ]
+
+[[package]]
+name = "xma"
+version = "0.1.0"
 
 [[package]]
 name = "zerocopy"
