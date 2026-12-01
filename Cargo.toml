@@ -19,6 +19,8 @@ aes = "0.8"
 anyhow = "1"
 toml = "0.8"
 serde = { version = "1", features = ["derive"] }
+# Shader translation (crates/xenos): WGSL in, validation, SPIR-V out.
+naga = { version = "=30.0.2", features = ["wgsl-in", "spv-out"] }
 
 # Generated guest code: ~1.4M instructions in shard crates. Opt-level 0 is
 # unusable (a stack slot per temporary in huge functions), so the guest is

@@ -8,3 +8,8 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+naga.workspace = true
+
+[[bin]]
+name = "xenos-dis"
+path = "src/bin/xenos-dis.rs"

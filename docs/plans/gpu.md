@@ -41,3 +41,11 @@ We port the logic to Rust; we don't link or run it.
   (0xA0000000 window, 512 MiB, memfd MAP_SHARED) with VK_EXT_external_memory_host as one buffer (zero
   copy, GPU writes from resolves visible to the CPU). Fallback = a device-local mirror the renderer
   updates for the ranges a draw reads (vertex fetch constants listed in `ShaderInfo`, index buffer).
+
+## Additions from the shader stream (2026-12-01)
+- `ShaderInfo::notes` (per-shader approximations), `translate_wgsl()` (WGSL without compiling).
+- `SystemConstants.flags |= FLAG_TEXTURE_SIGNS (2)`: the shader applies fetch-constant sign modes 2/3
+  itself after the constant's swizzle; the renderer must then apply the swizzle in the image view. Opt-in.
+- WGSL samplers are emitted in set 2 and merged into set 1 combined image samplers by a SPIR-V
+  post-pass; VS location 16 becomes PointSize. The SPIR-V delivered matches the table above.
+- Container microcode has unpatched vfetch fields (format 0); real formats come from IM_LOAD captures.
