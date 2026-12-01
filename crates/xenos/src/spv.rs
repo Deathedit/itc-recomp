@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 
 pub(crate) fn compile(wgsl: &str, stage: Stage) -> Result<Vec<u32>> {
     let module = naga::front::wgsl::parse_str(wgsl).map_err(|e| anyhow!("WGSL parse: {}", e.emit_to_string(wgsl)))?;
-    let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::default())
+    let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32)
         .validate(&module)
         .map_err(|e| anyhow!("naga validation: {}", e.emit_to_string(wgsl)))?;
     let options = naga::back::spv::Options {
@@ -145,13 +145,8 @@ pub(crate) fn post_pass(words: Vec<u32>, stage: Stage) -> Result<Vec<u32>> {
             _ => {}
         }
     }
-    // Every texture has its sampler at the same binding.
-    for (&var, _) in &textures {
-        let b = binding_of.get(&var);
-        if !samplers.iter().any(|s| binding_of.get(s) == b) {
-            bail!("texture binding {b:?} without a sampler");
-        }
-    }
+    // (A texture only queried for its size has no sampler: naga drops
+    // unused globals. It becomes a combined image sampler all the same.)
 
     // Sampled image type and its pointer per image type, declared right
     // after the image type (moving naga's sampled image type there).

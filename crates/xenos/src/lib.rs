@@ -15,6 +15,9 @@ mod spv;
 mod translate;
 pub mod ucode;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stage {
     Vertex,

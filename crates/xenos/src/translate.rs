@@ -1249,7 +1249,7 @@ impl<'a> Gen<'a> {
             let _ = writeln!(w, "@group({SAMPLER_SET}) @binding({b}) var s{n}: sampler;");
         }
         w += "\n";
-        w += HELPERS;
+        w += &helpers(&self.body);
         w += "\n";
 
         // Entry point.
@@ -1405,36 +1405,55 @@ struct SystemConstants {
 /// ALU and fetch helpers. Xenos multiplies (mul, mad, dp, muls*): 0 times
 /// anything is 0, infinity and NaN included. max/min as the hardware
 /// compares (`a >= b ? a : b`, `a < b ? a : b`); saturate sends NaN to 0.
-const HELPERS: &str = r#"const FLT_MAX: f32 = 3.40282346638528859812e+38f;
-
-fn xmul4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
+const HELPERS: &[&str] = &[
+    r#"const FLT_MAX: f32 = 3.40282346638528859812e+38f;
+"#,
+    r#"fn xmul4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
     return select(a * b, vec4<f32>(0.0), (a == vec4<f32>(0.0)) | (b == vec4<f32>(0.0)));
 }
-fn xmul1(a: f32, b: f32) -> f32 {
+"#,
+    r#"fn xmul1(a: f32, b: f32) -> f32 {
     return select(a * b, 0.0, (a == 0.0) | (b == 0.0));
 }
-fn xmax4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> { return select(b, a, a >= b); }
-fn xmin4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> { return select(b, a, a < b); }
-fn xmax1(a: f32, b: f32) -> f32 { return select(b, a, a >= b); }
-fn xmin1(a: f32, b: f32) -> f32 { return select(b, a, a < b); }
-fn sat4(v: vec4<f32>) -> vec4<f32> {
+"#,
+    r#"fn xmax4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> { return select(b, a, a >= b); }
+"#,
+    r#"fn xmin4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> { return select(b, a, a < b); }
+"#,
+    r#"fn xmax1(a: f32, b: f32) -> f32 { return select(b, a, a >= b); }
+"#,
+    r#"fn xmin1(a: f32, b: f32) -> f32 { return select(b, a, a < b); }
+"#,
+    r#"fn sat4(v: vec4<f32>) -> vec4<f32> {
     return select(select(v, vec4<f32>(1.0), v > vec4<f32>(1.0)), vec4<f32>(0.0), !(v > vec4<f32>(0.0)));
 }
-fn sat1(v: f32) -> f32 { return select(select(v, 1.0, v > 1.0), 0.0, !(v > 0.0)); }
-fn b2f4(c: vec4<bool>) -> vec4<f32> { return select(vec4<f32>(0.0), vec4<f32>(1.0), c); }
-fn b2f1(c: bool) -> f32 { return select(0.0, 1.0, c); }
-fn xdp4(a: vec4<f32>, b: vec4<f32>) -> f32 { let p = xmul4(a, b); return p.x + p.y + p.z + p.w; }
-fn xdp3(a: vec4<f32>, b: vec4<f32>) -> f32 { let p = xmul4(a, b); return p.x + p.y + p.z; }
-fn xdp2(a: vec4<f32>, b: vec4<f32>) -> f32 { let p = xmul4(a, b); return p.x + p.y; }
-fn xmax4c(v: vec4<f32>) -> f32 { return xmax1(xmax1(v.x, v.y), xmax1(v.z, v.w)); }
-fn xfinite(x: f32) -> bool { return abs(x) <= FLT_MAX; }
-fn xclampmax(x: f32) -> f32 { return select(x, select(FLT_MAX, -FLT_MAX, x < 0.0), abs(x) > FLT_MAX); }
-fn xflushinf(x: f32) -> f32 { return select(x, 0.0, abs(x) > FLT_MAX); }
-fn xmuls_prev2(a: f32, b: f32, prev: f32) -> f32 {
+"#,
+    r#"fn sat1(v: f32) -> f32 { return select(select(v, 1.0, v > 1.0), 0.0, !(v > 0.0)); }
+"#,
+    r#"fn b2f4(c: vec4<bool>) -> vec4<f32> { return select(vec4<f32>(0.0), vec4<f32>(1.0), c); }
+"#,
+    r#"fn b2f1(c: bool) -> f32 { return select(0.0, 1.0, c); }
+"#,
+    r#"fn xdp4(a: vec4<f32>, b: vec4<f32>) -> f32 { let p = xmul4(a, b); return p.x + p.y + p.z + p.w; }
+"#,
+    r#"fn xdp3(a: vec4<f32>, b: vec4<f32>) -> f32 { let p = xmul4(a, b); return p.x + p.y + p.z; }
+"#,
+    r#"fn xdp2(a: vec4<f32>, b: vec4<f32>) -> f32 { let p = xmul4(a, b); return p.x + p.y; }
+"#,
+    r#"fn xmax4c(v: vec4<f32>) -> f32 { return xmax1(xmax1(v.x, v.y), xmax1(v.z, v.w)); }
+"#,
+    r#"fn xfinite(x: f32) -> bool { return abs(x) <= FLT_MAX; }
+"#,
+    r#"fn xclampmax(x: f32) -> f32 { return select(x, select(FLT_MAX, -FLT_MAX, x < 0.0), abs(x) > FLT_MAX); }
+"#,
+    r#"fn xflushinf(x: f32) -> f32 { return select(x, 0.0, abs(x) > FLT_MAX); }
+"#,
+    r#"fn xmuls_prev2(a: f32, b: f32, prev: f32) -> f32 {
     let bad = prev == -FLT_MAX || !xfinite(prev) || !xfinite(b) || b <= 0.0;
     return select(xmul1(a, prev), -FLT_MAX, bad);
 }
-// cube: operands are r.zzxy and r.yxzz. Result (T, S, 2 * major axis, face).
+"#,
+    r#"// cube: operands are r.zzxy and r.yxzz. Result (T, S, 2 * major axis, face).
 fn xcube(s0: vec4<f32>, s1: vec4<f32>) -> vec4<f32> {
     let x = s0.z;
     let y = s0.w;
@@ -1450,7 +1469,8 @@ fn xcube(s0: vec4<f32>, s1: vec4<f32>) -> vec4<f32> {
     }
     return vec4<f32>(-y, select(-z, z, x < 0.0), 2.0 * x, select(0.0, 1.0, x < 0.0));
 }
-// tfetchCube coordinates (S, T in 1..2, face) to a direction.
+"#,
+    r#"// tfetchCube coordinates (S, T in 1..2, face) to a direction.
 fn cube_dir(c: vec3<f32>) -> vec3<f32> {
     let s = c.x * 2.0 - 3.0;
     let t = c.y * 2.0 - 3.0;
@@ -1464,14 +1484,16 @@ fn cube_dir(c: vec3<f32>) -> vec3<f32> {
         default: { return vec3<f32>(-s, -t, -1.0); }
     }
 }
-// GPU endian swap of a memory word (fetch constant endian field).
+"#,
+    r#"// GPU endian swap of a memory word (fetch constant endian field).
 fn gswap(v: u32, e: u32) -> u32 {
     var x = v;
     if (e == 1u || e == 2u) { x = ((x & 0x00FF00FFu) << 8u) | ((x >> 8u) & 0x00FF00FFu); }
     if (e == 2u || e == 3u) { x = (x << 16u) | (x >> 16u); }
     return x;
 }
-// Texture fetch constant sign modes 2 (2x - 1) and 3 (gamma: the Xenos
+"#,
+    r#"// Texture fetch constant sign modes 2 (2x - 1) and 3 (gamma: the Xenos
 // piecewise-linear degamma), per component after the constant's swizzle,
 // when the renderer sets FLAG_TEXTURE_SIGNS.
 fn tex_signs(v: vec4<f32>, slot: u32) -> vec4<f32> {
@@ -1496,7 +1518,34 @@ fn tex_signs(v: vec4<f32>, slot: u32) -> vec4<f32> {
     }
     return o;
 }
-"#;
+"#,
+];
+
+/// The helpers `code` calls, with what they call.
+fn helpers(code: &str) -> String {
+    fn name(h: &str) -> &str {
+        let decl = h.lines().find_map(|l| l.strip_prefix("fn ").or_else(|| l.strip_prefix("const "))).unwrap_or("");
+        decl.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("")
+    }
+    let uses = |text: &str, n: &str| {
+        text.match_indices(n).any(|(i, _)| {
+            let before = text[..i].chars().last().is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            let after = text[i + n.len()..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            before && after
+        })
+    };
+    let mut used = vec![false; HELPERS.len()];
+    let mut frontier = vec![code.to_string()];
+    while let Some(text) = frontier.pop() {
+        for (i, h) in HELPERS.iter().enumerate() {
+            if !used[i] && uses(&text, name(h)) {
+                used[i] = true;
+                frontier.push(h.to_string());
+            }
+        }
+    }
+    HELPERS.iter().zip(used).filter(|(_, u)| *u).map(|(h, _)| *h).collect::<Vec<_>>().join("")
+}
 
 const ALPHA_TEST: &str = r#"    if (sys.alpha_func != 7u) {
         let aa = oc0.w;
