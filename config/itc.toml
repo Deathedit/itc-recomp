@@ -1,0 +1,16 @@
+# itc-recomp configuration (paths relative to the repository root).
+xex = "game/default.xex"
+out = "generated"
+# Instructions per address-contiguous shard crate, and the size above which
+# a function goes to guest-big (see docs/notes.md, "Recompiler").
+shard_insns = 30000
+big_function_insns = 4000
+
+# Data inside the code pages (never decoded): [{ start, end }].
+invalid_instructions = []
+
+# Function extents overriding .pdata / the analysis: [{ address, size }].
+functions = []
+
+# Jump tables the analysis misses: [{ bctr, targets = [...] }].
+switch_overrides = []

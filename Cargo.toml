@@ -33,3 +33,789 @@ opt-level = 2
 opt-level = 3
 panic = "unwind"
 debug = "line-tables-only"
+# BEGIN itc-recomp guest profiles (generated: one section per guest crate)
+[profile.dev.package.guest-00]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-01]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-02]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-03]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-04]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-05]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-06]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-07]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-08]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-09]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-10]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-11]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-12]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-13]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-14]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-15]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-16]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-17]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-18]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-19]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-20]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-21]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-22]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-23]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-24]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-25]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-26]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-27]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-28]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-29]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-30]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-31]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-32]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-33]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-34]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-35]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-36]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-37]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-38]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-39]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-40]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-41]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-42]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-43]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-44]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-45]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-46]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-big]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.dev.package.guest-index]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-00]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-01]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-02]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-03]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-04]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-05]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-06]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-07]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-08]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-09]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-10]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-11]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-12]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-13]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-14]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-15]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-16]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-17]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-18]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-19]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-20]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-21]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-22]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-23]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-24]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-25]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-26]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-27]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-28]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-29]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-30]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-31]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-32]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-33]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-34]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-35]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-36]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-37]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-38]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-39]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-40]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-41]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-42]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-43]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-44]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-45]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-46]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-big]
+opt-level = 1
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+[profile.release.package.guest-index]
+opt-level = 2
+codegen-units = 4
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+
+# END itc-recomp guest profiles
