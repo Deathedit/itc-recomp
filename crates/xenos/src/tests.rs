@@ -117,6 +117,7 @@ fn ps_opts() -> Options {
     Options {
         interpolator_count: 4,
         ps_param_gen: None,
+        ..Default::default()
     }
 }
 
@@ -542,6 +543,26 @@ fn kills_discard_at_the_end() {
     // A vertex shader ignores kills.
     let t = compiles(&p, Stage::Vertex);
     assert!(!t.info.uses_kill);
+}
+
+#[test]
+fn colour_outputs_get_exp_bias_clamp_and_can_be_dropped() {
+    let mut e = A::new(vop::MAX, sop::RETAIN_PREV);
+    e.export = true;
+    e.vmask = 0xF;
+    let p = alu_prog(&[e]);
+    let t = compiles(&p, Stage::Pixel);
+    assert!(
+        t.wgsl.contains("out.c0 = clamp(oc0 * sys.color_exp_scale[0], sys.color_clamp[0].xxxz, sys.color_clamp[0].yyyw);"),
+        "{}",
+        t.wgsl
+    );
+    // Dropped (no attachment): no output, alpha test kept, info unchanged.
+    let opts = Options { ps_dropped_outputs: 1, ..ps_opts() };
+    let d = translate(&p, Stage::Pixel, &opts).unwrap();
+    assert_eq!(d.info.color_targets, 1);
+    assert!(!d.wgsl.contains("@location(0) c0"), "{}", d.wgsl);
+    assert!(d.wgsl.contains("if (sys.alpha_func != 7u)"), "{}", d.wgsl);
 }
 
 #[test]
@@ -971,6 +992,7 @@ fn param_gen_and_inputs() {
     let opts = Options {
         interpolator_count: 3,
         ps_param_gen: Some(5),
+        ..Default::default()
     };
     let t = translate(&p, Stage::Pixel, &opts).unwrap();
     assert!(t.wgsl.contains("@location(2) i2: vec4<f32>"), "{}", t.wgsl);
@@ -1081,6 +1103,8 @@ fn structured_fuzz_always_valid() {
             } else {
                 None
             },
+            // Random dropped colour outputs.
+            ps_dropped_outputs: (rnd() & 0xF) as u8,
         };
         match translate(&p, stage, &opts) {
             Ok(t) => {

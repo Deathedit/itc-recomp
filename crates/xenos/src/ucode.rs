@@ -318,9 +318,10 @@ impl Fetch {
     pub fn vf_const_select(&self) -> u32 {
         bits32(self.0[0], 25, 2)
     }
-    /// Vertex fetch constant number 0..95.
+    /// Vertex fetch constant number 0..95 (select 3 isn't valid; index 31
+    /// with it is clamped to 95).
     pub fn vf_constant(&self) -> u32 {
-        self.vf_const_index() * 3 + self.vf_const_select()
+        (self.vf_const_index() * 3 + self.vf_const_select()).min(95)
     }
     pub fn vf_src_swizzle(&self) -> u32 {
         bits32(self.0[0], 30, 2)

@@ -138,12 +138,19 @@ pub fn f16_to_f32(h: u16) -> f32 {
 pub fn f32_to_float10_7e3(f: f32) -> u64 {
     let f = f.clamp(0.0, 31.875);
     if f < 0.25 {
-        return (f / 0.25 * 128.0 + 0.5) as u64 & 0x7F;
+        // Denormals; rounding up to 128 gives the smallest normal (0.25).
+        return (f / 0.25 * 128.0 + 0.5) as u64;
     }
     let e = f.log2().floor() as i32;
     let m = ((f / 2f32.powi(e) - 1.0) * 128.0 + 0.5) as u64;
     let (e, m) = if m >= 128 { (e + 1, 0) } else { (e, m) };
     (((e + 3) as u64) << 7 | m).min(0x3FF)
+}
+
+/// The value of a 10-bit 7e3 float.
+pub fn float10_7e3_to_f32(v: u32) -> f32 {
+    let (e, m) = ((v >> 7) & 7, (v & 0x7F) as f32 / 128.0);
+    if e == 0 { m * 0.25 } else { 2f32.powi(e as i32 - 3) * (1.0 + m) }
 }
 
 /// Packs an RGBA colour into a destination texel (component X in the low
@@ -292,6 +299,13 @@ mod tests {
         assert_eq!(pack(fmt::K_16_16_FLOAT, [1.0, -2.0, 0.0, 0.0], false, 0), 0xC000_3C00);
         assert_eq!(pack(fmt::K_8_8_8_8, [0.25, 0.0, 0.0, 0.0], false, 1), 0x80);
         assert_eq!(f32_to_float10_7e3(1.0), 3 << 7);
+        assert_eq!(f32_to_float10_7e3(0.2499), 1 << 7);
+        assert_eq!(f32_to_float10_7e3(100.0), 0x3FF);
+        assert_eq!(f32_to_float10_7e3(-1.0), 0);
+        for v in 0..0x400 {
+            assert_eq!(f32_to_float10_7e3(float10_7e3_to_f32(v)), v as u64);
+        }
+        assert_eq!(float10_7e3_to_f32(0x3FF), 31.875);
         // 16-bit fixed destinations are unorm (sampled back unsigned), clamped to 0..1.
         assert_eq!(pack(fmt::K_16_16, [0.5, 2.0, 0.0, 0.0], false, 0), 0xFFFF_8000);
         assert_eq!(pack(fmt::K_16_16_16_16, [4.0, -1.0, 1.0, 0.0], false, -3), 0x0000_2000_0000_8000);

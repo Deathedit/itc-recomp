@@ -142,6 +142,8 @@ pub struct Cp {
     pub packets: u64,
     pub draws: u64,
     pub draws_this_frame: u64,
+    /// Type-3 packets skipped this frame by bin predication (predicated tiling).
+    predicated_skips: u64,
     pub frames: u64,
     pub resolves: u64,
     pub draws_drawn: u64,
@@ -209,6 +211,7 @@ impl Cp {
             packets: 0,
             draws: 0,
             draws_this_frame: 0,
+            predicated_skips: 0,
             frames: 0,
             resolves: 0,
             draws_drawn: 0,
@@ -347,6 +350,7 @@ impl Cp {
                 let opcode = (packet >> 8) & 0x7F;
                 let count = ((packet >> 16) & 0x3FFF) + 1;
                 if packet & 1 != 0 && self.bin_mask & self.bin_select == 0 {
+                    self.predicated_skips += 1;
                     r.skip(count);
                     return;
                 }
@@ -750,8 +754,14 @@ impl Cp {
             tracing::warn!("[gpu] front buffer format {format} (expected k_8_8_8_8): shown as 32 bpp");
         }
         let argb = tiling::untile_32bpp(physical_to_guest(physical(base)), w, h, pitch, tiled, endian);
-        tracing::debug!("[gpu] frame {}: {w}x{h} at {base:08X}, draws skipped: {}", self.frames, self.draws_this_frame);
+        tracing::debug!(
+            "[gpu] frame {}: {w}x{h} at {base:08X}, draws skipped: {}, predicated packets skipped: {}",
+            self.frames,
+            self.draws_this_frame,
+            self.predicated_skips
+        );
         self.draws_this_frame = 0;
+        self.predicated_skips = 0;
         host.swap(Frame { width: w, height: h, argb });
     }
 }

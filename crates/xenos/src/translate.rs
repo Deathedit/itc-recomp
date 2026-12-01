@@ -1478,7 +1478,8 @@ impl<'a> Gen<'a> {
         }
 
         if pixel {
-            let ct = self.info.color_targets;
+            let ct_written = self.info.color_targets;
+            let ct = ct_written & !self.opts.ps_dropped_outputs;
             let has_out = ct != 0 || self.info.writes_depth;
             if has_out {
                 w += "struct PsOut {\n";
@@ -1503,7 +1504,7 @@ impl<'a> Gen<'a> {
             w += " {\n";
             w += &locals;
             w += &self.body;
-            if ct & 1 != 0 {
+            if ct_written & 1 != 0 {
                 w += ALPHA_TEST;
             }
             w += "    if (killed) { discard; }\n";
@@ -1511,7 +1512,11 @@ impl<'a> Gen<'a> {
                 w += "    var out: PsOut;\n";
                 for i in 0..4 {
                     if ct & (1 << i) != 0 {
-                        let _ = writeln!(w, "    out.c{i} = oc{i};");
+                        // The target's exponent bias and EDRAM format range.
+                        let _ = writeln!(
+                            w,
+                            "    out.c{i} = clamp(oc{i} * sys.color_exp_scale[{i}], sys.color_clamp[{i}].xxxz, sys.color_clamp[{i}].yyyw);"
+                        );
                     }
                 }
                 if self.info.writes_depth {
@@ -1577,6 +1582,8 @@ struct SystemConstants {
     point_size: f32,
     target_size: vec2<f32>,
     pad: vec2<f32>,
+    color_exp_scale: vec4<f32>,
+    color_clamp: array<vec4<f32>, 4>,
 }
 
 @group(0) @binding(0) var<storage, read> mem: array<u32>;

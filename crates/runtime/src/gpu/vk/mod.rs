@@ -384,8 +384,10 @@ fn color_vk_format(f: u32) -> vk::Format {
         K_8_8_8_8 | K_8_8_8_8_GAMMA => vk::Format::R8G8B8A8_UNORM,
         K_2_10_10_10 | K_2_10_10_10_AS_10_10_10_10 => vk::Format::A2B10G10R10_UNORM_PACK32,
         K_2_10_10_10_FLOAT | K_2_10_10_10_FLOAT_AS_16_16_16_16 | K_16_16_16_16_FLOAT => vk::Format::R16G16B16A16_SFLOAT,
-        K_16_16 => vk::Format::R16G16_SNORM,
-        K_16_16_16_16 => vk::Format::R16G16B16A16_SNORM,
+        // 16-bit fixed EDRAM formats hold -32..32: float targets keep the
+        // range (the PS clamps to it) and more than the 16 bits of precision.
+        K_16_16 => vk::Format::R32G32_SFLOAT,
+        K_16_16_16_16 => vk::Format::R32G32B32A32_SFLOAT,
         K_16_16_FLOAT => vk::Format::R16G16_SFLOAT,
         K_32_FLOAT => vk::Format::R32_SFLOAT,
         K_32_32_FLOAT => vk::Format::R32G32_SFLOAT,
@@ -429,6 +431,7 @@ fn host_vk_format(f: HostFormat) -> vk::Format {
 fn format_bytes(f: vk::Format) -> u32 {
     match f {
         vk::Format::R16G16B16A16_SFLOAT | vk::Format::R16G16B16A16_SNORM | vk::Format::R32G32_SFLOAT => 8,
+        vk::Format::R32G32B32A32_SFLOAT => 16,
         _ => 4,
     }
 }
@@ -449,7 +452,25 @@ fn decode_texel(f: vk::Format, b: &[u8]) -> [f32; 4] {
         vk::Format::R16G16_SNORM => [sn(u16s(0)), sn(u16s(2)), 0.0, 1.0],
         vk::Format::R32_SFLOAT => [f32::from_le_bytes(b[..4].try_into().unwrap()), 0.0, 0.0, 1.0],
         vk::Format::R32G32_SFLOAT => [f32::from_le_bytes(b[..4].try_into().unwrap()), f32::from_le_bytes(b[4..8].try_into().unwrap()), 0.0, 1.0],
+        vk::Format::R32G32B32A32_SFLOAT => [0, 4, 8, 12].map(|i| f32::from_le_bytes(b[i..i + 4].try_into().unwrap())),
         _ => [0.0; 4],
+    }
+}
+
+/// A signed 16-bit fixed EDRAM component (-32..32).
+fn fixed16(v: u16) -> f32 {
+    (v as i16 as f32 / 32767.0 * 32.0).max(-32.0)
+}
+
+/// PS output clamp of a colour target's EDRAM format (rgb min, rgb max,
+/// alpha min, alpha max; `xenos::SystemConstants::color_clamp`). Unorm and
+/// half-float formats are clamped by their host format already.
+fn output_clamp(format: u32) -> [f32; 4] {
+    use regs::color_format::*;
+    match format {
+        K_2_10_10_10_FLOAT | K_2_10_10_10_FLOAT_AS_16_16_16_16 => [0.0, 31.875, 0.0, 1.0],
+        K_16_16 | K_16_16_16_16 => [-32.0, 32.0, -32.0, 32.0],
+        _ => [-f32::MAX, f32::MAX, -f32::MAX, f32::MAX],
     }
 }
 
@@ -461,7 +482,17 @@ fn clear_color(format: u32, hi: u32, lo: u32) -> vk::ClearColorValue {
             [(hi & 0x3FF) as f32 / 1023.0, ((hi >> 10) & 0x3FF) as f32 / 1023.0, ((hi >> 20) & 0x3FF) as f32 / 1023.0, (hi >> 30) as f32 / 3.0]
         }
         K_16_16_FLOAT => [resolve::f16_to_f32(hi as u16), resolve::f16_to_f32((hi >> 16) as u16), 0.0, 1.0],
-        K_16_16_16_16_FLOAT | K_2_10_10_10_FLOAT_AS_16_16_16_16 | K_2_10_10_10_FLOAT => [
+        // 32 bpp 7e3: the EDRAM word, red in the low bits.
+        K_2_10_10_10_FLOAT | K_2_10_10_10_FLOAT_AS_16_16_16_16 => [
+            resolve::float10_7e3_to_f32(hi & 0x3FF),
+            resolve::float10_7e3_to_f32((hi >> 10) & 0x3FF),
+            resolve::float10_7e3_to_f32((hi >> 20) & 0x3FF),
+            (hi >> 30) as f32 / 3.0,
+        ],
+        // Signed 16-bit fixed, -32..32.
+        K_16_16 => [fixed16(hi as u16), fixed16((hi >> 16) as u16), 0.0, 1.0],
+        K_16_16_16_16 => [fixed16((hi >> 16) as u16), fixed16(hi as u16), fixed16((lo >> 16) as u16), fixed16(lo as u16)],
+        K_16_16_16_16_FLOAT => [
             resolve::f16_to_f32((hi >> 16) as u16),
             resolve::f16_to_f32(hi as u16),
             resolve::f16_to_f32((lo >> 16) as u16),
@@ -1320,9 +1351,8 @@ impl Renderer {
             }
         };
         let signed = t.signed() && layout.info.host.signed().is_some();
-        if t.signs & 3 == 3 {
-            // Not seen in the title or the attract race.
-            self.log_once(format!("gamma texture (format {}) sampled as linear", t.format));
+        if (0..4).any(|c| (t.signs >> (2 * c)) & 3 == 1) && !signed {
+            self.log_once(format!("texture format {} with signed components {:02x} sampled unsigned", t.format, t.signs));
         }
         let key = TexKey {
             base: t.base,
@@ -1671,7 +1701,7 @@ impl Renderer {
             return Ok(false);
         };
         let textured_test = packet.initiator.prim_type != regs::prim::RECTANGLE_LIST;
-        let (vs_id, ps_id, vs_mod, ps_mod, ps_info) = if let Some([cv, cp, tv, tp]) = self.test_modules {
+        let (vs_id, mut ps_id, vs_mod, mut ps_mod, ps_info) = if let Some([cv, cp, tv, tp]) = self.test_modules {
             if textured_test {
                 (ShaderId::TestTextured, ShaderId::TestTextured, tv, tp, None)
             } else {
@@ -1699,6 +1729,10 @@ impl Renderer {
         let mut colors = [vk::Format::UNDEFINED; 4];
         let mut masks = [0u32; 4];
         let mut blend = [0u32; 4];
+        let (mut exp_scale, mut clamps) = {
+            let d = xenos::SystemConstants::default();
+            (d.color_exp_scale, d.color_clamp)
+        };
         if mode == regs::edram_mode::COLOR_DEPTH {
             for i in 0..4 {
                 let m = (color_mask >> (4 * i)) & 0xF;
@@ -1718,6 +1752,8 @@ impl Renderer {
                     pass.gamma[i] = true;
                 }
                 pass.colors[i] = Some(key);
+                exp_scale[i] = 2f32.powi(ci.exp_bias);
+                clamps[i] = output_clamp(ci.format);
                 masks[i] = m;
                 blend[i] = regs[regs::BLENDCONTROL[i] as usize];
             }
@@ -1733,6 +1769,22 @@ impl Renderer {
             self.stats.noop += 1;
             self.frame_stats.noop += 1;
             return Ok(false);
+        }
+        // Colours the PS writes without an attachment: a variant that doesn't
+        // export them (an unconsumed output is undefined behaviour).
+        if let Some((_, ps_c)) = &ps_info {
+            let bound = (0..4).filter(|&i| pass.colors[i].is_some()).fold(0u8, |m, i| m | 1 << i);
+            let dropped = ps_c.info.color_targets & !bound;
+            if dropped != 0 {
+                let opts = xenos::Options { ps_dropped_outputs: dropped, ..ps_opts };
+                let Some(c) = self.translations.get(&ps_m, opts) else {
+                    self.stats.skipped_shader += 1;
+                    self.frame_stats.skipped_shader += 1;
+                    return Ok(false);
+                };
+                ps_id = ShaderId::Xenos(ps_m.hash, opts);
+                ps_mod = self.shader_module(ps_id, true, &c.spirv)?;
+            }
         }
 
         // Indices.
@@ -1755,6 +1807,8 @@ impl Renderer {
         // Vertex data (mirror path) and textures.
         let mut tex_bindings = Vec::new();
         let mut stride = 0u32;
+        // Sign modes 2 (biased) and 3 (gamma) on any component: the shader applies them.
+        let mut shader_signs = false;
         match &ps_info {
             Some((vs_c, ps_c)) => {
                 for &v in &vs_c.info.vertex_fetch_constants {
@@ -1768,6 +1822,8 @@ impl Renderer {
                         xenos::TextureDim::D3 => (xenos::binding::TEX3D + u.slot as u32, 2),
                         xenos::TextureDim::Cube => (xenos::binding::TEXCUBE + u.slot as u32, 3),
                     };
+                    let signs = (regs[(regs::SHADER_CONSTANT_FETCH_00_0 + u.slot as u32 * 6) as usize] >> 2) & 0xFF;
+                    shader_signs |= (0..4).any(|c| (signs >> (2 * c)) & 2 != 0);
                     if binding < TEX_BINDINGS {
                         let t0 = std::time::Instant::now();
                         let r = self.texture(regs, u.slot as u32, dim)?;
@@ -1808,12 +1864,14 @@ impl Renderer {
         let mut sys = xenos::SystemConstants {
             ndc_scale,
             ndc_offset,
-            flags: 0,
+            flags: if shader_signs { xenos::FLAG_TEXTURE_SIGNS } else { 0 },
             alpha_func: if cc.alpha_test { cc.alpha_func } else { 7 },
             alpha_ref: regs::f(regs, regs::RB_ALPHA_REF),
             point_size: ((regs[regs::PA_SU_POINT_SIZE as usize] & 0xFFFF) as f32 / 8.0).max(1.0),
             target_size: [tw as f32, th as f32],
             _pad: [0.0; 2],
+            color_exp_scale: exp_scale,
+            color_clamp: clamps,
         };
         if self.test_modules.is_some() {
             if textured_test {
