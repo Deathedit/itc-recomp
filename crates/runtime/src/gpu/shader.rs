@@ -109,6 +109,9 @@ impl TranslationCache {
         let r = match xenos::translate(&m.words, m.stage, &opts) {
             Ok(t) => {
                 self.translated += 1;
+                if !t.info.notes.is_empty() {
+                    tracing::info!("[gpu] {:?} shader {:016x}: {}", m.stage, m.hash, t.info.notes.join("; "));
+                }
                 if let Some(dir) = dump_dir() {
                     let tag = if m.stage == xenos::Stage::Pixel { "ps" } else { "vs" };
                     let _ = std::fs::write(dir.join(format!("{tag}_{:016x}.wgsl", m.hash)), &t.wgsl);
