@@ -1,0 +1,31 @@
+[package]
+name = "itc-runtime"
+description = "The host runtime for the recompiled game: kernel, XAM, GPU front end, window."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "itc"
+path = "src/main.rs"
+
+[lib]
+name = "itc_runtime"
+path = "src/lib.rs"
+
+[dependencies]
+abi.workspace = true
+xex.workspace = true
+anyhow.workspace = true
+guest = { package = "guest-stub", path = "../../generated/guest-stub" }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "registry"] }
+sdl3 = "0.17"
+ash = { version = "0.38", features = ["loaded"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_Security"] }
