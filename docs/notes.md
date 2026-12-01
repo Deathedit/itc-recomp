@@ -156,7 +156,7 @@ Build: `cargo run --release -p itc-recomp -- config/itc.toml` once (generated/ i
   runtime captures from IM_LOAD has the real ones; the corpus VS translate with a "vertex format 0" note.
 - Gaps / approximations (also reported per shader in `ShaderInfo::notes`): memexport (eA/eM) ignored;
   VS kill-vertex (oPts.z) and edge flag ignored; interpolators always perspective (no flat/centroid
-  from SQ_INTERPOLATOR_CNTL) and no point-sprite coordinates in param_gen z/w; instruction-forced point
+  from SQ_INTERPOLATOR_CNTL); point-sprite coordinates in param_gen z/w since round 4; instruction-forced point
   filtering emulated by snapping to level-0 texel centres; getCompTexLOD from derivatives (0 in VS,
   cube); getWeights 0 for cube; getBCF 0; render-target format clamps (fixed16 ±32, 7e3) not applied;
   call stack 4 deep; texture sign modes 2/3 in the shader only with `FLAG_TEXTURE_SIGNS`.
@@ -166,6 +166,13 @@ Build: `cargo run --release -p itc-recomp -- config/itc.toml` once (generated/ i
   0..1, 16-bit fixed ±32); its `Default` is "no transform", not zeros. `Options::ps_dropped_outputs` builds a
   PS variant that doesn't export colours without an attachment (alpha test still runs). vfetch constant
   select 3 (invalid) clamps to constant 95 (the fuzz test found an out-of-bounds `fk[48]`).
+- Round 4: point sprites. `Options::vs_point_sprite` makes a VS variant for quads without a geometry
+  shader: r0.x = `vertex_index >> 2`, and after the position transform the clip position moves to corner
+  `vertex_index & 3` (x = bit 0, y = bit 1) of a square of `SystemConstants::point_size_xy` pixels, or of
+  oPts.x clamped to `point_minmax` when the shader writes it and it is > 0; the corner is exported at
+  `POINT_COORD_LOCATION` (17). `Options::ps_point_coord` reads it into param_gen's z/w (0 otherwise; was
+  always 0). Tests: `point_sprite_vertex_shader`, the param_gen test, and the fuzz test randomises both
+  flags.
 
 ## Renderer (crates/runtime/src/gpu, 2026-12-01)
 Design and module list: `docs/plans/gpu-renderer.md`.
@@ -291,6 +298,33 @@ unpack in resolves and the luminance adaptation inputs.
   blend; textures with format, signs, exp adjust, swizzle; PS constants, bools and rectangle vertices of
   full-screen passes) and resolves, and writes each resolve's source as PFM (floats) + PPM; the CP's frame
   debug line counts predicated packets skipped; `ITC_TRACE_PREDICATION=frame`.
+## Renderer round 4: MSAA, EDRAM transfers, point sprites (2026-12-02)
+- **Real MSAA.** 2X/4X targets are 2/4-sample images; resolves average the selected samples (colour) or
+  take the lowest selected one (depth/stencil) in multisampled compute resolve variants; clears are
+  `vkCmdClearAttachments` limited to the cleared rectangle (they had cleared whole rows, which also wiped
+  the 4X first-race bands' neighbours). Guest 2X sample 0 (upper) = host sample 1. `ITC_MSAA=0` restores
+  1x images. Race fps: 30 before, 30 after (CP draw time ~9.4 ms a race frame). Edges: the attract race at
+  the same moment differs by a mean 0.35/255 over 7.7% of the pixels, all on edges: poles, wires and the
+  sign's slanted border are smooth instead of stair-stepped, car outlines and lane lines lose their
+  jaggies. In the first race (4X 1280x512 bands), the car's roof line, rear window and light rims are
+  smooth where 1x showed 1-pixel steps.
+- **Overlap pairs the game hits** (attract race, ~920–1816 each per 75 s, counted in the summary line):
+  7e3 2X (pitch 1040) ↔ 8888 1x (1280, the front buffer target); 7e3 4X (280) over 7e3 2X; D24FS8 4X over
+  7e3 2X; D24FS8 1x at tile 0x340 over 7e3 2X and back; 8888 1x over D24FS8 1x; 8888 4X over 7e3 4X and over
+  8888 1x (560); 16_16 over 8888 (560). The first race adds 7e3 4X / D24FS8 4X / 8888 1x combinations
+  around its 1280x512 bands. All are converted by bit reinterpretation through an EDRAM-layout buffer
+  (store pass per sample, load pass per sample, stencil bit by bit): ~1600 a race frame, 0 unconverted,
+  ~0.4 ms CPU a frame, 30 fps unchanged.
+- **Exact 24-bit unorm.** `u32(d × 16777215 + 0.5)` and `f32(v) / 16777215` are off by one for 4,194,304 of
+  the 2^24 values (f32 rounding); `to_unorm24`/`from_unorm24` are exact (exhaustive test). The depth
+  resolve uses them too.
+- **Point sprites: unused by the game.** The primitive histogram (summary line, drawn/all per type) over
+  the first race: 0x1 points 0/204720 (all masked no-ops, ~48 a frame), 0x4 triangle lists, 0x6 strips,
+  0x8 rectangle lists. Sprites are implemented anyway (see Shaders round 4 and `gpu-renderer.md`).
+- Tests: `edram_transfers_reinterpret_bits` (8888 → 7e3, 1x → 2X with the sample order and averaged
+  resolves, 32 → 64 bpp, → D24S8 4X with the depth half swap, and a D24FS8 / 8888 4X / 2_10_10_10 round trip
+  that must return the source words), `gpu_resolves_match_the_cpu` from 1x/2X/4X sources,
+  `unorm24_round_trips`, `tiles_and_copies`, `draw::point_sprites`, xenos `point_sprite_vertex_shader`.
 
 ## Input/Audio/Saves (2026-12-01)
 ### Input (`crates/runtime/src/input.rs`)

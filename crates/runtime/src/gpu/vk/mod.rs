@@ -1831,7 +1831,12 @@ impl Renderer {
         let mode = regs[regs::RB_MODECONTROL as usize] & 7;
         let color_mask = regs[regs::RB_COLOR_MASK as usize];
         let dc = DepthControl::decode(regs[regs::RB_DEPTHCONTROL as usize]);
-        let (vs_opts, ps_opts) = regs::shader_options(regs);
+        let (mut vs_opts, mut ps_opts) = regs::shader_options(regs);
+        // Point lists draw as sprites: quads from the VS variant (no
+        // geometry shader), sprite coordinates in param_gen's z/w.
+        let sprites = packet.initiator.prim_type == regs::prim::POINT_LIST && self.test_modules.is_none();
+        vs_opts.vs_point_sprite = sprites;
+        ps_opts.ps_point_coord = sprites;
 
         // Shaders.
         let (Some(vs_m), Some(ps_m)) = (shaders.vs.clone(), shaders.ps.clone()) else {
@@ -1929,12 +1934,16 @@ impl Renderer {
         // Indices.
         let raw = draw::read_indices(packet);
         let indices = draw::prepare_indices(&raw, regs[regs::VGT_INDX_OFFSET as usize], draw::reset_index(regs));
-        let Some((topology, indices)) = draw::expand(packet.initiator.prim_type, &indices) else {
+        let Some((mut topology, mut indices)) = draw::expand(packet.initiator.prim_type, &indices) else {
             self.log_once(format!("primitive type {:#x} not drawn", packet.initiator.prim_type));
             self.stats.skipped_other += 1;
             self.frame_stats.skipped_other += 1;
             return Ok(false);
         };
+        if sprites {
+            indices = draw::point_sprite_indices(&indices);
+            topology = Topology::TriangleList;
+        }
         if indices.is_empty() {
             self.stats.skipped_other += 1;
             self.frame_stats.skipped_other += 1;
@@ -2000,6 +2009,7 @@ impl Renderer {
         // Uniforms and indices into the ring.
         let (ndc_scale, ndc_offset) = regs::ndc_transform(regs, tw, th);
         let cc = ColorControl::decode(regs[regs::RB_COLORCONTROL as usize]);
+        let (point_xy, point_minmax) = draw::point_sizes(regs);
         let mut sys = xenos::SystemConstants {
             ndc_scale,
             ndc_offset,
@@ -2011,6 +2021,8 @@ impl Renderer {
             _pad: [0.0; 2],
             color_exp_scale: exp_scale,
             color_clamp: clamps,
+            point_size_xy: point_xy,
+            point_minmax,
         };
         if self.test_modules.is_some() {
             if textured_test {
@@ -2067,15 +2079,15 @@ impl Renderer {
 
         // Record.
         let sc = ScModeCntl::decode(regs[regs::PA_SU_SC_MODE_CNTL as usize]);
-        if topology == Topology::PointList && !self.logged.contains("points") {
+        if sprites && !self.logged.contains("points") {
             self.logged.insert("points".into());
-            tracing::warn!("[vk] point lists drawn as 1-pixel points (no sprite size or coordinates yet)");
+            tracing::info!("[vk] point list drawn as sprites ({point_xy:?} px, VS size clamp {point_minmax:?})");
         }
         // Polygon offset: one bias for both faces in Vulkan, the front's if
         // enabled (Xenia's preferred face). The offset is in depth units
         // (x 2^24: the minimum resolvable difference of 24-bit depth), the
         // scale in 1/16 subpixel units.
-        let polygonal = !matches!(topology, Topology::PointList | Topology::LineList | Topology::LineStrip);
+        let polygonal = !sprites && !matches!(topology, Topology::PointList | Topology::LineList | Topology::LineStrip);
         let (bias_scale, bias_offset) = {
             let raw = regs[regs::PA_SU_SC_MODE_CNTL as usize];
             let para = raw >> 13 & 1 != 0;
@@ -2111,7 +2123,7 @@ impl Renderer {
         self.begin_pass(pass)?;
         let (sref, smask, swmask) = regs::stencil_ref_mask(regs[regs::RB_STENCILREFMASK as usize]);
         let (bref, bmask, bwmask) = regs::stencil_ref_mask(regs[regs::RB_STENCILREFMASK_BF as usize]);
-        let cull = if topology == Topology::RectList || sc.poly_mode != 0 {
+        let cull = if topology == Topology::RectList || sprites || sc.poly_mode != 0 {
             vk::CullModeFlags::NONE
         } else {
             let mut c = vk::CullModeFlags::NONE;

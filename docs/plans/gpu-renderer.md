@@ -15,10 +15,10 @@ draws are counted and skipped and resolves fill their destination with the last 
 | `resolve.rs` | resolve rectangle (vertex fetch 0's three corners + window offset), destination packing, tiling, endian, the CPU resolve |
 | `vk/device.rs` | the renderer's own instance/device (no surface), guest physical memory import, images, host buffers |
 | `vk/mod.rs` | the `Backend`: render targets, pipelines, passes, uniforms, textures, samplers, resolves, submits |
-| `vk/edram.rs` | EDRAM overlaps between render target images: tile ranges, write order, tile-by-tile copies |
+| `vk/edram.rs` | EDRAM overlaps between render target images: tile ranges, write order, tile-by-tile copies, and transfers across formats/sample counts through an EDRAM-layout buffer |
 | `vk/debug.rs` | `ITC_DUMP_RESOLVES`: one frame's draws/resolves traced, resolve sources dumped as PFM/PPM |
 | `vk/spirv.rs` | hand-assembled SPIR-V geometry shader for rectangle lists |
-| `vk/host_shaders.rs` | WGSL → SPIR-V (naga): the colour and depth resolve compute shaders, the texture untile shader and the `ITC_TEST_SHADERS` shaders |
+| `vk/host_shaders.rs` | WGSL → SPIR-V (naga): the colour and depth resolve compute shaders (1x and multisampled), the EDRAM store/load transfer shaders, the texture untile shader and the `ITC_TEST_SHADERS` shaders |
 
 ## Design
 - **Threads.** The renderer lives on the CP thread and owns its own Vulkan device; the window keeps its
@@ -43,8 +43,8 @@ draws are counted and skipped and resolves fill their destination with the last 
 - **Guest memory.** Imported with VK_EXT_external_memory_host as one 512 MiB storage buffer (set 0
   binding 0). Fallback (`ITC_NO_HOST_IMPORT`, or a driver that refuses): a host-visible mirror filled per
   draw with the vertex fetch ranges in `ShaderInfo`.
-- **Render targets** are images keyed by (EDRAM base, pitch, storage format, MSAA), drawn at 1x in pixel
-  coordinates, height from the EDRAM space left after the base (≤ 4096). Everything stays in
+- **Render targets** are images keyed by (EDRAM base, pitch, storage format, MSAA), in pixel
+  coordinates with the guest's sample count (see MSAA), height from the EDRAM space left after the base (≤ 4096). Everything stays in
   `GENERAL` layout; a coarse all-commands barrier separates passes, copies and dispatches.
   Formats: 8_8_8_8 → RGBA8, 2_10_10_10 → A2B10G10R10, 2_10_10_10_FLOAT and
   16_16_16_16_FLOAT → RGBA16F, 16_16(_16_16) → R32G32(B32A32) float (the ±32 fixed range fits; the PS
@@ -60,17 +60,35 @@ draws are counted and skipped and resolves fill their destination with the last 
   newer tiles are copied in with `vkCmdCopyImage` (80x16-sample tiles, 40x16 at 64 bpp, merged into
   rectangles where both sides continue: one region per copy at equal pitch; per-tile regions cost ~1 ms a
   frame in driver blits), for the same storage format and MSAA at any base and pitch. The renderer's
-  summary line counts copies, unconverted overlaps, checks and their CPU time (~0.2 ms a race frame). A different format or sample count would need a
-  bit-level conversion: counted and logged once per pair. The title and race always clear or redraw such
-  reuses, so the copies (~3 per race frame) change nothing visible there. `ITC_NO_EDRAM_SYNC=1` turns it off.
+  summary line counts copies, conversions, unconverted overlaps, checks and their CPU time (~0.4 ms a
+  race frame) and the most frequent overlap pairs. **Transfers** (different storage format, sample count,
+  or depth vs colour): a compute pass stores the newer target's samples in the overlapping tiles as raw
+  EDRAM words into a 10 MiB EDRAM-layout buffer (per sample: 2X stacks a pixel's samples vertically, 4X
+  2x2; 64 bpp tiles 40 pixels wide; depth tiles' 40-sample halves swapped, as Xenia), then a per-sample
+  fragment pass (`sampleRateShading`, `@builtin(sample_index)`) over the older target's overlapping rows
+  decodes its own samples from those words (8888, 2_10_10_10, 7e3, 16-bit fixed and float, 32-bit float,
+  24-bit unorm or 20e4 depth + stencil). Depth destinations write `frag_depth` with stencil 0, then one
+  draw per stencil bit through the stencil write mask (no `VK_EXT_shader_stencil_export` on NVIDIA). The
+  bits are exact (24-bit unorm conversions are exact both ways: `d × 16777215 + 0.5` is off by one for a
+  quarter of the values; the depth resolve uses the same code). The race hits ~1600 a race frame (~10
+  pairs, e.g. 7e3 2X ↔ 8888 1x, D24FS8 4X over 7e3 2X, 16_16 over 8888, 8888 4X over 7e3 4X); they cost
+  no frame rate. `ITC_NO_EDRAM_TRANSFER=1` skips them (counted as unconverted). `ITC_NO_EDRAM_SYNC=1` turns
+  all overlap handling off.
   **Gamma:** 8_8_8_8_GAMMA draws through an `R8G8B8A8_SRGB` view of the RGBA8 image (`MUTABLE_FORMAT`),
   so blending happens in linear and the image holds gamma-encoded bits like EDRAM. That is the sRGB
   curve, not the Xenos piecewise-linear gamma ramp (close; an approximation). Neither title nor race
   uses a gamma target.
-  **MSAA** is rendered at 1x: the image is in pixels, MSAA only affects the EDRAM footprint (the height
-  computation). Resolve sample selection (one sample, a pair average or all four) is then trivially
-  exact, since every sample equals the pixel; the cost is no edge antialiasing. Chosen over real sample
-  counts because resolves, clears and texture reads stay single-sample everywhere.
+  **MSAA** is real: 2X and 4X targets are 2- and 4-sample images in pixels (the pipeline's rasterization
+  samples follow the pass), so edges are antialiased like on the console. Guest sample order: 2X sample 0
+  is the upper one (host sample 1 with the standard 2-sample positions), 4X is identity. Resolves read the
+  samples copy_sample_select picks (0–3 one sample, 4 = 0+1, 5 = 2+3, 6 = all; on 2X, 4–6 = both and 0–3
+  = sample `s & 1`) in a multisampled variant of the compute resolve: colour averages them, depth and
+  stencil take the lowest selected sample. Clears go through `vkCmdClearAttachments` on the cleared
+  rectangle (all samples). Predicated tiling works unchanged: each band's draws hit the same sample image
+  within its scissor. Requirements: the compute resolve, sample-rate shading and 2/4-sample support for
+  every RT format; otherwise (or `ITC_MSAA=0`) MSAA targets are 1x images and every sample equals the
+  pixel. A multisampled source on the CPU readback path is skipped (logged once). The race renders its
+  scene 2X (7e3, 1040 wide) and its 4X 1280x512 bands; frame rate is unchanged (30).
 - **Draws.** Colour target i is bound when RB_COLOR_MASK enables it and the PS writes oC i; depth when
   z or stencil is enabled. Draws that bind nothing (the game's ~48 masked point draws per frame) are
   counted as no-ops. Pipelines are keyed by shader ids + topology + target formats + write masks +
@@ -81,7 +99,14 @@ draws are counted and skipped and resolves fill their destination with the last 
 - **Primitives.** Indices are converted on the CPU to u32 (offset, reset → 0xFFFFFFFF): fans, polygons,
   quad lists/strips and line loops become lists; strips use primitive restart; rectangle lists draw as
   triangle lists through `spirv::rect_list_geometry_shader` (corner opposite the longest screen edge,
-  fourth vertex = a + b − corner for position and all 16 interpolators).
+  fourth vertex = a + b − corner for position and all 16 interpolators). **Point lists** draw as sprites
+  without a geometry shader: each index i becomes two triangles over `i << 2 | corner`
+  (`draw::point_sprite_indices`); the VS variant (`xenos::Options::vs_point_sprite`) runs on i, offsets the
+  clip position to the corner of a screen-aligned square of PA_SU_POINT_SIZE (width/height, radius in 12.4
+  → pixels), or of the VS oPts.x diameter clamped to PA_SU_POINT_MINMAX, and exports the corner (0/1 per
+  axis, top-left 0) at location 17; the PS variant (`ps_point_coord`) puts it in param_gen's z/w (Xenia's
+  convention; 0 for other primitives). No culling and no polygon offset on sprites. The game draws point
+  lists only masked (~48 a frame, no target bound: no-ops), so no visible sprites.
 - **Polygon offset.** PA_SU_POLY_OFFSET_FRONT/BACK_SCALE/OFFSET with the SC mode enables, as Vulkan
   depth bias: constant = offset × 2^24 (Xenos offsets are in depth units; with a D32 float host target
   the scale is within 2x of the guest's), slope = scale / 16. Vulkan has one bias for both faces: the
@@ -120,7 +145,8 @@ draws are counted and skipped and resolves fill their destination with the last 
 - `ITC_TEST_SHADERS=1`: built-in shaders instead of translation (clears from vertex data; other draws
   as a quad sampling texture slot 0); `ITC_TEST_COLOR=r,g,b,a` paints rectangle lists.
 - `ITC_VK_VALIDATION=1`: Khronos validation layer. `ITC_NO_RENDERER`, `ITC_NO_HOST_IMPORT`,
-  `ITC_CPU_RESOLVE`: fallbacks. `ITC_NO_EDRAM_SYNC=1`: no overlap copies.
+  `ITC_CPU_RESOLVE`: fallbacks. `ITC_NO_EDRAM_SYNC=1`: no overlap copies or transfers.
+  `ITC_NO_EDRAM_TRANSFER=1`: same-format copies only. `ITC_MSAA=0`: MSAA targets as 1x images.
 - `ITC_DUMP_RESOLVES=dir[:frame]` (default frame 1800): that frame's draws (targets, exp bias, MSAA, blend,
   textures with signs/exp adjust/swizzle, PS constants, bools and rectangle vertices of full-screen
   passes) and resolves in `itc.log`, each resolve's source as `NNN_fmtF_WxH.pfm` (floats) + `.ppm`
@@ -144,14 +170,17 @@ resolves writing host memory); the device-local shadow brought 20; GPU untile of
 ## Left
 - 1D textures as 2D; mixed per-component signs (signed X picks SNORM for all components; logged);
   DXT3A_AS_1_1_1_1 and other rarely used formats (logged when seen).
-- Real MSAA (kept at 1x: resolves, clears, copies and texture reads stay single-sample; real samples
-  would need multisampled images, resolve-time sample selection and MSAA-aware EDRAM copies).
-- EDRAM overlaps across formats or sample counts (bit-level conversion through an EDRAM-layout buffer);
-  the Xenos gamma ramp for gamma render targets (sRGB curve now).
+- MSAA: the CPU readback resolve path skips multisampled sources (only without the host import);
+  sample positions are Vulkan's standard ones, not the Xenos pattern (close); MSAA depth/stencil
+  overlaps convert through the store/load passes like everything else (no copy shortcut).
+- EDRAM transfers: the 64 bpp depth case and 8/16 bpp EDRAM formats don't exist; a transfer of a
+  partially covered tile row redraws the whole row range; the Xenos gamma ramp for gamma render targets
+  (sRGB curve now).
 - 16-bit fixed resolve destinations are unorm: a game resolving negative values for signed sampling would
   get 0 (none seen).
 - Depth resolves to non-32 bpp formats.
-- Point sprites (the title and race draw no visible points; point lists draw 1-pixel points and log
-  once), alpha-to-mask, user clip planes, flat interpolation, memexport.
+- Point sprites are untested on screen (the game draws none visible; unit tests cover the index
+  expansion, register decode and the translated shaders); alpha-to-mask, user clip planes, flat
+  interpolation, memexport.
 - One set 1 write of 96 descriptors per distinct texture binding; texture hashing on the CP thread
   (~5 ms per race frame); pipeline creation on the CP thread with no `VkPipelineCache`.

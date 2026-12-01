@@ -172,6 +172,23 @@ pub fn decode_packet(initiator: u32, rest: &[u32]) -> DrawPacket {
 }
 
 /// The multi-primitive reset index if enabled.
+/// Point sprites without a geometry shader: each point index `i` becomes two
+/// triangles over the vertex indices `i << 2 | corner` (corner bit 0 = x,
+/// bit 1 = y), which the `xenos::Options::vs_point_sprite` VS decodes.
+pub fn point_sprite_indices(points: &[u32]) -> Vec<u32> {
+    points.iter().flat_map(|&i| [0, 1, 2, 2, 1, 3].map(|c| i << 2 | c)).collect()
+}
+
+/// PA_SU_POINT_SIZE and PA_SU_POINT_MINMAX: the sprite (width, height) and
+/// the (min, max) diameter for a VS point size, in pixels (the registers hold
+/// radii in 12.4 fixed point).
+pub fn point_sizes(regs: &[u32]) -> ([f32; 2], [f32; 2]) {
+    let size = regs[regs::PA_SU_POINT_SIZE as usize];
+    let minmax = regs[regs::PA_SU_POINT_MINMAX as usize];
+    let px = |v: u32| (v & 0xFFFF) as f32 / 8.0;
+    ([px(size >> 16), px(size)], [px(minmax), px(minmax >> 16)])
+}
+
 pub fn reset_index(regs: &[u32]) -> Option<u32> {
     regs::ScModeCntl::decode(regs[regs::PA_SU_SC_MODE_CNTL as usize])
         .multi_prim_ib
@@ -205,6 +222,20 @@ mod tests {
         assert_eq!(expand(prim::TRIANGLE_FAN, &[0, 1, 2, RESTART, 3, 4, 5]).unwrap().1, vec![0, 1, 2, 3, 4, 5]);
         assert!(expand(0x3F, &[0]).is_none());
         assert_eq!(prepare_indices(&[1, 0xFFFF, 2], 10, Some(0xFFFF)), vec![11, RESTART, 12]);
+    }
+
+    #[test]
+    fn point_sprites() {
+        assert_eq!(point_sprite_indices(&[0, 5]), vec![0, 1, 2, 2, 1, 3, 20, 21, 22, 22, 21, 23]);
+        // Corners of each sprite: x = bit 0, y = bit 1, both triangles cover all four.
+        for t in point_sprite_indices(&[7]).chunks(3) {
+            assert!(t.iter().all(|v| v >> 2 == 7));
+        }
+        let mut regs = vec![0u32; 0x10000];
+        // Radius 1.0 (16 in 12.4) wide = 2 px, 1 px high; diameters 0.5..8.
+        regs[regs::PA_SU_POINT_SIZE as usize] = 16 << 16 | 8;
+        regs[regs::PA_SU_POINT_MINMAX as usize] = 64 << 16 | 4;
+        assert_eq!(point_sizes(&regs), ([2.0, 1.0], [0.5, 8.0]));
     }
 
     #[test]

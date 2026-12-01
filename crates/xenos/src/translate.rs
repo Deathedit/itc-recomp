@@ -1457,10 +1457,16 @@ impl<'a> Gen<'a> {
                 let _ = writeln!(l, "    {} = i{i};", r(i, self.reg_array));
             }
             if let Some(p) = self.opts.ps_param_gen {
-                // The pixel position (centre, .5) with the facing in x's sign.
+                // The pixel position (centre, .5) with the facing in x's sign,
+                // and the point sprite coordinate in z/w (0 off points).
+                let zw = if self.opts.ps_point_coord {
+                    "point_coord"
+                } else {
+                    "vec2<f32>(0.0)"
+                };
                 let _ = writeln!(
                     l,
-                    "    {} = vec4<f32>(frag_pos.x * select(-1.0, 1.0, front_facing), frag_pos.y, 0.0, 0.0);",
+                    "    {} = vec4<f32>(frag_pos.x * select(-1.0, 1.0, front_facing), frag_pos.y, {zw});",
                     r((p as u32).min(63), self.reg_array)
                 );
             }
@@ -1469,10 +1475,16 @@ impl<'a> Gen<'a> {
             for i in 0..16 {
                 let _ = writeln!(l, "    var o{i}: vec4<f32>;");
             }
-            // A vertex shader starts with the vertex index in r0.x.
+            // A vertex shader starts with the vertex index in r0.x (point
+            // sprites: the guest index above the corner bits).
+            let index = if self.opts.vs_point_sprite {
+                "(vertex_index >> 2u)"
+            } else {
+                "vertex_index"
+            };
             let _ = writeln!(
                 l,
-                "    {} = vec4<f32>(f32(vertex_index), 0.0, 0.0, 0.0);",
+                "    {} = vec4<f32>(f32({index}), 0.0, 0.0, 0.0);",
                 r(0, self.reg_array)
             );
         }
@@ -1496,6 +1508,13 @@ impl<'a> Gen<'a> {
             w += "@fragment\nfn main(@builtin(position) frag_pos: vec4<f32>, @builtin(front_facing) front_facing: bool";
             for i in 0..ninterp {
                 let _ = write!(w, ", @location({i}) i{i}: vec4<f32>");
+            }
+            if self.opts.ps_point_coord && self.opts.ps_param_gen.is_some() {
+                let _ = write!(
+                    w,
+                    ", @location({}) point_coord: vec2<f32>",
+                    crate::POINT_COORD_LOCATION
+                );
             }
             w += ")";
             if has_out {
@@ -1533,6 +1552,13 @@ impl<'a> Gen<'a> {
             }
             // Becomes the PointSize builtin in the SPIR-V (WGSL has none).
             let _ = writeln!(w, "    @location({POINT_SIZE_LOCATION}) point_size: f32,");
+            if self.opts.vs_point_sprite {
+                let _ = writeln!(
+                    w,
+                    "    @location({}) point_coord: vec2<f32>,",
+                    crate::POINT_COORD_LOCATION
+                );
+            }
             w += "}\n\n";
             w += "@vertex\nfn main(@builtin(vertex_index) vertex_index: u32) -> VsOut {\n";
             w += &locals;
@@ -1551,6 +1577,17 @@ impl<'a> Gen<'a> {
                 w += "    out.point_size = select(sys.point_size, o_pts.x, o_pts.x > 0.0);\n";
             } else {
                 w += "    out.point_size = sys.point_size;\n";
+            }
+            if self.opts.vs_point_sprite {
+                // The corner of a screen-aligned square around the point, in
+                // clip space (pixels x 2 / target size x w).
+                w += "    var psize = sys.point_size_xy;\n";
+                if self.info.writes_point_size {
+                    w += "    if (o_pts.x > 0.0) { psize = vec2<f32>(clamp(o_pts.x, sys.point_minmax.x, sys.point_minmax.y)); }\n";
+                }
+                w += "    let corner = vec2<f32>(f32(vertex_index & 1u), f32((vertex_index >> 1u) & 1u));\n";
+                w += "    out.pos = vec4<f32>(out.pos.xy + (corner * 2.0 - 1.0) * psize / sys.target_size * out.pos.w, out.pos.zw);\n";
+                w += "    out.point_coord = corner;\n";
             }
             w += "    return out;\n}\n";
             self.info.interpolators = (32 - self.exported_interps.leading_zeros()) as u8;
@@ -1584,6 +1621,8 @@ struct SystemConstants {
     pad: vec2<f32>,
     color_exp_scale: vec4<f32>,
     color_clamp: array<vec4<f32>, 4>,
+    point_size_xy: vec2<f32>,
+    point_minmax: vec2<f32>,
 }
 
 @group(0) @binding(0) var<storage, read> mem: array<u32>;
