@@ -613,10 +613,12 @@ dependencies = [
  "ash",
  "guest-index",
  "libc",
+ "naga",
  "sdl3",
  "tracing",
  "tracing-subscriber",
  "windows-sys",
+ "xenos",
  "xex",
 ]
 

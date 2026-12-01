@@ -136,8 +136,6 @@ Build: `cargo run --release -p itc-recomp -- config/itc.toml` once (generated/ i
   TXR\MOVIE\UBI_LOGO.wmv (the startup movie, WMV via XMEDIA, decoded on the guest CPU).
 - Network stubs hit at boot (socket/bind/ioctlsocket/XNetGetTitleXnAddr/XNetXnAddrToMachineId): harmless.
 - NtSuspendThread on the calling thread now blocks until resumed (was logged thousands of times and ignored).
-- To fix: NtSuspendThread on the calling thread (threads 12–14) is logged thousands of times and not
-  honoured; implement self-suspend (block until NtResumeThread).
 
 ## Shaders (crates/xenos, 2026-12-01)
 - `xenos::translate`: raw microcode → WGSL → naga 30.0.2 (validate) → SPIR-V 1.0, plus a post-pass that
@@ -162,3 +160,39 @@ Build: `cargo run --release -p itc-recomp -- config/itc.toml` once (generated/ i
   filtering emulated by snapping to level-0 texel centres; getCompTexLOD from derivatives (0 in VS,
   cube); getWeights 0 for cube; getBCF 0; render-target format clamps (fixed16 ±32, 7e3) not applied;
   call stack 4 deep; texture sign modes 2/3 in the shader only with `FLAG_TEXTURE_SIGNS`.
+
+## Renderer (crates/runtime/src/gpu, 2026-12-01)
+Design and module list: `docs/plans/gpu-renderer.md`.
+- **The startup movie, the Genki logo, the disclaimer and the title screen ("PRESS START BUTTON")
+  render** through translated shaders at 30 frames/s (headless or windowed, RTX 5080). Title screen:
+  ~96 drawn draws + ~48 no-op draws per frame, 10 translated shaders (0 failures), 10 pipelines.
+  Khronos validation is clean (`ITC_VK_VALIDATION=1`).
+- **RB_MODECONTROL**: 4 = colour+depth draw, 5 = depth only, 6 = copy (resolve). The integration notes'
+  "25 resolves/frame with mode 4" were colour draws: ~48 single-vertex point lists per frame with
+  RB_COLOR_MASK 0 (no-ops) and the real draws. Real resolves per movie frame: 1–3 (front buffer, and an
+  intermediate 1024x576 2X-MSAA k_2_10_10_10_FLOAT target resolved as k_2_10_10_10 and sampled back).
+- The game clears with a rectangle-list draw: 3 screen-space vertices (x, y, z + a float4 colour, 7 dwords
+  each), VTE 0x300 (no viewport), corners (−0.5,−0.5)…(1279.5,719.5) with the right angle at vertex 1
+  (diagonal 0–2). Its colour is black during the movie. `ITC_TEST_SHADERS=1 ITC_TEST_COLOR=1,0.5,0,1`
+  showed the whole frame orange (clear → geometry shader → target → resolve with red/blue swap → present).
+- Registers checked against the game's writes: PA_CL_VPORT_XSCALE is **0x210F** (…ZOFFSET 0x2114),
+  RB_STENCILREFMASK 0x210D, RB_ALPHA_REF 0x210E. The game: PA_SU_VTX_CNTL = 4 (pix_center 0: D3D half
+  pixel), RB_SURFACE_INFO 0x14000500 (pitch 1280, 1x), depth D24FS8 at EDRAM tile 0x2D0.
+- **Physical memory: VK_EXT_external_memory_host import of the memfd MAP_SHARED mapping works** on the
+  NVIDIA driver (one 512 MiB buffer, zero copy); resolves write it from a compute shader. The mirror
+  fallback (`ITC_NO_HOST_IMPORT=1`) works too.
+- After the title the attract-mode race renders in 3D (a night highway with the NOS billboard; ~1800
+  draws and 26 resolves per frame, 75 shaders translated, 0 failed, 72 pipelines) but at ~4.5 frames/s.
+  The per-frame log (`[vk] frame N: ...; ms: ...`) shows the CP thread waiting on ~230 submits per frame
+  (~170 ms): every D3D fence (EVENT_WRITE_SHD / scratch / MEM_WRITE) is a submit + wait. CPU time in the
+  renderer itself is small. Fix: write fences from the GPU (vkCmdUpdateBuffer into the imported memory)
+  and submit without waiting, with per-submission ring/pool reuse.
+- The mirror fallback (`ITC_NO_HOST_IMPORT=1`) also renders the title (20 frames/s, CPU resolves).
+- The movie: three k_8 linear 1280x720 planes (luma at fetch slot 0), uploaded each frame (~90
+  uploads/s); a 30-dword PS converts YUV.
+- CPU resolve conversion was the CP thread's bottleneck (19 frames/s at the title); the compute path
+  restores 30.
+- Creating the renderer's and the window's Vulkan devices at the same time segfaulted in the driver;
+  they're serialised.
+- naga rejects a WGSL texture and sampler sharing a binding; host shaders declare samplers at
+  binding 128+s and remap them with `spv::Options::binding_map` (xenos merges them in a SPIR-V post-pass).
