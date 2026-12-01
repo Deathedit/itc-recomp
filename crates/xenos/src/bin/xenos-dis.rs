@@ -24,8 +24,16 @@ fn main() -> Result<()> {
             "--ps" => stage = Some(Stage::Pixel),
             "--wgsl" => wgsl = true,
             "--spv" => spv_out = Some(it.next().context("--spv needs a path")?.clone()),
-            "--interp" => interp = Some(it.next().context("--interp needs a count")?.parse::<u8>()?),
-            "--param-gen" => param_gen = Some(it.next().context("--param-gen needs a register")?.parse::<u8>()?),
+            "--interp" => {
+                interp = Some(it.next().context("--interp needs a count")?.parse::<u8>()?)
+            }
+            "--param-gen" => {
+                param_gen = Some(
+                    it.next()
+                        .context("--param-gen needs a register")?
+                        .parse::<u8>()?,
+                )
+            }
             "-h" | "--help" => {
                 println!(
                     "usage: xenos-dis <file.xpu|file.xvu|raw.bin> [--vs|--ps] [--wgsl] [--spv out.spv] [--interp N] [--param-gen R]"
@@ -50,15 +58,25 @@ fn main() -> Result<()> {
         } else {
             None
         };
-        let Some(stage) = stage.or(guess) else { bail!("raw microcode: pass --vs or --ps") };
+        let Some(stage) = stage.or(guess) else {
+            bail!("raw microcode: pass --vs or --ps")
+        };
         (container::raw_dwords(&data), stage)
     };
     let pixel = stage == Stage::Pixel;
-    println!("; {path}: {} shader, {} dwords", if pixel { "pixel" } else { "vertex" }, ucode.len());
+    println!(
+        "; {path}: {} shader, {} dwords",
+        if pixel { "pixel" } else { "vertex" },
+        ucode.len()
+    );
     print!("{}", xenos::ucode::disassemble(&ucode, pixel));
 
     let opts = Options {
-        interpolator_count: interp.unwrap_or(if pixel { container::guess_ps_inputs(&ucode) } else { 16 }),
+        interpolator_count: interp.unwrap_or(if pixel {
+            container::guess_ps_inputs(&ucode)
+        } else {
+            16
+        }),
         ps_param_gen: param_gen,
     };
     let generated = xenos::translate_wgsl(&ucode, stage, &opts)?;

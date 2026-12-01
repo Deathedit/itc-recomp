@@ -51,7 +51,11 @@ struct Gen<'a> {
     pub opcodes: BTreeSet<String>,
 }
 
-pub(crate) fn generate(ucode: &[u32], stage: Stage, opts: &Options) -> Result<(Output, BTreeSet<String>)> {
+pub(crate) fn generate(
+    ucode: &[u32],
+    stage: Stage,
+    opts: &Options,
+) -> Result<(Output, BTreeSet<String>)> {
     let pixel = stage == Stage::Pixel;
     let cfs = ucode::decode_cf(ucode);
     let mut g = Gen {
@@ -92,11 +96,20 @@ fn mask_bools(m: u32) -> String {
 
 fn flt(v: f32) -> String {
     let s = format!("{v:?}");
-    if s.contains('.') || s.contains('e') || s.contains("inf") || s.contains("NaN") { s } else { format!("{s}.0") }
+    if s.contains('.') || s.contains('e') || s.contains("inf") || s.contains("NaN") {
+        s
+    } else {
+        format!("{s}.0")
+    }
 }
 
 fn bool_const(index: u32) -> String {
-    format!("((bl.bools[{}][{}] >> {}u) & 1u) != 0u", index / 128, (index / 32) % 4, index % 32)
+    format!(
+        "((bl.bools[{}][{}] >> {}u) & 1u) != 0u",
+        index / 128,
+        (index / 32) % 4,
+        index % 32
+    )
 }
 
 fn loop_const(id: u32) -> String {
@@ -106,9 +119,11 @@ fn loop_const(id: u32) -> String {
 fn cond_str(c: ExecCond) -> Option<String> {
     match c {
         ExecCond::Always => None,
-        ExecCond::Bool { index, value } => {
-            Some(if value { format!("({})", bool_const(index)) } else { format!("!({})", bool_const(index)) })
-        }
+        ExecCond::Bool { index, value } => Some(if value {
+            format!("({})", bool_const(index))
+        } else {
+            format!("!({})", bool_const(index))
+        }),
         ExecCond::Pred { value } => Some(if value { "p0".into() } else { "!p0".into() }),
     }
 }
@@ -118,7 +133,11 @@ fn branch_cond(cf: &Cf) -> Option<String> {
     if cf.jmp_unconditional() {
         None
     } else if cf.jmp_predicated() {
-        Some(if cf.condition() { "p0".into() } else { "!p0".into() })
+        Some(if cf.condition() {
+            "p0".into()
+        } else {
+            "!p0".into()
+        })
     } else if cf.condition() {
         Some(format!("({})", bool_const(cf.bool_address())))
     } else {
@@ -166,7 +185,12 @@ impl<'a> Gen<'a> {
             Instr::Alu(a) => {
                 let nv = ucode::vector_operand_count(a.vector_op()) as u32;
                 for i in 1..=3 {
-                    let used = i <= nv || (i == 3 && matches!(ucode::scalar_form(a.scalar_op()), ScalarForm::A | ScalarForm::AB));
+                    let used = i <= nv
+                        || (i == 3
+                            && matches!(
+                                ucode::scalar_form(a.scalar_op()),
+                                ScalarForm::A | ScalarForm::AB
+                            ));
                     if used && a.src_is_temp(i) && a.src_reg(i) & 0x40 != 0 {
                         rel = true;
                     }
@@ -183,7 +207,11 @@ impl<'a> Gen<'a> {
 
     fn reg(&mut self, r: u32) -> String {
         self.touch_reg(r);
-        if self.reg_array { format!("r[{r}]") } else { format!("r{r}") }
+        if self.reg_array {
+            format!("r[{r}]")
+        } else {
+            format!("r{r}")
+        }
     }
 
     /// Temp register `r` (relative to aL if `rel`), as an lvalue/rvalue.
@@ -214,12 +242,23 @@ impl<'a> Gen<'a> {
             (self.reg_rel(reg & 0x3F, reg & 0x40 != 0), reg & 0x80 != 0)
         } else {
             let slot = a.const_slot(i);
-            (self.const_read(reg, a.const_relative(slot), a.const_address_register_relative()), a.abs_constants())
+            (
+                self.const_read(
+                    reg,
+                    a.const_relative(slot),
+                    a.const_address_register_relative(),
+                ),
+                a.abs_constants(),
+            )
         }
     }
 
     fn wrap(base: String, swz: &str, abs: bool, neg: bool) -> String {
-        let v = if swz.is_empty() { base } else { format!("{base}.{swz}") };
+        let v = if swz.is_empty() {
+            base
+        } else {
+            format!("{base}.{swz}")
+        };
         let v = if abs { format!("abs({v})") } else { v };
         if neg { format!("-{v}") } else { v }
     }
@@ -227,7 +266,9 @@ impl<'a> Gen<'a> {
     fn operand_vec(&mut self, a: &Alu, i: u32) -> String {
         let (base, abs) = self.src_base(a, i);
         let sw = a.src_swizzle(i);
-        let swz: String = (0..4).map(|c| XYZW[(((sw >> (2 * c)) + c) & 3) as usize]).collect();
+        let swz: String = (0..4)
+            .map(|c| XYZW[(((sw >> (2 * c)) + c) & 3) as usize])
+            .collect();
         let swz = if swz == "xyzw" { String::new() } else { swz };
         Self::wrap(base, &swz, abs, a.src_negate(i))
     }
@@ -245,11 +286,25 @@ impl<'a> Gen<'a> {
     fn operand_const_temp(&mut self, a: &Alu) -> (String, String) {
         let sw = a.src_swizzle(3);
         let slot = a.const_slot(3);
-        let c = self.const_read(a.src_reg(3), a.const_relative(slot), a.const_address_register_relative());
-        let ca = Self::wrap(c, &XYZW[(((sw >> 6) + 3) & 3) as usize].to_string(), a.abs_constants(), a.src_negate(3));
+        let c = self.const_read(
+            a.src_reg(3),
+            a.const_relative(slot),
+            a.const_address_register_relative(),
+        );
+        let ca = Self::wrap(
+            c,
+            &XYZW[(((sw >> 6) + 3) & 3) as usize].to_string(),
+            a.abs_constants(),
+            a.src_negate(3),
+        );
         let treg = (a.scalar_op() & 1) | (u32::from(a.src_is_temp(3)) << 1) | (sw & 0x3C);
         let t = self.reg(treg);
-        let tb = Self::wrap(t, &XYZW[(sw & 3) as usize].to_string(), a.abs_constants(), a.src_negate(3));
+        let tb = Self::wrap(
+            t,
+            &XYZW[(sw & 3) as usize].to_string(),
+            a.abs_constants(),
+            a.src_negate(3),
+        );
         (ca, tb)
     }
 
@@ -266,13 +321,22 @@ impl<'a> Gen<'a> {
             return;
         }
         if do_vec {
-            self.opcodes.insert(format!("v:{}", ucode::VECTOR_NAMES.get(vopc as usize).unwrap_or(&"?")));
+            self.opcodes.insert(format!(
+                "v:{}",
+                ucode::VECTOR_NAMES.get(vopc as usize).unwrap_or(&"?")
+            ));
         }
         if do_scalar || smask != 0 {
-            self.opcodes.insert(format!("s:{}", ucode::SCALAR_NAMES.get(sopc as usize).unwrap_or(&"?")));
+            self.opcodes.insert(format!(
+                "s:{}",
+                ucode::SCALAR_NAMES.get(sopc as usize).unwrap_or(&"?")
+            ));
         }
         if a.is_predicated() {
-            self.line(&format!("if ({}p0) {{", if a.pred_condition() { "" } else { "!" }));
+            self.line(&format!(
+                "if ({}p0) {{",
+                if a.pred_condition() { "" } else { "!" }
+            ));
         } else {
             self.line("{");
         }
@@ -406,7 +470,9 @@ impl<'a> Gen<'a> {
                 sop::RSQ => "inverseSqrt(sa)".into(),
                 sop::MAXAS | sop::MAXASF => {
                     let round = if sopc == sop::MAXAS { " + 0.5" } else { "" };
-                    self.line(&format!("let sa0 = i32(clamp(floor(sa{round}), -256.0, 255.0));"));
+                    self.line(&format!(
+                        "let sa0 = i32(clamp(floor(sa{round}), -256.0, 255.0));"
+                    ));
                     new_a0 = Some("sa0");
                     "xmax1(sa, sb)".into()
                 }
@@ -491,7 +557,10 @@ impl<'a> Gen<'a> {
                 if smask == 0xF {
                     self.line(&format!("{d} = vec4<f32>(sr);"));
                 } else {
-                    self.line(&format!("{d} = select({d}, vec4<f32>(sr), {});", mask_bools(smask)));
+                    self.line(&format!(
+                        "{d} = select({d}, vec4<f32>(sr), {});",
+                        mask_bools(smask)
+                    ));
                 }
             }
         }
@@ -550,15 +619,15 @@ impl<'a> Gen<'a> {
         let zero = a.scalar_dest_relative();
         let mut comps = Vec::new();
         let mut any = false;
-        for i in 0..4 {
+        for (i, comp) in XYZW.iter().enumerate() {
             let b = 1 << i;
             let c = match (vmask & b != 0, smask & b != 0) {
                 (true, true) => "1.0".to_string(),
-                (true, false) => format!("vr.{}", XYZW[i]),
+                (true, false) => format!("vr.{comp}"),
                 (false, true) => "sr".to_string(),
                 (false, false) if zero => "0.0".to_string(),
                 (false, false) => {
-                    comps.push(format!("{t}.{}", XYZW[i]));
+                    comps.push(format!("{t}.{comp}"));
                     continue;
                 }
             };
@@ -615,13 +684,19 @@ impl<'a> Gen<'a> {
     fn emit_fetch(&mut self, f: &Fetch) {
         let op = f.op();
         let opname = if op == FetchOp::TextureFetch {
-            format!("tfetch{}", ["1D", "2D", "3D", "Cube"][f.tf_dimension() as usize])
+            format!(
+                "tfetch{}",
+                ["1D", "2D", "3D", "Cube"][f.tf_dimension() as usize]
+            )
         } else {
             op.name()
         };
         self.opcodes.insert(format!("f:{opname}"));
         if f.is_predicated() {
-            self.line(&format!("if ({}p0) {{", if f.pred_condition() { "" } else { "!" }));
+            self.line(&format!(
+                "if ({}p0) {{",
+                if f.pred_condition() { "" } else { "!" }
+            ));
         } else {
             self.line("{");
         }
@@ -694,7 +769,11 @@ impl<'a> Gen<'a> {
         let int = f.vf_integer();
         let nozero = f.vf_signed_rf_no_zero();
         let exp = f.vf_exp_adjust();
-        let scale = if exp != 0 { format!(" * {}", flt(2f32.powi(exp))) } else { String::new() };
+        let scale = if exp != 0 {
+            format!(" * {}", flt(2f32.powi(exp)))
+        } else {
+            String::new()
+        };
         let fixed = |w: u32, lo: u32, n: u32| -> String {
             let x = if lo == 0 && n == 32 {
                 format!("w{w}")
@@ -704,13 +783,23 @@ impl<'a> Gen<'a> {
                 format!("((w{w} >> {lo}u) & {:#x}u)", (1u64 << n) - 1)
             };
             let v = if signed {
-                let s = if n == 32 { format!("bitcast<i32>({x})") } else { format!("(bitcast<i32>({x} << {}u) >> {}u)", 32 - n, 32 - n) };
+                let s = if n == 32 {
+                    format!("bitcast<i32>({x})")
+                } else {
+                    format!("(bitcast<i32>({x} << {}u) >> {}u)", 32 - n, 32 - n)
+                };
                 if int {
                     format!("f32({s})")
                 } else if nozero {
-                    format!("((f32({s}) * 2.0 + 1.0) / {})", flt(((1u64 << n) - 1) as f32))
+                    format!(
+                        "((f32({s}) * 2.0 + 1.0) / {})",
+                        flt(((1u64 << n) - 1) as f32)
+                    )
                 } else {
-                    format!("max(f32({s}) / {}, -1.0)", flt(((1u64 << (n - 1)) - 1) as f32))
+                    format!(
+                        "max(f32({s}) / {}, -1.0)",
+                        flt(((1u64 << (n - 1)) - 1) as f32)
+                    )
                 }
             } else if int {
                 format!("f32({x})")
@@ -720,22 +809,58 @@ impl<'a> Gen<'a> {
             format!("{v}{scale}")
         };
         let float = |w: u32| format!("bitcast<f32>(w{w})");
-        let half = |w: u32, hi: bool| format!("unpack2x16float(w{w}).{}", if hi { 'y' } else { 'x' });
+        let half =
+            |w: u32, hi: bool| format!("unpack2x16float(w{w}).{}", if hi { 'y' } else { 'x' });
         Some(match fmt {
             2 => (1, vec![fixed(0, 0, 8)]),
-            6 => (1, vec![fixed(0, 0, 8), fixed(0, 8, 8), fixed(0, 16, 8), fixed(0, 24, 8)]),
-            7 => (1, vec![fixed(0, 0, 10), fixed(0, 10, 10), fixed(0, 20, 10), fixed(0, 30, 2)]),
+            6 => (
+                1,
+                vec![
+                    fixed(0, 0, 8),
+                    fixed(0, 8, 8),
+                    fixed(0, 16, 8),
+                    fixed(0, 24, 8),
+                ],
+            ),
+            7 => (
+                1,
+                vec![
+                    fixed(0, 0, 10),
+                    fixed(0, 10, 10),
+                    fixed(0, 20, 10),
+                    fixed(0, 30, 2),
+                ],
+            ),
             16 => (1, vec![fixed(0, 0, 11), fixed(0, 11, 11), fixed(0, 22, 10)]),
             17 => (1, vec![fixed(0, 0, 10), fixed(0, 10, 11), fixed(0, 21, 11)]),
             24 => (1, vec![fixed(0, 0, 16)]),
             25 => (1, vec![fixed(0, 0, 16), fixed(0, 16, 16)]),
-            26 => (2, vec![fixed(0, 0, 16), fixed(0, 16, 16), fixed(1, 0, 16), fixed(1, 16, 16)]),
+            26 => (
+                2,
+                vec![
+                    fixed(0, 0, 16),
+                    fixed(0, 16, 16),
+                    fixed(1, 0, 16),
+                    fixed(1, 16, 16),
+                ],
+            ),
             30 => (1, vec![half(0, false)]),
             31 => (1, vec![half(0, false), half(0, true)]),
-            32 => (2, vec![half(0, false), half(0, true), half(1, false), half(1, true)]),
+            32 => (
+                2,
+                vec![half(0, false), half(0, true), half(1, false), half(1, true)],
+            ),
             33 => (1, vec![fixed(0, 0, 32)]),
             34 => (2, vec![fixed(0, 0, 32), fixed(1, 0, 32)]),
-            35 => (4, vec![fixed(0, 0, 32), fixed(1, 0, 32), fixed(2, 0, 32), fixed(3, 0, 32)]),
+            35 => (
+                4,
+                vec![
+                    fixed(0, 0, 32),
+                    fixed(1, 0, 32),
+                    fixed(2, 0, 32),
+                    fixed(3, 0, 32),
+                ],
+            ),
             36 => (1, vec![float(0)]),
             37 => (2, vec![float(0), float(1)]),
             38 => (4, vec![float(0), float(1), float(2), float(3)]),
@@ -767,8 +892,17 @@ impl<'a> Gen<'a> {
                 return;
             }
             FetchOp::SetGradientsHorz | FetchOp::SetGradientsVert => {
-                let n = if op == FetchOp::SetGradientsHorz { "grad_h" } else { "grad_v" };
-                self.line(&format!("{n} = vec4<f32>({src}.{}{}{}, 0.0);", sc(0), sc(1), sc(2)));
+                let n = if op == FetchOp::SetGradientsHorz {
+                    "grad_h"
+                } else {
+                    "grad_v"
+                };
+                self.line(&format!(
+                    "{n} = vec4<f32>({src}.{}{}{}, 0.0);",
+                    sc(0),
+                    sc(1),
+                    sc(2)
+                ));
                 return;
             }
             FetchOp::GetBorderColorFrac => {
@@ -800,7 +934,10 @@ impl<'a> Gen<'a> {
             2 => TextureDim::D3,
             _ => TextureDim::Cube,
         };
-        let tu = TextureUse { slot: slot as u8, dim: use_dim };
+        let tu = TextureUse {
+            slot: slot as u8,
+            dim: use_dim,
+        };
         if !self.info.textures.contains(&tu) {
             self.info.textures.push(tu);
         }
@@ -814,7 +951,12 @@ impl<'a> Gen<'a> {
             0 => self.line(&format!("var tc = vec2<f32>({src}.{}, 0.5);", sc(0))),
             1 => self.line(&format!("var tc = {src}.{}{};", sc(0), sc(1))),
             2 => self.line(&format!("var tc = {src}.{}{}{};", sc(0), sc(1), sc(2))),
-            _ => self.line(&format!("var tc = cube_dir({src}.{}{}{});", sc(0), sc(1), sc(2))),
+            _ => self.line(&format!(
+                "var tc = cube_dir({src}.{}{}{});",
+                sc(0),
+                sc(1),
+                sc(2)
+            )),
         }
         let point = op == FetchOp::TextureFetch && f.tf_mag_filter() == 0 && f.tf_min_filter() == 0;
         let has_off = match dim {
@@ -822,7 +964,8 @@ impl<'a> Gen<'a> {
             3 => false,
             _ => off[..ncomp].iter().any(|&o| o != 0),
         };
-        let needs_dims = dim != 3 && (f.tf_denorm() || has_off || point || op != FetchOp::TextureFetch);
+        let needs_dims =
+            dim != 3 && (f.tf_denorm() || has_off || point || op != FetchOp::TextureFetch);
         if needs_dims {
             self.line(&format!("let td = {cty}(textureDimensions({tex}));"));
             if f.tf_denorm() {
@@ -835,7 +978,11 @@ impl<'a> Gen<'a> {
             if has_off {
                 let o = match dim {
                     0 => format!("vec2<f32>({}, 0.0)", flt(off[0] as f32 * 0.5)),
-                    1 => format!("vec2<f32>({}, {})", flt(off[0] as f32 * 0.5), flt(off[1] as f32 * 0.5)),
+                    1 => format!(
+                        "vec2<f32>({}, {})",
+                        flt(off[0] as f32 * 0.5),
+                        flt(off[1] as f32 * 0.5)
+                    ),
                     _ => format!(
                         "vec3<f32>({}, {}, {})",
                         flt(off[0] as f32 * 0.5),
@@ -904,13 +1051,20 @@ impl<'a> Gen<'a> {
         }
         let call = if f.tf_use_register_gradients() {
             let (gh, gv) = match dim {
-                0 => ("vec2<f32>(grad_h.x, 0.0)".to_string(), "vec2<f32>(grad_v.x, 0.0)".to_string()),
+                0 => (
+                    "vec2<f32>(grad_h.x, 0.0)".to_string(),
+                    "vec2<f32>(grad_v.x, 0.0)".to_string(),
+                ),
                 1 => ("grad_h.xy".into(), "grad_v.xy".into()),
                 _ => ("grad_h.xyz".into(), "grad_v.xyz".into()),
             };
             format!("textureSampleGrad({tex}, {smp}, tc, {gh}, {gv})")
         } else if !f.tf_use_computed_lod() || !self.pixel {
-            let l = if lod.is_empty() { "0.0".to_string() } else { lod };
+            let l = if lod.is_empty() {
+                "0.0".to_string()
+            } else {
+                lod
+            };
             format!("textureSampleLevel({tex}, {smp}, tc, {l})")
         } else if !lod.is_empty() {
             format!("textureSampleBias({tex}, {smp}, tc, {lod})")
@@ -1134,7 +1288,9 @@ impl<'a> Gen<'a> {
                     CfOp::CondJmp => {
                         let t = tgt(cf.address13());
                         match branch_cond(&cf) {
-                            Some(c) => self.line(&format!("if ({c}) {{ pc = {t}u; }} else {{ pc = {next}u; }}")),
+                            Some(c) => self.line(&format!(
+                                "if ({c}) {{ pc = {t}u; }} else {{ pc = {next}u; }}"
+                            )),
                             None => self.line(&format!("pc = {t}u;")),
                         }
                         terminated = true;
@@ -1144,7 +1300,8 @@ impl<'a> Gen<'a> {
                         let t = tgt(cf.address13());
                         let call = format!("cs[csp & 3u] = {next}u; csp = csp + 1u; pc = {t}u;");
                         match branch_cond(&cf) {
-                            Some(c) => self.line(&format!("if ({c}) {{ {call} }} else {{ pc = {next}u; }}")),
+                            Some(c) => self
+                                .line(&format!("if ({c}) {{ {call} }} else {{ pc = {next}u; }}")),
                             None => self.line(&call),
                         }
                         terminated = true;
@@ -1170,7 +1327,9 @@ impl<'a> Gen<'a> {
                                 "if (lc{d} == 0u) {{ aL = al{d}; pc = {skip}u; }} else {{ pc = {next}u; }}"
                             ));
                         } else {
-                            self.line(&format!("if (lc{d} == 0u) {{ pc = {skip}u; }} else {{ pc = {next}u; }}"));
+                            self.line(&format!(
+                                "if (lc{d} == 0u) {{ pc = {skip}u; }} else {{ pc = {next}u; }}"
+                            ));
                         }
                         self.ind -= 1;
                         self.line("}");
@@ -1190,8 +1349,14 @@ impl<'a> Gen<'a> {
                         if cf.loop_predicated_break() {
                             brk = format!("{brk} || p0 == {}", cf.condition());
                         }
-                        let restore = if rep { String::new() } else { format!("aL = al{d}; ") };
-                        self.line(&format!("if ({brk}) {{ {restore}pc = {next}u; }} else {{ pc = {body}u; }}"));
+                        let restore = if rep {
+                            String::new()
+                        } else {
+                            format!("aL = al{d}; ")
+                        };
+                        self.line(&format!(
+                            "if ({brk}) {{ {restore}pc = {next}u; }} else {{ pc = {body}u; }}"
+                        ));
                         self.ind -= 1;
                         self.line("}");
                         terminated = true;
@@ -1245,7 +1410,11 @@ impl<'a> Gen<'a> {
                 3 => format!("cube_{slot}"),
                 _ => format!("2d_{slot}"),
             };
-            let _ = writeln!(w, "@group({}) @binding({b}) var t{n}: {ty};", binding::TEX_SET);
+            let _ = writeln!(
+                w,
+                "@group({}) @binding({b}) var t{n}: {ty};",
+                binding::TEX_SET
+            );
             let _ = writeln!(w, "@group({SAMPLER_SET}) @binding({b}) var s{n}: sampler;");
         }
         w += "\n";
@@ -1263,14 +1432,21 @@ impl<'a> Gen<'a> {
             }
         }
         *l += "    var ps: f32 = 0.0;\n    var p0: bool = false;\n    var a0: i32 = 0;\n    var aL: i32 = 0;\n";
-        *l += "    var tex_lod: f32 = 0.0;\n    var grad_h: vec4<f32>;\n    var grad_v: vec4<f32>;\n";
+        *l +=
+            "    var tex_lod: f32 = 0.0;\n    var grad_h: vec4<f32>;\n    var grad_v: vec4<f32>;\n";
         for d in 0..self.loop_depth_max {
             let _ = writeln!(l, "    var lc{d}: u32 = 0u;\n    var al{d}: i32 = 0;");
         }
         if self.uses_calls {
             *l += "    var cs: array<u32, 4>;\n    var csp: u32 = 0u;\n";
         }
-        let r = |i: u32, arr: bool| if arr { format!("r[{i}]") } else { format!("r{i}") };
+        let r = |i: u32, arr: bool| {
+            if arr {
+                format!("r[{i}]")
+            } else {
+                format!("r{i}")
+            }
+        };
         if pixel {
             *l += "    var killed: bool = false;\n";
             for i in 0..4 {
@@ -1294,7 +1470,11 @@ impl<'a> Gen<'a> {
                 let _ = writeln!(l, "    var o{i}: vec4<f32>;");
             }
             // A vertex shader starts with the vertex index in r0.x.
-            let _ = writeln!(l, "    {} = vec4<f32>(f32(vertex_index), 0.0, 0.0, 0.0);", r(0, self.reg_array));
+            let _ = writeln!(
+                l,
+                "    {} = vec4<f32>(f32(vertex_index), 0.0, 0.0, 0.0);",
+                r(0, self.reg_array)
+            );
         }
 
         if pixel {
@@ -1353,7 +1533,11 @@ impl<'a> Gen<'a> {
             w += &locals;
             w += &self.body;
             w += "    var out: VsOut;\n    var p = o_pos;\n";
-            let _ = writeln!(w, "    if ((sys.flags & {}u) != 0u) {{ p.w = 1.0 / p.w; }}", crate::FLAG_W_IS_RCP);
+            let _ = writeln!(
+                w,
+                "    if ((sys.flags & {}u) != 0u) {{ p.w = 1.0 / p.w; }}",
+                crate::FLAG_W_IS_RCP
+            );
             w += "    out.pos = vec4<f32>(p.xyz * sys.ndc_scale.xyz + sys.ndc_offset.xyz * p.w, p.w);\n";
             for i in 0..16 {
                 let _ = writeln!(w, "    out.o{i} = o{i};");
@@ -1524,13 +1708,24 @@ fn tex_signs(v: vec4<f32>, slot: u32) -> vec4<f32> {
 /// The helpers `code` calls, with what they call.
 fn helpers(code: &str) -> String {
     fn name(h: &str) -> &str {
-        let decl = h.lines().find_map(|l| l.strip_prefix("fn ").or_else(|| l.strip_prefix("const "))).unwrap_or("");
-        decl.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("")
+        let decl = h
+            .lines()
+            .find_map(|l| l.strip_prefix("fn ").or_else(|| l.strip_prefix("const ")))
+            .unwrap_or("");
+        decl.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("")
     }
     let uses = |text: &str, n: &str| {
         text.match_indices(n).any(|(i, _)| {
-            let before = text[..i].chars().last().is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
-            let after = text[i + n.len()..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            let before = text[..i]
+                .chars()
+                .last()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            let after = text[i + n.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
             before && after
         })
     };
@@ -1544,7 +1739,13 @@ fn helpers(code: &str) -> String {
             }
         }
     }
-    HELPERS.iter().zip(used).filter(|(_, u)| *u).map(|(h, _)| *h).collect::<Vec<_>>().join("")
+    HELPERS
+        .iter()
+        .zip(used)
+        .filter(|(_, u)| *u)
+        .map(|(h, _)| *h)
+        .collect::<Vec<_>>()
+        .join("")
 }
 
 const ALPHA_TEST: &str = r#"    if (sys.alpha_func != 7u) {

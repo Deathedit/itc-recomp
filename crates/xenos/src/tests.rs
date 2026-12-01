@@ -67,7 +67,12 @@ struct A {
 }
 impl A {
     fn new(vop: u32, sop: u32) -> A {
-        A { vop, sop, src: [(0, true, 0, false); 3], ..Default::default() }
+        A {
+            vop,
+            sop,
+            src: [(0, true, 0, false); 3],
+            ..Default::default()
+        }
     }
     fn words(&self) -> [u32; 3] {
         let d0 = self.vdst
@@ -102,11 +107,17 @@ impl A {
 /// One exec_end clause of ALU instructions.
 fn alu_prog(instrs: &[A]) -> Vec<u32> {
     let words: Vec<[u32; 3]> = instrs.iter().map(A::words).collect();
-    program(&[cf_exec(EXEC_END, first_slot(1), instrs.len() as u32, 0)], &words)
+    program(
+        &[cf_exec(EXEC_END, first_slot(1), instrs.len() as u32, 0)],
+        &words,
+    )
 }
 
 fn ps_opts() -> Options {
-    Options { interpolator_count: 4, ps_param_gen: None }
+    Options {
+        interpolator_count: 4,
+        ps_param_gen: None,
+    }
 }
 
 fn wgsl(ucode: &[u32], stage: Stage) -> String {
@@ -129,16 +140,33 @@ fn compiles(ucode: &[u32], stage: Stage) -> crate::Translated {
 pub(crate) fn spirv_val(spirv: &[u32], context: &str) {
     use std::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
-    let Ok(out) = std::process::Command::new("spirv-val").arg("--version").output() else { return };
+    let Ok(out) = std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+    else {
+        return;
+    };
     if !out.status.success() {
         return;
     }
-    let path = std::env::temp_dir().join(format!("xenos-unit-{}-{}.spv", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let path = std::env::temp_dir().join(format!(
+        "xenos-unit-{}-{}.spv",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
     let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
     std::fs::write(&path, bytes).unwrap();
-    let r = std::process::Command::new("spirv-val").args(["--target-env", "vulkan1.1"]).arg(&path).output().unwrap();
+    let r = std::process::Command::new("spirv-val")
+        .args(["--target-env", "vulkan1.1"])
+        .arg(&path)
+        .output()
+        .unwrap();
     let _ = std::fs::remove_file(&path);
-    assert!(r.status.success(), "spirv-val: {}\n{context}", String::from_utf8_lossy(&r.stderr));
+    assert!(
+        r.status.success(),
+        "spirv-val: {}\n{context}",
+        String::from_utf8_lossy(&r.stderr)
+    );
 }
 
 // ---------------------------------------------------------------- decoder
@@ -156,7 +184,14 @@ fn cf_pair_known_words() {
     assert_eq!(cfs[1].op(), CfOp::Alloc);
     assert_eq!(cfs[1].alloc_type(), 1);
     // DrawScreenPS.xpu, second pair: exece addr=3 count=1 + nop.
-    let cfs = ucode::decode_cf(&[0x0001_1002, 0x0000_1200, 0xC400_0000, 0x0000_1003, 0x0000_2200, 0]);
+    let cfs = ucode::decode_cf(&[
+        0x0001_1002,
+        0x0000_1200,
+        0xC400_0000,
+        0x0000_1003,
+        0x0000_2200,
+        0,
+    ]);
     assert_eq!(cfs.len(), 4);
     assert_eq!(cfs[2].op(), CfOp::ExecEnd);
     assert_eq!((cfs[2].exec_address(), cfs[2].exec_count()), (3, 1));
@@ -177,12 +212,24 @@ fn cf_conditions_and_loops() {
     );
     let cfs = ucode::decode_cf(&w);
     assert_eq!(cfs[0].op(), CfOp::CondExecPredClean);
-    assert_eq!(cfs[0].exec_cond(), ExecCond::Bool { index: 208, value: true });
+    assert_eq!(
+        cfs[0].exec_cond(),
+        ExecCond::Bool {
+            index: 208,
+            value: true
+        }
+    );
     assert_eq!(cfs[1].op(), CfOp::CondJmp);
     assert!(cfs[1].jmp_predicated() && !cfs[1].condition() && !cfs[1].jmp_unconditional());
     assert_eq!(cfs[1].address13(), 5);
-    assert_eq!((cfs[2].op(), cfs[2].address13(), cfs[2].loop_id()), (CfOp::LoopStart, 4, 16));
-    assert_eq!((cfs[3].op(), cfs[3].address13(), cfs[3].loop_id()), (CfOp::LoopEnd, 3, 16));
+    assert_eq!(
+        (cfs[2].op(), cfs[2].address13(), cfs[2].loop_id()),
+        (CfOp::LoopStart, 4, 16)
+    );
+    assert_eq!(
+        (cfs[3].op(), cfs[3].address13(), cfs[3].loop_id()),
+        (CfOp::LoopEnd, 3, 16)
+    );
 }
 
 #[test]
@@ -199,10 +246,30 @@ fn vertex_fetch_known_word() {
     // A synthetic one with every field set.
     let w1 = 0x688 | 1 << 12 | 1 << 13 | 1 << 15 | 26 << 16 | ((-3i32 as u32) & 63) << 24 | 1 << 30;
     let w2 = 12 | ((-5i32 as u32) & 0x7F_FFFF) << 8;
-    let f = Fetch([3 << 5 | 7 << 12 | 1 << 19 | 4 << 20 | 2 << 25 | 1 << 30, w1, w2]);
-    assert_eq!((f.src_reg(), f.dst_reg(), f.vf_constant(), f.vf_src_swizzle()), (3, 7, 14, 1));
+    let f = Fetch([
+        3 << 5 | 7 << 12 | 1 << 19 | 4 << 20 | 2 << 25 | 1 << 30,
+        w1,
+        w2,
+    ]);
+    assert_eq!(
+        (
+            f.src_reg(),
+            f.dst_reg(),
+            f.vf_constant(),
+            f.vf_src_swizzle()
+        ),
+        (3, 7, 14, 1)
+    );
     assert!(f.vf_signed() && f.vf_integer() && f.vf_index_rounded() && f.vf_mini());
-    assert_eq!((f.vf_format(), f.vf_exp_adjust(), f.vf_stride(), f.vf_offset()), (26, -3, 12, -5));
+    assert_eq!(
+        (
+            f.vf_format(),
+            f.vf_exp_adjust(),
+            f.vf_stride(),
+            f.vf_offset()
+        ),
+        (26, -3, 12, -5)
+    );
 }
 
 #[test]
@@ -213,11 +280,18 @@ fn texture_fetch_known_word() {
     assert_eq!((f.src_reg(), f.dst_reg(), f.tf_slot()), (0, 1, 0));
     assert_eq!(f.tf_src_swizzle(), 0b00_01_00);
     assert_eq!(f.dst_swizzle(), 0x688);
-    assert_eq!((f.tf_mag_filter(), f.tf_min_filter(), f.tf_mip_filter()), (3, 3, 3));
+    assert_eq!(
+        (f.tf_mag_filter(), f.tf_min_filter(), f.tf_mip_filter()),
+        (3, 3, 3)
+    );
     assert!(f.tf_use_computed_lod() && !f.tf_use_register_lod());
     assert_eq!(f.tf_dimension(), 1);
     assert_eq!(f.tf_offset(), [0, 0, 0]);
-    let f = Fetch([1, 0, 3 << 14 | ((-2i32 as u32) & 31) << 16 | 3 << 21 | ((-16i32 as u32) & 31) << 26 | (8 << 2)]);
+    let f = Fetch([
+        1,
+        0,
+        3 << 14 | ((-2i32 as u32) & 31) << 16 | 3 << 21 | ((-16i32 as u32) & 31) << 26 | (8 << 2),
+    ]);
     assert_eq!(f.tf_dimension(), 3);
     assert_eq!(f.tf_offset(), [-2, 3, -16]);
     assert_eq!(f.tf_lod_bias(), 8);
@@ -228,7 +302,14 @@ fn alu_known_word() {
     // DrawScreenPS.xpu address 3: max oC0, r1, r1 (+ retain_prev).
     let a = Alu([0xC80F_8000, 0, 0xC201_0100]);
     assert!(a.export_data());
-    assert_eq!((a.vector_dest(), a.vector_write_mask(), a.scalar_write_mask()), (0, 0xF, 0));
+    assert_eq!(
+        (
+            a.vector_dest(),
+            a.vector_write_mask(),
+            a.scalar_write_mask()
+        ),
+        (0, 0xF, 0)
+    );
     assert_eq!((a.vector_op(), a.scalar_op()), (vop::MAX, sop::RETAIN_PREV));
     assert_eq!((a.src_reg(1), a.src_reg(2)), (1, 1));
     assert!(a.src_is_temp(1) && a.src_is_temp(2) && !a.src_is_temp(3));
@@ -238,16 +319,44 @@ fn alu_known_word() {
     b.sdst = 9;
     b.vmask = 0b1010;
     b.smask = 0b0001;
-    b.src = [(3, true, 0x1B, true), (200, false, 0, false), (17, false, 0xE4, false)];
+    b.src = [
+        (3, true, 0x1B, true),
+        (200, false, 0, false),
+        (17, false, 0xE4, false),
+    ];
     b.pred = Some(true);
     b.c0rel = true;
     b.a0rel = true;
     let a = Alu(b.words());
-    assert_eq!((a.vector_dest(), a.scalar_dest(), a.vector_write_mask(), a.scalar_write_mask()), (5, 9, 0b1010, 1));
+    assert_eq!(
+        (
+            a.vector_dest(),
+            a.scalar_dest(),
+            a.vector_write_mask(),
+            a.scalar_write_mask()
+        ),
+        (5, 9, 0b1010, 1)
+    );
     assert_eq!((a.vector_op(), a.scalar_op()), (vop::MAD, sop::MULSC1));
-    assert_eq!((a.src_reg(1), a.src_swizzle(1), a.src_negate(1)), (3, 0x1B, true));
-    assert_eq!((a.src_reg(2), a.src_is_temp(2), a.src_reg(3), a.src_swizzle(3)), (200, false, 17, 0xE4));
-    assert!(a.is_predicated() && a.pred_condition() && a.const0_relative() && a.const_address_register_relative());
+    assert_eq!(
+        (a.src_reg(1), a.src_swizzle(1), a.src_negate(1)),
+        (3, 0x1B, true)
+    );
+    assert_eq!(
+        (
+            a.src_reg(2),
+            a.src_is_temp(2),
+            a.src_reg(3),
+            a.src_swizzle(3)
+        ),
+        (200, false, 17, 0xE4)
+    );
+    assert!(
+        a.is_predicated()
+            && a.pred_condition()
+            && a.const0_relative()
+            && a.const_address_register_relative()
+    );
     // src2 is the first constant: slot 0; src3 the second: slot 1.
     assert_eq!((a.const_slot(2), a.const_slot(3)), (0, 1));
 }
@@ -259,10 +368,17 @@ fn disassembly_mentions_everything() {
     a.smask = 0x1;
     a.vdst = 2;
     a.sdst = 2;
-    a.src = [(1, true, 0, false), (1, true, 0, false), (2 | 0x80, true, 0, false)];
+    a.src = [
+        (1, true, 0, false),
+        (1, true, 0, false),
+        (2 | 0x80, true, 0, false),
+    ];
     let text = ucode::disassemble(&alu_prog(&[a]), true);
     assert!(text.contains("exece addr=1 count=1"), "{text}");
-    assert!(text.contains("dp3 r2.___w, r1, r1  +  rsq r2.x___, |r2|.w"), "{text}");
+    assert!(
+        text.contains("dp3 r2.___w, r1, r1  +  rsq r2.x___, |r2|.w"),
+        "{text}"
+    );
 }
 
 // ---------------------------------------------------------------- semantics
@@ -275,13 +391,20 @@ fn alu_operands_are_read_before_writes() {
     a.smask = 1;
     a.vdst = 0;
     a.sdst = 1;
-    a.src = [(1, true, 0, false), (2, true, 0, false), (0, true, 0, false)];
+    a.src = [
+        (1, true, 0, false),
+        (2, true, 0, false),
+        (0, true, 0, false),
+    ];
     let w = wgsl(&alu_prog(&[a]), Stage::Pixel);
     let read = w.find("let sa = r0.w;").expect(&w);
     let write = w.find("r0 = vr;").expect(&w);
     assert!(read < write, "{w}");
     assert!(w.contains("let sb = r0.x;"), "{w}");
-    assert!(w.contains("r1 = select(r1, vec4<f32>(sr), vec4<bool>(true, false, false, false));"), "{w}");
+    assert!(
+        w.contains("r1 = select(r1, vec4<f32>(sr), vec4<bool>(true, false, false, false));"),
+        "{w}"
+    );
     compiles(&alu_prog(&[a]), Stage::Pixel);
 }
 
@@ -293,20 +416,54 @@ fn xenos_multiplies_and_compares() {
         a.smask = 0x1;
         a.vdst = 1;
         a.sdst = 2;
-        a.src = [(0, true, 0, false), (1, true, 0, false), (2, true, 0, false)];
+        a.src = [
+            (0, true, 0, false),
+            (1, true, 0, false),
+            (2, true, 0, false),
+        ];
         a
     };
     let cases: &[(u32, u32, &str, &str)] = &[
         (vop::MUL, sop::MULS, "xmul4(v1, v2)", "xmul1(sa, sb)"),
-        (vop::MAD, sop::MULS_PREV, "xmul4(v1, v2) + v3", "xmul1(sa, ps)"),
-        (vop::DP4, sop::MULS_PREV2, "vec4<f32>(xdp4(v1, v2))", "xmuls_prev2(sa, sb, ps)"),
-        (vop::DP2ADD, sop::ADDS_PREV, "vec4<f32>(xdp2(v1, v2) + v3.x)", "sa + ps"),
+        (
+            vop::MAD,
+            sop::MULS_PREV,
+            "xmul4(v1, v2) + v3",
+            "xmul1(sa, ps)",
+        ),
+        (
+            vop::DP4,
+            sop::MULS_PREV2,
+            "vec4<f32>(xdp4(v1, v2))",
+            "xmuls_prev2(sa, sb, ps)",
+        ),
+        (
+            vop::DP2ADD,
+            sop::ADDS_PREV,
+            "vec4<f32>(xdp2(v1, v2) + v3.x)",
+            "sa + ps",
+        ),
         (vop::MAX, sop::MAXS, "xmax4(v1, v2)", "xmax1(sa, sb)"),
         (vop::MIN, sop::MINS, "xmin4(v1, v2)", "xmin1(sa, sb)"),
         (vop::SGE, sop::SGES, "b2f4(v1 >= v2)", "b2f1(sa >= 0.0)"),
-        (vop::CNDGT, sop::RCPC, "select(v3, v2, v1 > vec4<f32>(0.0))", "xclampmax(1.0 / sa)"),
-        (vop::MAX4, sop::RSQF, "vec4<f32>(xmax4c(v1))", "xflushinf(inverseSqrt(sa))"),
-        (vop::DST, sop::LOGC, "vec4<f32>(1.0, xmul1(v1.y, v2.y), v1.z, v2.w)", "xclampmax(log2(sa))"),
+        (
+            vop::CNDGT,
+            sop::RCPC,
+            "select(v3, v2, v1 > vec4<f32>(0.0))",
+            "xclampmax(1.0 / sa)",
+        ),
+        (
+            vop::MAX4,
+            sop::RSQF,
+            "vec4<f32>(xmax4c(v1))",
+            "xflushinf(inverseSqrt(sa))",
+        ),
+        (
+            vop::DST,
+            sop::LOGC,
+            "vec4<f32>(1.0, xmul1(v1.y, v2.y), v1.z, v2.w)",
+            "xclampmax(log2(sa))",
+        ),
         (vop::FRC, sop::SUBS_PREV, "fract(v1)", "sa - ps"),
         (vop::CUBE, sop::EXP, "xcube(v1, v2)", "exp2(sa)"),
     ];
@@ -320,7 +477,10 @@ fn xenos_multiplies_and_compares() {
     }
     // The helpers themselves: 0 times anything is 0.
     let w = wgsl(&alu_prog(&[mk(vop::MUL, sop::MULS)]), Stage::Pixel);
-    assert!(w.contains("select(a * b, vec4<f32>(0.0), (a == vec4<f32>(0.0)) | (b == vec4<f32>(0.0)))"), "{w}");
+    assert!(
+        w.contains("select(a * b, vec4<f32>(0.0), (a == vec4<f32>(0.0)) | (b == vec4<f32>(0.0)))"),
+        "{w}"
+    );
 }
 
 #[test]
@@ -348,10 +508,16 @@ fn predicate_ops() {
     let p = alu_prog(&[a, b, c]);
     let w = wgsl(&p, Stage::Pixel);
     assert!(w.contains("let vp = v1.w == 0.0 && v2.w == 0.0;"), "{w}");
-    assert!(w.contains("vec4<f32>(select(v1.x + 1.0, 0.0, v1.x == 0.0 && v2.x == 0.0))"), "{w}");
+    assert!(
+        w.contains("vec4<f32>(select(v1.x + 1.0, 0.0, v1.x == 0.0 && v2.x == 0.0))"),
+        "{w}"
+    );
     assert!(w.contains("if (p0) {"), "{w}");
     assert!(w.contains("if (!p0) {"), "{w}");
-    assert!(w.contains("select(select(sa, 1.0, sa == 0.0), 0.0, sp)"), "{w}");
+    assert!(
+        w.contains("select(select(sa, 1.0, sa == 0.0), 0.0, sp)"),
+        "{w}"
+    );
     assert!(w.contains("let sp = sa - 1.0 <= 0.0;"), "{w}");
     assert!(w.contains("p0 = sp;") && w.contains("p0 = vp;"), "{w}");
     compiles(&p, Stage::Pixel);
@@ -396,7 +562,10 @@ fn exports_fill_overlap_with_one_and_zero() {
     wds[0] |= 1 << 14;
     let p = program(&[cf_exec(EXEC_END, 1, 1, 0)], &[wds]);
     let w = wgsl(&p, Stage::Vertex);
-    assert!(w.contains("o_pos = vec4<f32>(vr.x, vr.y, 0.0, 0.0);"), "{w}");
+    assert!(
+        w.contains("o_pos = vec4<f32>(vr.x, vr.y, 0.0, 0.0);"),
+        "{w}"
+    );
     // VS exports: interpolators, point size.
     let mut c = A::new(vop::ADD, sop::RETAIN_PREV);
     c.export = true;
@@ -408,8 +577,14 @@ fn exports_fill_overlap_with_one_and_zero() {
     let t = compiles(&alu_prog(&[c, d]), Stage::Vertex);
     assert_eq!(t.info.interpolators, 6);
     assert!(t.info.writes_point_size);
-    assert!(t.wgsl.contains("out.point_size = select(sys.point_size, o_pts.x, o_pts.x > 0.0);"));
-    assert!(t.wgsl.contains("sys.ndc_scale.xyz + sys.ndc_offset.xyz * p.w"));
+    assert!(
+        t.wgsl
+            .contains("out.point_size = select(sys.point_size, o_pts.x, o_pts.x > 0.0);")
+    );
+    assert!(
+        t.wgsl
+            .contains("sys.ndc_scale.xyz + sys.ndc_offset.xyz * p.w")
+    );
 }
 
 #[test]
@@ -440,23 +615,40 @@ fn relative_constants_and_registers() {
     let mut a = A::new(vop::MUL, sop::RETAIN_PREV);
     a.vmask = 0xF;
     a.vdst = 1;
-    a.src = [(7, false, 0, false), (2 | 0x40, true, 0, false), (0, true, 0, false)];
+    a.src = [
+        (7, false, 0, false),
+        (2 | 0x40, true, 0, false),
+        (0, true, 0, false),
+    ];
     a.c0rel = true;
     a.a0rel = true;
     let p = alu_prog(&[a]);
     let w = wgsl(&p, Stage::Pixel);
-    assert!(w.contains("let v1 = fc[256u + (u32(7 + a0) & 255u)];"), "{w}");
+    assert!(
+        w.contains("let v1 = fc[256u + (u32(7 + a0) & 255u)];"),
+        "{w}"
+    );
     assert!(w.contains("let v2 = r[u32(2 + aL) & 127u];"), "{w}");
     assert!(w.contains("var r: array<vec4<f32>, 128>;"), "{w}");
     compiles(&p, Stage::Pixel);
     // Second constant operand uses const1_relative; vertex shader constants at 0.
     let mut b = A::new(vop::ADD, sop::RETAIN_PREV);
     b.vmask = 0xF;
-    b.src = [(3, false, 0, false), (9, false, 0, false), (0, true, 0, false)];
+    b.src = [
+        (3, false, 0, false),
+        (9, false, 0, false),
+        (0, true, 0, false),
+    ];
     let mut wd = b.words();
     wd[1] |= 1 << 30;
-    let w = wgsl(&program(&[cf_exec(EXEC_END, 1, 1, 0)], &[wd]), Stage::Vertex);
-    assert!(w.contains("let v1 = fc[3];") && w.contains("let v2 = fc[0u + (u32(9 + aL) & 255u)];"), "{w}");
+    let w = wgsl(
+        &program(&[cf_exec(EXEC_END, 1, 1, 0)], &[wd]),
+        Stage::Vertex,
+    );
+    assert!(
+        w.contains("let v1 = fc[3];") && w.contains("let v2 = fc[0u + (u32(9 + aL) & 255u)];"),
+        "{w}"
+    );
 }
 
 #[test]
@@ -465,8 +657,14 @@ fn maxa_sets_a0_after_reading() {
     a.vmask = 0xF;
     a.smask = 0;
     let w = wgsl(&alu_prog(&[a]), Stage::Vertex);
-    assert!(w.contains("let va0 = i32(clamp(floor(v1.w + 0.5), -256.0, 255.0));"), "{w}");
-    assert!(w.contains("let sa0 = i32(clamp(floor(sa + 0.5), -256.0, 255.0));"), "{w}");
+    assert!(
+        w.contains("let va0 = i32(clamp(floor(v1.w + 0.5), -256.0, 255.0));"),
+        "{w}"
+    );
+    assert!(
+        w.contains("let sa0 = i32(clamp(floor(sa + 0.5), -256.0, 255.0));"),
+        "{w}"
+    );
     assert!(w.find("a0 = sa0;").unwrap() > w.find("let sr").unwrap());
 }
 
@@ -491,8 +689,18 @@ fn structured_control_flow() {
     );
     let t = compiles(&p, Stage::Vertex);
     assert!(!t.wgsl.contains("switch pc"), "{}", t.wgsl);
-    assert!(t.wgsl.contains("if (!(!(((bl.bools[0][0] >> 3u) & 1u) != 0u))) {"), "{}", t.wgsl);
-    assert!(t.wgsl.contains("if ((((bl.bools[0][0] >> 5u) & 1u) != 0u)) {"), "{}", t.wgsl);
+    assert!(
+        t.wgsl
+            .contains("if (!(!(((bl.bools[0][0] >> 3u) & 1u) != 0u))) {"),
+        "{}",
+        t.wgsl
+    );
+    assert!(
+        t.wgsl
+            .contains("if ((((bl.bools[0][0] >> 5u) & 1u) != 0u)) {"),
+        "{}",
+        t.wgsl
+    );
 }
 
 #[test]
@@ -502,7 +710,11 @@ fn loops_and_backward_jumps() {
     let mut a = A::new(vop::ADD, sop::RETAIN_PREV);
     a.vmask = 0xF;
     a.vdst = 4;
-    a.src = [(1 | 0x40, true, 0, false), (2, true, 0, false), (0, true, 0, false)];
+    a.src = [
+        (1 | 0x40, true, 0, false),
+        (2, true, 0, false),
+        (0, true, 0, false),
+    ];
     let p = program(
         &[
             cf_exec(EXEC, s, 1, 0),
@@ -519,9 +731,18 @@ fn loops_and_backward_jumps() {
     let w = &t.wgsl;
     assert!(w.contains("switch pc"), "{w}");
     assert!(w.contains("let lk = bl.loops[0][2];"), "{w}");
-    assert!(w.contains("if (lc0 == 0u) { aL = al0; pc = 4u; } else { pc = 2u; }"), "{w}");
-    assert!(w.contains("aL = aL + (bitcast<i32>(lk << 8u) >> 24u);"), "{w}");
-    assert!(w.contains("if (lc0 == 0u) { aL = al0; pc = 4u; } else { pc = 2u; }"), "{w}");
+    assert!(
+        w.contains("if (lc0 == 0u) { aL = al0; pc = 4u; } else { pc = 2u; }"),
+        "{w}"
+    );
+    assert!(
+        w.contains("aL = aL + (bitcast<i32>(lk << 8u) >> 24u);"),
+        "{w}"
+    );
+    assert!(
+        w.contains("if (lc0 == 0u) { aL = al0; pc = 4u; } else { pc = 2u; }"),
+        "{w}"
+    );
     assert!(w.contains("pc = 6u;"), "{w}");
 }
 
@@ -553,7 +774,9 @@ fn calls_and_nested_loops_compile() {
 
 #[test]
 fn vertex_fetch_formats() {
-    let formats = [2u32, 6, 7, 16, 17, 24, 25, 26, 30, 31, 32, 33, 34, 35, 36, 37, 38, 57];
+    let formats = [
+        2u32, 6, 7, 16, 17, 24, 25, 26, 30, 31, 32, 33, 34, 35, 36, 37, 38, 57,
+    ];
     for &fmt in &formats {
         for &(signed, int) in &[(false, false), (true, false), (true, true), (false, true)] {
             // vfetch r1.xyzw, r0.x, vf95, stride 4, offset 1, exp_adjust 2 (fixed formats)
@@ -565,7 +788,10 @@ fn vertex_fetch_formats() {
             assert_eq!(t.info.vertex_fetch_constants, vec![95]);
             assert!(t.info.notes.is_empty(), "format {fmt}: {:?}", t.info.notes);
             let w = &t.wgsl;
-            assert!(w.contains("let vc = fk[47];") && w.contains("u32(vi * 4 + 1)"), "{w}");
+            assert!(
+                w.contains("let vc = fk[47];") && w.contains("u32(vi * 4 + 1)"),
+                "{w}"
+            );
             assert!(w.contains("let w0 = gswap(mem[vb + 0u], ve);"), "{w}");
             match fmt {
                 6 if signed && !int => assert!(w.contains("max(f32((bitcast<i32>(((w0 >> 8u) & 0xffu) << 24u) >> 24u)) / 127.0, -1.0) * 4.0"), "{w}"),
@@ -579,31 +805,70 @@ fn vertex_fetch_formats() {
     // Mini fetches reuse the full fetch's index and constant.
     let full = [1 << 12 | 1 << 19 | 4 << 20, 0x688 | 38 << 16, 8];
     let mini = [2 << 12 | 1 << 19, 0x688 | 6 << 16 | 1 << 30, 7 << 8];
-    let t = compiles(&program(&[cf_exec(EXEC_END, 1, 2, 0b0101)], &[full, mini]), Stage::Vertex);
+    let t = compiles(
+        &program(&[cf_exec(EXEC_END, 1, 2, 0b0101)], &[full, mini]),
+        Stage::Vertex,
+    );
     assert!(t.wgsl.contains("u32(vi * 8 + 7)"), "{}", t.wgsl);
     assert_eq!(t.info.vertex_fetch_constants, vec![12]);
 }
 
 fn tfetch(dim: u32, slot: u32, extra1: u32, extra2: u32) -> [u32; 3] {
     // tfetch r1.xyzw, r0.xyz, tf<slot>
-    [1 | 1 << 12 | slot << 20 | 0b10_01_00 << 26, 0x688 | 3 << 12 | 3 << 14 | 1 << 28 | extra1, dim << 14 | extra2]
+    [
+        1 | 1 << 12 | slot << 20 | 0b10_01_00 << 26,
+        0x688 | 3 << 12 | 3 << 14 | 1 << 28 | extra1,
+        dim << 14 | extra2,
+    ]
 }
 
 #[test]
 fn texture_fetches() {
     let cases: Vec<([u32; 3], &str, TextureDim)> = vec![
-        (tfetch(1, 0, 0, 0), "textureSample(t2d_0, s2d_0, tc)", TextureDim::D2),
-        (tfetch(0, 1, 0, 0), "var tc = vec2<f32>(r0.x, 0.5);", TextureDim::D1),
-        (tfetch(2, 2, 0, 0), "textureSample(t3d_2, s3d_2, tc)", TextureDim::D3),
-        (tfetch(3, 3, 0, 0), "var tc = cube_dir(r0.xyz);", TextureDim::Cube),
+        (
+            tfetch(1, 0, 0, 0),
+            "textureSample(t2d_0, s2d_0, tc)",
+            TextureDim::D2,
+        ),
+        (
+            tfetch(0, 1, 0, 0),
+            "var tc = vec2<f32>(r0.x, 0.5);",
+            TextureDim::D1,
+        ),
+        (
+            tfetch(2, 2, 0, 0),
+            "textureSample(t3d_2, s3d_2, tc)",
+            TextureDim::D3,
+        ),
+        (
+            tfetch(3, 3, 0, 0),
+            "var tc = cube_dir(r0.xyz);",
+            TextureDim::Cube,
+        ),
         // unnormalised, offset (-1, 2)/2 texels
-        (tfetch(1, 4, 0, ((-1i32 as u32) & 31) << 16 | 2 << 21), "tc = tc + vec2<f32>(-0.5, 1.0) / td;", TextureDim::D2),
+        (
+            tfetch(1, 4, 0, ((-1i32 as u32) & 31) << 16 | 2 << 21),
+            "tc = tc + vec2<f32>(-0.5, 1.0) / td;",
+            TextureDim::D2,
+        ),
         // no computed LOD, register LOD, bias 8/16
-        (tfetch(1, 5, 1 << 29, 8 << 2), "textureSampleLevel(t2d_5, s2d_5, tc, tex_lod + 0.5)", TextureDim::D2),
+        (
+            tfetch(1, 5, 1 << 29, 8 << 2),
+            "textureSampleLevel(t2d_5, s2d_5, tc, tex_lod + 0.5)",
+            TextureDim::D2,
+        ),
         // computed + register LOD: bias
-        (tfetch(1, 6, 1 << 29, 0), "textureSampleBias(t2d_6, s2d_6, tc, tex_lod)", TextureDim::D2),
+        (
+            tfetch(1, 6, 1 << 29, 0),
+            "textureSampleBias(t2d_6, s2d_6, tc, tex_lod)",
+            TextureDim::D2,
+        ),
         // register gradients
-        (tfetch(1, 7, 0, 1), "textureSampleGrad(t2d_7, s2d_7, tc, grad_h.xy, grad_v.xy)", TextureDim::D2),
+        (
+            tfetch(1, 7, 0, 1),
+            "textureSampleGrad(t2d_7, s2d_7, tc, grad_h.xy, grad_v.xy)",
+            TextureDim::D2,
+        ),
     ];
     for (i, (f, expect, dim)) in cases.iter().enumerate() {
         let mut f = *f;
@@ -623,7 +888,11 @@ fn texture_fetches() {
         }
         // Vertex shaders sample at an explicit level.
         let t = compiles(&p, Stage::Vertex);
-        assert!(!t.wgsl.contains("textureSample(") && !t.wgsl.contains("textureSampleBias("), "{}", t.wgsl);
+        assert!(
+            !t.wgsl.contains("textureSample(") && !t.wgsl.contains("textureSampleBias("),
+            "{}",
+            t.wgsl
+        );
     }
     // Point filtering forced by the instruction; getWeights, getGradients,
     // setTexLOD, setGradients, getCompTexLOD.
@@ -639,7 +908,10 @@ fn texture_fetches() {
     seth[0] = (seth[0] & !31) | 25;
     let mut lod = tfetch(1, 2, 0, 0);
     lod[0] = (lod[0] & !31) | 17;
-    let p = program(&[cf_exec(EXEC_END, 1, 6, 0b0101_0101_0101)], &[point, weights, grads, setlod, seth, lod]);
+    let p = program(
+        &[cf_exec(EXEC_END, 1, 6, 0b0101_0101_0101)],
+        &[point, weights, grads, setlod, seth, lod],
+    );
     let t = compiles(&p, Stage::Pixel);
     for e in [
         "tc = (floor(tc * td) + 0.5) / td;",
@@ -656,7 +928,10 @@ fn texture_fetches() {
 
 #[test]
 fn combined_image_samplers_in_spirv() {
-    let p = program(&[cf_exec(EXEC_END, 1, 2, 0b0101)], &[tfetch(1, 3, 0, 0), tfetch(3, 3, 0, 0)]);
+    let p = program(
+        &[cf_exec(EXEC_END, 1, 2, 0b0101)],
+        &[tfetch(1, 3, 0, 0), tfetch(3, 3, 0, 0)],
+    );
     let t = compiles(&p, Stage::Pixel);
     // Decorations: set 1 bindings 3 and 67; nothing in set 2.
     let s = &t.spirv;
@@ -675,7 +950,10 @@ fn combined_image_samplers_in_spirv() {
         i += n;
     }
     assert!(!sets.contains(&2), "{sets:?}");
-    assert!(bindings.contains(&3) && bindings.contains(&67), "{bindings:?}");
+    assert!(
+        bindings.contains(&3) && bindings.contains(&67),
+        "{bindings:?}"
+    );
     assert_eq!(sampled_image_types, 2);
 }
 
@@ -684,12 +962,21 @@ fn param_gen_and_inputs() {
     let mut e = A::new(vop::MAX, sop::RETAIN_PREV);
     e.export = true;
     e.vmask = 0xF;
-    e.src = [(5, true, 0, false), (5, true, 0, false), (0, true, 0, false)];
+    e.src = [
+        (5, true, 0, false),
+        (5, true, 0, false),
+        (0, true, 0, false),
+    ];
     let p = alu_prog(&[e]);
-    let opts = Options { interpolator_count: 3, ps_param_gen: Some(5) };
+    let opts = Options {
+        interpolator_count: 3,
+        ps_param_gen: Some(5),
+    };
     let t = translate(&p, Stage::Pixel, &opts).unwrap();
     assert!(t.wgsl.contains("@location(2) i2: vec4<f32>"), "{}", t.wgsl);
-    assert!(t.wgsl.contains("r5 = vec4<f32>(frag_pos.x * select(-1.0, 1.0, front_facing), frag_pos.y, 0.0, 0.0);"));
+    assert!(t.wgsl.contains(
+        "r5 = vec4<f32>(frag_pos.x * select(-1.0, 1.0, front_facing), frag_pos.y, 0.0, 0.0);"
+    ));
     assert_eq!(t.info.interpolators, 3);
     spirv_val(&t.spirv, &t.wgsl);
 }
@@ -716,7 +1003,12 @@ fn empty_and_garbage_microcode_does_not_panic() {
         }
     }
     // Whatever the words, the WGSL is valid.
-    assert!(failures.is_empty(), "{} failures, first: {}", failures.len(), failures.first().map(String::as_str).unwrap_or(""));
+    assert!(
+        failures.is_empty(),
+        "{} failures, first: {}",
+        failures.len(),
+        failures.first().map(String::as_str).unwrap_or("")
+    );
 }
 
 #[test]
@@ -745,7 +1037,14 @@ fn structured_fuzz_always_valid() {
             let cf = match rnd() % 10 {
                 0 => cf_cond_exec_bool(COND_EXEC, addr, count, seq, rnd() & 255, rnd() & 1 != 0),
                 1 => cf_exec(5, addr, count, seq) | ((rnd() & 1) as u64) << 42,
-                2 => cf_jmp(rnd() % (ncf as u32 + 1), rnd() & 1 != 0, rnd() & 1 != 0, rnd() & 255) | ((rnd() & 1) as u64) << 13,
+                2 => {
+                    cf_jmp(
+                        rnd() % (ncf as u32 + 1),
+                        rnd() & 1 != 0,
+                        rnd() & 1 != 0,
+                        rnd() & 255,
+                    ) | ((rnd() & 1) as u64) << 13
+                }
                 3 => cf_loop_start(rnd() % (ncf as u32 + 1), rnd() & 31),
                 4 => cf_loop_end(rnd() % (ncf as u32), rnd() & 31) | ((rnd() & 1) as u64) << 21,
                 5 if i > 4 => cf_exec(EXEC_END, addr, count, seq),
@@ -761,7 +1060,8 @@ fn structured_fuzz_always_valid() {
                     let op = [0u32, 1, 16, 17, 18, 19, 24, 25, 26][(rnd() % 9) as usize];
                     w[0] = (w[0] & !31) | op;
                     if op == 0 {
-                        let fmt = [6u32, 7, 16, 17, 25, 26, 31, 32, 33, 34, 35, 36, 37, 38, 57][(rnd() % 15) as usize];
+                        let fmt = [6u32, 7, 16, 17, 25, 26, 31, 32, 33, 34, 35, 36, 37, 38, 57]
+                            [(rnd() % 15) as usize];
                         w[1] = (w[1] & !(63 << 16)) | fmt << 16;
                     }
                 }
@@ -769,10 +1069,18 @@ fn structured_fuzz_always_valid() {
             })
             .collect();
         let p = program(&cfs, &instrs);
-        let stage = if iter % 2 == 0 { Stage::Vertex } else { Stage::Pixel };
+        let stage = if iter % 2 == 0 {
+            Stage::Vertex
+        } else {
+            Stage::Pixel
+        };
         let opts = Options {
             interpolator_count: (rnd() % 17) as u8,
-            ps_param_gen: if rnd() & 1 == 0 { Some((rnd() % 64) as u8) } else { None },
+            ps_param_gen: if rnd() & 1 == 0 {
+                Some((rnd() % 64) as u8)
+            } else {
+                None
+            },
         };
         match translate(&p, stage, &opts) {
             Ok(t) => {
@@ -784,6 +1092,11 @@ fn structured_fuzz_always_valid() {
             Err(e) => failures.push(format!("iter {iter}: {e:#}")),
         }
     }
-    assert!(failures.is_empty(), "{} failures, first: {}", failures.len(), failures[0]);
+    assert!(
+        failures.is_empty(),
+        "{} failures, first: {}",
+        failures.len(),
+        failures[0]
+    );
     assert!(ops_seen.len() > 100, "{}", ops_seen.len());
 }

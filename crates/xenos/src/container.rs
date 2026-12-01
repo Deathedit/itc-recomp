@@ -35,7 +35,11 @@ pub fn parse(data: &[u8]) -> Result<Container> {
         bail!("not a D3DX shader container");
     }
     let flags = be32(data, 0)?;
-    let stage = if flags & 1 != 0 { Stage::Vertex } else { Stage::Pixel };
+    let stage = if flags & 1 != 0 {
+        Stage::Vertex
+    } else {
+        Stage::Pixel
+    };
     let virt = be32(data, 4)? as usize;
     let phys = be32(data, 8)? as usize;
     let (start, size) = if flags & 0xFFFF_FF00 == 0x102A_1100 {
@@ -47,15 +51,27 @@ pub fn parse(data: &[u8]) -> Result<Container> {
         (virt, phys)
     };
     let Some(bytes) = data.get(start..start + size) else {
-        bail!("microcode {start:#x}+{size:#x} past the end ({:#x})", data.len());
+        bail!(
+            "microcode {start:#x}+{size:#x} past the end ({:#x})",
+            data.len()
+        );
     };
-    let ucode = bytes.chunks_exact(4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let ucode = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_be_bytes(*b))
+        .collect();
     Ok(Container { stage, ucode })
 }
 
 /// Raw dumps (`ITC_DUMP_SHADERS`): little-endian host dwords.
 pub fn raw_dwords(data: &[u8]) -> Vec<u32> {
-    data.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+    data.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| u32::from_le_bytes(*b))
+        .collect()
 }
 
 /// Pixel shaders: the interpolator count a draw would have, guessed from
@@ -77,7 +93,12 @@ pub fn guess_ps_inputs(ucode: &[u32]) -> u8 {
         for (_, ins, _) in ucode::clause(ucode, &cf) {
             match ins {
                 Instr::Fetch(f) => {
-                    if !matches!(f.op(), ucode::FetchOp::SetLod | ucode::FetchOp::SetGradientsHorz | ucode::FetchOp::SetGradientsVert) {
+                    if !matches!(
+                        f.op(),
+                        ucode::FetchOp::SetLod
+                            | ucode::FetchOp::SetGradientsHorz
+                            | ucode::FetchOp::SetGradientsVert
+                    ) {
                         read(f.src_reg(), &written);
                         if f.op() != ucode::FetchOp::VertexFetch || !f.dst_relative() {
                             written[f.dst_reg() as usize & 63] = true;

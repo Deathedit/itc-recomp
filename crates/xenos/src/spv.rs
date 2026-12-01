@@ -17,10 +17,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{HashMap, HashSet};
 
 pub(crate) fn compile(wgsl: &str, stage: Stage) -> Result<Vec<u32>> {
-    let module = naga::front::wgsl::parse_str(wgsl).map_err(|e| anyhow!("WGSL parse: {}", e.emit_to_string(wgsl)))?;
-    let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32)
-        .validate(&module)
-        .map_err(|e| anyhow!("naga validation: {}", e.emit_to_string(wgsl)))?;
+    let module = naga::front::wgsl::parse_str(wgsl)
+        .map_err(|e| anyhow!("WGSL parse: {}", e.emit_to_string(wgsl)))?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+    )
+    .validate(&module)
+    .map_err(|e| anyhow!("naga validation: {}", e.emit_to_string(wgsl)))?;
     let options = naga::back::spv::Options {
         lang_version: (1, 0),
         flags: naga::back::spv::WriterFlags::CLAMP_FRAG_DEPTH,
@@ -40,7 +44,8 @@ pub(crate) fn compile(wgsl: &str, stage: Stage) -> Result<Vec<u32>> {
         },
         entry_point: "main".into(),
     };
-    let words = naga::back::spv::write_vec(&module, &info, &options, Some(&pipeline)).context("SPIR-V output")?;
+    let words = naga::back::spv::write_vec(&module, &info, &options, Some(&pipeline))
+        .context("SPIR-V output")?;
     post_pass(words, stage)
 }
 
@@ -157,7 +162,10 @@ pub(crate) fn post_pass(words: Vec<u32>, stage: Stage) -> Result<Vec<u32>> {
         si_type.insert(it, sampled_of.get(&it).copied().unwrap_or_else(&mut fresh));
         si_ptr.insert(it, fresh());
     }
-    let moved: HashSet<u32> = image_types.iter().filter_map(|it| sampled_of.get(it).copied()).collect();
+    let moved: HashSet<u32> = image_types
+        .iter()
+        .filter_map(|it| sampled_of.get(it).copied())
+        .collect();
 
     let mut out: Vec<Inst> = Vec::with_capacity(insts.len() + 16);
     // Loaded image id -> its variable.
@@ -170,7 +178,10 @@ pub(crate) fn post_pass(words: Vec<u32>, stage: Stage) -> Result<Vec<u32>> {
                 let it = w[1];
                 out.push(ins.clone());
                 out.push(Inst::new(OP_TYPE_SAMPLED_IMAGE, &[si_type[&it], it]));
-                out.push(Inst::new(OP_TYPE_POINTER, &[si_ptr[&it], SC_UNIFORM_CONSTANT, si_type[&it]]));
+                out.push(Inst::new(
+                    OP_TYPE_POINTER,
+                    &[si_ptr[&it], SC_UNIFORM_CONSTANT, si_type[&it]],
+                ));
             }
             OP_VARIABLE if textures.contains_key(&w[2]) => {
                 let mut v = w.clone();
@@ -189,12 +200,22 @@ pub(crate) fn post_pass(words: Vec<u32>, stage: Stage) -> Result<Vec<u32>> {
                 image_var.insert(w[2], var);
             }
             OP_SAMPLED_IMAGE => {
-                let var = *image_var.get(&w[3]).ok_or_else(|| anyhow!("OpSampledImage of an unknown image"))?;
+                let var = *image_var
+                    .get(&w[3])
+                    .ok_or_else(|| anyhow!("OpSampledImage of an unknown image"))?;
                 out.push(Inst::new(OP_LOAD, &[w[1], w[2], var]));
             }
-            OP_DECORATE if stage == Stage::Vertex && w.len() >= 4 && w[2] == DEC_LOCATION && w[3] == POINT_SIZE_LOCATION => {
+            OP_DECORATE
+                if stage == Stage::Vertex
+                    && w.len() >= 4
+                    && w[2] == DEC_LOCATION
+                    && w[3] == POINT_SIZE_LOCATION =>
+            {
                 if vars.get(&w[1]).map(|v| v.1) == Some(SC_OUTPUT) {
-                    out.push(Inst::new(OP_DECORATE, &[w[1], DEC_BUILTIN, BUILTIN_POINT_SIZE]));
+                    out.push(Inst::new(
+                        OP_DECORATE,
+                        &[w[1], DEC_BUILTIN, BUILTIN_POINT_SIZE],
+                    ));
                 } else {
                     out.push(ins.clone());
                 }

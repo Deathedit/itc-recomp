@@ -17,7 +17,11 @@ fn corpus_dir() -> PathBuf {
 }
 
 fn spirv_val_available() -> bool {
-    std::process::Command::new("spirv-val").arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
+    std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 fn spirv_val(spirv: &[u32], name: &str) -> Result<(), String> {
@@ -29,7 +33,11 @@ fn spirv_val(spirv: &[u32], name: &str) -> Result<(), String> {
         .arg(&path)
         .output()
         .map_err(|e| e.to_string())?;
-    if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).into_owned()) }
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
 }
 
 #[test]
@@ -61,10 +69,21 @@ fn corpus_translates_and_validates() {
                 continue;
             }
         };
-        let ext_stage = if name.ends_with(".xvu") { Stage::Vertex } else { Stage::Pixel };
-        assert_eq!(c.stage, ext_stage, "{name}: container flags disagree with the extension");
+        let ext_stage = if name.ends_with(".xvu") {
+            Stage::Vertex
+        } else {
+            Stage::Pixel
+        };
+        assert_eq!(
+            c.stage, ext_stage,
+            "{name}: container flags disagree with the extension"
+        );
         let opts = Options {
-            interpolator_count: if c.stage == Stage::Pixel { container::guess_ps_inputs(&c.ucode) } else { 16 },
+            interpolator_count: if c.stage == Stage::Pixel {
+                container::guess_ps_inputs(&c.ucode)
+            } else {
+                16
+            },
             ps_param_gen: None,
         };
         match xenos::translate(&c.ucode, c.stage, &opts) {
@@ -92,7 +111,11 @@ fn corpus_translates_and_validates() {
     println!(
         "corpus: {pass}/{} translated and validated (naga{}), {switch_cf} with loop/switch control flow, {} SPIR-V words in all",
         files.len(),
-        if check_val { " + spirv-val" } else { "; spirv-val not on PATH" },
+        if check_val {
+            " + spirv-val"
+        } else {
+            "; spirv-val not on PATH"
+        },
         words
     );
     let mut by_kind: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
@@ -101,7 +124,11 @@ fn corpus_translates_and_validates() {
         by_kind.entry(k).or_default().insert(n.to_string());
     }
     for (k, ops) in &by_kind {
-        println!("  {k} ({}): {}", ops.len(), ops.iter().cloned().collect::<Vec<_>>().join(" "));
+        println!(
+            "  {k} ({}): {}",
+            ops.len(),
+            ops.iter().cloned().collect::<Vec<_>>().join(" ")
+        );
     }
     for (n, c) in &notes {
         println!("  note x{c}: {n}");
@@ -109,5 +136,10 @@ fn corpus_translates_and_validates() {
     for f in &failures {
         println!("FAIL {f}");
     }
-    assert!(failures.is_empty(), "{} of {} failed", failures.len(), files.len());
+    assert!(
+        failures.is_empty(),
+        "{} of {} failed",
+        failures.len(),
+        files.len()
+    );
 }

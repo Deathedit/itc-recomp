@@ -80,7 +80,11 @@ pub struct Translated {
 pub fn translate(ucode: &[u32], stage: Stage, opts: &Options) -> Result<Translated> {
     let wgsl = translate_wgsl(ucode, stage, opts)?;
     let spirv = spv::compile(&wgsl.wgsl, stage)?;
-    Ok(Translated { spirv, info: wgsl.info, wgsl: wgsl.wgsl })
+    Ok(Translated {
+        spirv,
+        info: wgsl.info,
+        wgsl: wgsl.wgsl,
+    })
 }
 
 /// The WGSL and `ShaderInfo` of a shader, without compiling it.
@@ -94,7 +98,11 @@ pub struct Wgsl {
 
 pub fn translate_wgsl(ucode: &[u32], stage: Stage, opts: &Options) -> Result<Wgsl> {
     let (out, opcodes) = translate::generate(ucode, stage, opts)?;
-    Ok(Wgsl { wgsl: out.wgsl, info: out.info, opcodes })
+    Ok(Wgsl {
+        wgsl: out.wgsl,
+        info: out.info,
+        opcodes,
+    })
 }
 
 /// Descriptor set 0 (both stages), see docs/plans/gpu.md.

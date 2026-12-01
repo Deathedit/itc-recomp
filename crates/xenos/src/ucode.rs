@@ -48,8 +48,22 @@ impl CfOp {
     pub fn from_bits(v: u32) -> CfOp {
         use CfOp::*;
         [
-            Nop, Exec, ExecEnd, CondExec, CondExecEnd, CondExecPred, CondExecPredEnd, LoopStart, LoopEnd,
-            CondCall, Return, CondJmp, Alloc, CondExecPredClean, CondExecPredCleanEnd, MarkVsFetchDone,
+            Nop,
+            Exec,
+            ExecEnd,
+            CondExec,
+            CondExecEnd,
+            CondExecPred,
+            CondExecPredEnd,
+            LoopStart,
+            LoopEnd,
+            CondCall,
+            Return,
+            CondJmp,
+            Alloc,
+            CondExecPredClean,
+            CondExecPredCleanEnd,
+            MarkVsFetchDone,
         ][(v & 15) as usize]
     }
 
@@ -58,14 +72,23 @@ impl CfOp {
         use CfOp::*;
         matches!(
             self,
-            Exec | ExecEnd | CondExec | CondExecEnd | CondExecPred | CondExecPredEnd | CondExecPredClean | CondExecPredCleanEnd
+            Exec | ExecEnd
+                | CondExec
+                | CondExecEnd
+                | CondExecPred
+                | CondExecPredEnd
+                | CondExecPredClean
+                | CondExecPredCleanEnd
         )
     }
 
     /// Ends the program after its clause (whether or not the condition held).
     pub fn is_end(self) -> bool {
         use CfOp::*;
-        matches!(self, ExecEnd | CondExecEnd | CondExecPredEnd | CondExecPredCleanEnd)
+        matches!(
+            self,
+            ExecEnd | CondExecEnd | CondExecPredEnd | CondExecPredCleanEnd
+        )
     }
 
     pub fn name(self) -> &'static str {
@@ -96,9 +119,14 @@ impl CfOp {
 pub enum ExecCond {
     Always,
     /// Bool constant `index` == `value`.
-    Bool { index: u32, value: bool },
+    Bool {
+        index: u32,
+        value: bool,
+    },
     /// Predicate p0 == `value`.
-    Pred { value: bool },
+    Pred {
+        value: bool,
+    },
 }
 
 /// One 48-bit control flow instruction (bits 0..31 in the low dword).
@@ -138,10 +166,13 @@ impl Cf {
     pub fn exec_cond(&self) -> ExecCond {
         use CfOp::*;
         match self.op() {
-            CondExec | CondExecEnd | CondExecPredClean | CondExecPredCleanEnd => {
-                ExecCond::Bool { index: self.bool_address(), value: self.condition() }
-            }
-            CondExecPred | CondExecPredEnd => ExecCond::Pred { value: self.condition() },
+            CondExec | CondExecEnd | CondExecPredClean | CondExecPredCleanEnd => ExecCond::Bool {
+                index: self.bool_address(),
+                value: self.condition(),
+            },
+            CondExecPred | CondExecPredEnd => ExecCond::Pred {
+                value: self.condition(),
+            },
             _ => ExecCond::Always,
         }
     }
@@ -372,24 +403,101 @@ impl Fetch {
     }
     /// In half texels.
     pub fn tf_offset(&self) -> [i32; 3] {
-        [sbits32(self.0[2], 16, 5), sbits32(self.0[2], 21, 5), sbits32(self.0[2], 26, 5)]
+        [
+            sbits32(self.0[2], 16, 5),
+            sbits32(self.0[2], 21, 5),
+            sbits32(self.0[2], 26, 5),
+        ]
     }
 }
 
 // ---------------------------------------------------------------- ALU
 
 pub const SCALAR_NAMES: [&str; 51] = [
-    "adds", "adds_prev", "muls", "muls_prev", "muls_prev2", "maxs", "mins", "seqs", "sgts", "sges", "snes", "frcs",
-    "truncs", "floors", "exp", "logc", "log", "rcpc", "rcpf", "rcp", "rsqc", "rsqf", "rsq", "maxas", "maxasf", "subs",
-    "subs_prev", "setp_eq", "setp_ne", "setp_gt", "setp_ge", "setp_inv", "setp_pop", "setp_clr", "setp_rstr",
-    "kills_eq", "kills_gt", "kills_ge", "kills_ne", "kills_one", "sqrt", "op41", "mulsc0", "mulsc1", "addsc0",
-    "addsc1", "subsc0", "subsc1", "sin", "cos", "retain_prev",
+    "adds",
+    "adds_prev",
+    "muls",
+    "muls_prev",
+    "muls_prev2",
+    "maxs",
+    "mins",
+    "seqs",
+    "sgts",
+    "sges",
+    "snes",
+    "frcs",
+    "truncs",
+    "floors",
+    "exp",
+    "logc",
+    "log",
+    "rcpc",
+    "rcpf",
+    "rcp",
+    "rsqc",
+    "rsqf",
+    "rsq",
+    "maxas",
+    "maxasf",
+    "subs",
+    "subs_prev",
+    "setp_eq",
+    "setp_ne",
+    "setp_gt",
+    "setp_ge",
+    "setp_inv",
+    "setp_pop",
+    "setp_clr",
+    "setp_rstr",
+    "kills_eq",
+    "kills_gt",
+    "kills_ge",
+    "kills_ne",
+    "kills_one",
+    "sqrt",
+    "op41",
+    "mulsc0",
+    "mulsc1",
+    "addsc0",
+    "addsc1",
+    "subsc0",
+    "subsc1",
+    "sin",
+    "cos",
+    "retain_prev",
 ];
 
 pub const VECTOR_NAMES: [&str; 30] = [
-    "add", "mul", "max", "min", "seq", "sgt", "sge", "sne", "frc", "trunc", "floor", "mad", "cndeq", "cndge", "cndgt",
-    "dp4", "dp3", "dp2add", "cube", "max4", "setp_eq_push", "setp_ne_push", "setp_gt_push", "setp_ge_push", "kill_eq",
-    "kill_gt", "kill_ge", "kill_ne", "dst", "maxa",
+    "add",
+    "mul",
+    "max",
+    "min",
+    "seq",
+    "sgt",
+    "sge",
+    "sne",
+    "frc",
+    "trunc",
+    "floor",
+    "mad",
+    "cndeq",
+    "cndge",
+    "cndgt",
+    "dp4",
+    "dp3",
+    "dp2add",
+    "cube",
+    "max4",
+    "setp_eq_push",
+    "setp_ne_push",
+    "setp_gt_push",
+    "setp_ge_push",
+    "kill_eq",
+    "kill_gt",
+    "kill_ge",
+    "kill_ne",
+    "dst",
+    "maxa",
 ];
 
 pub mod sop {
@@ -591,7 +699,11 @@ impl Alu {
         }
     }
     pub fn const_relative(&self, slot: u32) -> bool {
-        if slot == 0 { self.const0_relative() } else { self.const1_relative() }
+        if slot == 0 {
+            self.const0_relative()
+        } else {
+            self.const1_relative()
+        }
     }
     /// Is the vector op a no-op except for its side effects?
     pub fn vector_has_side_effects(&self) -> bool {
@@ -622,7 +734,11 @@ pub enum Instr {
 /// Instruction slot `address` of the microcode (None past its end).
 pub fn instr_words(ucode: &[u32], address: u32) -> Option<[u32; 3]> {
     let i = address as usize * 3;
-    if i + 3 <= ucode.len() { Some([ucode[i], ucode[i + 1], ucode[i + 2]]) } else { None }
+    if i + 3 <= ucode.len() {
+        Some([ucode[i], ucode[i + 1], ucode[i + 2]])
+    } else {
+        None
+    }
 }
 
 /// The clause of exec instruction `cf`: (address, instruction, serialize).
@@ -631,8 +747,14 @@ pub fn clause(ucode: &[u32], cf: &Cf) -> Vec<(u32, Instr, bool)> {
     let mut seq = cf.exec_sequence();
     for i in 0..cf.exec_count() {
         let addr = cf.exec_address() + i;
-        let Some(w) = instr_words(ucode, addr) else { break };
-        let ins = if seq & 1 != 0 { Instr::Fetch(Fetch(w)) } else { Instr::Alu(Alu(w)) };
+        let Some(w) = instr_words(ucode, addr) else {
+            break;
+        };
+        let ins = if seq & 1 != 0 {
+            Instr::Fetch(Fetch(w))
+        } else {
+            Instr::Alu(Alu(w))
+        };
         out.push((addr, ins, seq & 2 != 0));
         seq >>= 2;
     }
@@ -656,12 +778,20 @@ fn fetch_dst_swz(s: u32) -> String {
 }
 
 fn alu_swz(sw: u32) -> String {
-    let s: String = (0..4).map(|i| XYZW[(((sw >> (2 * i)) + i) & 3) as usize]).collect();
-    if s == "xyzw" { String::new() } else { format!(".{s}") }
+    let s: String = (0..4)
+        .map(|i| XYZW[(((sw >> (2 * i)) + i) & 3) as usize])
+        .collect();
+    if s == "xyzw" {
+        String::new()
+    } else {
+        format!(".{s}")
+    }
 }
 
 fn mask_str(m: u32) -> String {
-    (0..4).map(|i| if m & (1 << i) != 0 { XYZW[i] } else { '_' }).collect()
+    (0..4)
+        .map(|i| if m & (1 << i) != 0 { XYZW[i] } else { '_' })
+        .collect()
 }
 
 pub fn disasm_fetch(f: &Fetch) -> String {
@@ -686,7 +816,11 @@ pub fn disasm_fetch(f: &Fetch) -> String {
                 f.vf_format(),
                 if f.vf_signed() { "signed" } else { "unsigned" },
                 if f.vf_integer() { "int" } else { "norm" },
-                if f.vf_exp_adjust() != 0 { format!(" exp_adjust={}", f.vf_exp_adjust()) } else { String::new() },
+                if f.vf_exp_adjust() != 0 {
+                    format!(" exp_adjust={}", f.vf_exp_adjust())
+                } else {
+                    String::new()
+                },
                 f.vf_stride(),
                 f.vf_offset(),
             );
@@ -695,7 +829,9 @@ pub fn disasm_fetch(f: &Fetch) -> String {
             }
         }
         op => {
-            let sw: String = (0..3).map(|i| XYZW[((f.tf_src_swizzle() >> (2 * i)) & 3) as usize]).collect();
+            let sw: String = (0..3)
+                .map(|i| XYZW[((f.tf_src_swizzle() >> (2 * i)) & 3) as usize])
+                .collect();
             let dim = ["1D", "2D", "3D", "Cube"][f.tf_dimension() as usize];
             let _ = write!(
                 s,
@@ -718,7 +854,13 @@ pub fn disasm_fetch(f: &Fetch) -> String {
                 if o != [0, 0, 0] {
                     let _ = write!(s, " offset=({},{},{})/2", o[0], o[1], o[2]);
                 }
-                let _ = write!(s, " filter={}/{}/{}", f.tf_mag_filter(), f.tf_min_filter(), f.tf_mip_filter());
+                let _ = write!(
+                    s,
+                    " filter={}/{}/{}",
+                    f.tf_mag_filter(),
+                    f.tf_min_filter(),
+                    f.tf_mip_filter()
+                );
                 if !f.tf_use_computed_lod() {
                     s += " no_comp_lod";
                 }
@@ -746,7 +888,11 @@ fn alu_operand(a: &Alu, i: u32, scalar: Option<u32>) -> String {
     } else {
         let slot = a.const_slot(i);
         let rel = if a.const_relative(slot) {
-            if a.const_address_register_relative() { "[a0]" } else { "[aL]" }
+            if a.const_address_register_relative() {
+                "[a0]"
+            } else {
+                "[aL]"
+            }
         } else {
             ""
         };
@@ -759,7 +905,11 @@ fn alu_operand(a: &Alu, i: u32, scalar: Option<u32>) -> String {
         }
         None => alu_swz(a.src_swizzle(i)),
     };
-    if abs { format!("{neg}|{name}|{swz}") } else { format!("{neg}{name}{swz}") }
+    if abs {
+        format!("{neg}|{name}|{swz}")
+    } else {
+        format!("{neg}{name}{swz}")
+    }
 }
 
 pub fn disasm_alu(a: &Alu, pixel: bool) -> String {
@@ -804,7 +954,11 @@ pub fn disasm_alu(a: &Alu, pixel: bool) -> String {
         let ops = match scalar_form(sop) {
             ScalarForm::None => String::new(),
             ScalarForm::A => alu_operand(a, 3, Some(3)),
-            ScalarForm::AB => format!("{}, {}", alu_operand(a, 3, Some(3)), alu_operand(a, 3, Some(0))),
+            ScalarForm::AB => format!(
+                "{}, {}",
+                alu_operand(a, 3, Some(3)),
+                alu_operand(a, 3, Some(0))
+            ),
             ScalarForm::ConstTemp => {
                 let sw = a.src_swizzle(3);
                 let treg = (sop & 1) | (u32::from(a.src_is_temp(3)) << 1) | (sw & 0x3C);
@@ -817,7 +971,11 @@ pub fn disasm_alu(a: &Alu, pixel: bool) -> String {
                 )
             }
         };
-        let sdest = if a.export_data() { dest(a.vector_dest(), false) } else { dest(a.scalar_dest(), a.scalar_dest_relative()) };
+        let sdest = if a.export_data() {
+            dest(a.vector_dest(), false)
+        } else {
+            dest(a.scalar_dest(), a.scalar_dest_relative())
+        };
         parts.push(format!(
             "{}{} {}.{}, {}",
             SCALAR_NAMES.get(sop as usize).copied().unwrap_or("sop?"),
@@ -864,7 +1022,13 @@ pub fn disassemble(ucode: &[u32], pixel: bool) -> String {
                 continue;
             }
             CfOp::LoopStart => {
-                let _ = write!(s, " i{} skip={}{}", cf.loop_id(), cf.address13(), if cf.loop_repeat() { " repeat" } else { "" });
+                let _ = write!(
+                    s,
+                    " i{} skip={}{}",
+                    cf.loop_id(),
+                    cf.address13(),
+                    if cf.loop_repeat() { " repeat" } else { "" }
+                );
             }
             CfOp::LoopEnd => {
                 let _ = write!(s, " i{} body={}", cf.loop_id(), cf.address13());
@@ -882,7 +1046,8 @@ pub fn disassemble(ucode: &[u32], pixel: bool) -> String {
                 }
             }
             CfOp::Alloc => {
-                let t = ["none", "position/interp", "interp/colour", "memory"][cf.alloc_type() as usize];
+                let t = ["none", "position/interp", "interp/colour", "memory"]
+                    [cf.alloc_type() as usize];
                 let _ = write!(s, " {} size={}", t, cf.alloc_size());
             }
             _ => {}
