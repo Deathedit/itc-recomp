@@ -69,7 +69,8 @@ impl Gpu {
                 .texture_compression_bc(supported.texture_compression_bc == vk::TRUE)
                 .independent_blend(supported.independent_blend == vk::TRUE)
                 .vertex_pipeline_stores_and_atomics(supported.vertex_pipeline_stores_and_atomics == vk::TRUE)
-                .fragment_stores_and_atomics(supported.fragment_stores_and_atomics == vk::TRUE);
+                .fragment_stores_and_atomics(supported.fragment_stores_and_atomics == vk::TRUE)
+                .sample_rate_shading(supported.sample_rate_shading == vk::TRUE);
             if supported.geometry_shader != vk::TRUE {
                 tracing::warn!("[vk] no geometry shaders: rectangle lists will draw wrong");
             }
@@ -120,6 +121,28 @@ impl Gpu {
                 host_memory,
             })
         }
+    }
+
+    /// Whether a 2D optimal-tiling image of `format` with `usage` can have
+    /// `samples` samples per pixel.
+    pub fn supports_samples(&self, format: vk::Format, usage: vk::ImageUsageFlags, samples: u32) -> bool {
+        let r = unsafe {
+            self.instance.get_physical_device_image_format_properties(
+                self._physical,
+                format,
+                vk::ImageType::TYPE_2D,
+                vk::ImageTiling::OPTIMAL,
+                usage,
+                vk::ImageCreateFlags::empty(),
+            )
+        };
+        r.is_ok_and(|p| p.sample_counts.contains(vk::SampleCountFlags::from_raw(samples)))
+    }
+
+    /// Per-sample fragment shading (SampleId), for EDRAM transfers into
+    /// multisampled targets.
+    pub fn sample_rate_shading(&self) -> bool {
+        unsafe { self.instance.get_physical_device_features(self._physical).sample_rate_shading == vk::TRUE }
     }
 
     pub fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags, prefer: vk::MemoryPropertyFlags) -> Result<u32> {
@@ -264,6 +287,24 @@ impl Gpu {
         view_type: vk::ImageViewType,
         extra: vk::ImageCreateFlags,
     ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
+        self.image_samples(ty, format, w, h, depth, layers, levels, usage, view_type, extra, vk::SampleCountFlags::TYPE_1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn image_samples(
+        &self,
+        ty: vk::ImageType,
+        format: vk::Format,
+        w: u32,
+        h: u32,
+        depth: u32,
+        layers: u32,
+        levels: u32,
+        usage: vk::ImageUsageFlags,
+        view_type: vk::ImageViewType,
+        extra: vk::ImageCreateFlags,
+        samples: vk::SampleCountFlags,
+    ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
         unsafe {
             let d = &self.device;
             let flags = extra | if view_type == vk::ImageViewType::CUBE { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() };
@@ -275,7 +316,7 @@ impl Gpu {
                     .extent(vk::Extent3D { width: w, height: h, depth })
                     .mip_levels(levels)
                     .array_layers(layers)
-                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .samples(samples)
                     .tiling(vk::ImageTiling::OPTIMAL)
                     .usage(usage),
                 None,
@@ -307,17 +348,22 @@ impl Gpu {
         }
     }
 
-    /// A 2D image whose view covers `aspect` (depth+stencil for attachments).
+    /// A 2D image with `samples` samples per pixel whose view covers
+    /// `aspect` (depth+stencil for attachments).
+    #[allow(clippy::too_many_arguments)]
     pub fn image_aspect(
         &self,
         format: vk::Format,
         w: u32,
         h: u32,
+        samples: u32,
         usage: vk::ImageUsageFlags,
         aspect: vk::ImageAspectFlags,
         flags: vk::ImageCreateFlags,
     ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
-        let (image, memory, view) = self.image_flags(vk::ImageType::TYPE_2D, format, w, h, 1, 1, 1, usage, vk::ImageViewType::TYPE_2D, flags)?;
+        let samples = vk::SampleCountFlags::from_raw(samples.max(1));
+        let (image, memory, view) =
+            self.image_samples(vk::ImageType::TYPE_2D, format, w, h, 1, 1, 1, usage, vk::ImageViewType::TYPE_2D, flags, samples)?;
         if aspect == vk::ImageAspectFlags::COLOR {
             return Ok((image, memory, view));
         }

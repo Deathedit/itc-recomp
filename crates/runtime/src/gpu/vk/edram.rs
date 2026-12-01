@@ -156,6 +156,7 @@ impl Renderer {
             let same = other.format == key.format && other.msaa == key.msaa;
             if !same {
                 self.overlaps_unconverted += 1;
+                *self.overlap_pairs.entry((key, other)).or_default() += 1;
                 // The first few pairs (most are reuses the game clears anyway); the totals are in the summary.
                 if self.unconverted_pairs.len() < 8 && self.unconverted_pairs.insert((key, other)) {
                     tracing::warn!("[vk] EDRAM overlap not converted: {key:X?} uses tiles last written as {other:X?} (different format or MSAA)");

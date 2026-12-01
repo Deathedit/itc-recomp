@@ -22,7 +22,9 @@ struct Params {
     swap: u32,
     scale: f32,
     log_bpp: u32,
-    _pad: vec2<u32>,
+    // Multisampled sources: the host samples to average (bit i = sample i).
+    samples: u32,
+    _pad: u32,
 }
 @group(0) @binding(0) var<storage, read_write> mem: array<u32>;
 @group(0) @binding(1) var src_image: texture_2d<f32>;
@@ -93,8 +95,12 @@ fn pack_hi(c: vec4<f32>) -> u32 {
     }
 }
 
+fn load_src(at: vec2<i32>) -> vec4<f32> {
+    return textureLoad(src_image, at, 0);
+}
+
 fn texel(at: vec2<i32>) -> vec4<f32> {
-    var c = textureLoad(src_image, at, 0) * p.scale;
+    var c = load_src(at) * p.scale;
     if (p.swap != 0u) { c = c.zyxw; }
     return c;
 }
@@ -158,7 +164,9 @@ struct Params {
     swap: u32,
     scale: f32,
     log_bpp: u32,
-    _pad: vec2<u32>,
+    // Multisampled sources: the host samples to average (bit i = sample i).
+    samples: u32,
+    _pad: u32,
 }
 @group(0) @binding(0) var<storage, read_write> mem: array<u32>;
 @group(0) @binding(1) var depth_image: texture_depth_2d;
@@ -198,6 +206,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let at = p.src + vec2<i32>(id.xy);
     let d = textureLoad(depth_image, at, 0);
     let s = textureLoad(stencil_image, at, 0).x & 0xFFu;
+
     var v: u32;
     if (p.format != 0u) { v = to_float24(d); } else { v = u32(clamp(d, 0.0, 1.0) * 16777215.0 + 0.5); }
     let word_value = (v << 8u) | s;
@@ -215,6 +224,39 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
 
 pub fn resolve_depth_cs() -> Result<Vec<u32>> {
     compile(RESOLVE_DEPTH_CS)
+}
+
+/// The colour resolve reading a multisampled render target: the average of
+/// the samples in `p.samples` (Xenos copy_sample_select: one sample, a pair
+/// or all four).
+pub fn resolve_ms_cs() -> Result<Vec<u32>> {
+    let src = RESOLVE_CS.replace("var src_image: texture_2d<f32>;", "var src_image: texture_multisampled_2d<f32>;").replace(
+        "    return textureLoad(src_image, at, 0);\n",
+        r#"    var sum = vec4<f32>(0.0);
+    var n = 0u;
+    for (var i = 0u; i < 4u; i++) {
+        if ((p.samples & (1u << i)) != 0u) {
+            sum += textureLoad(src_image, at, i32(i));
+            n++;
+        }
+    }
+    return sum / f32(max(n, 1u));
+"#,
+    );
+    debug_assert!(src.contains("texture_multisampled_2d") && src.contains("sum / f32"));
+    compile(&src)
+}
+
+/// The depth resolve reading a multisampled depth target: one sample (the
+/// lowest in `p.samples`; depth isn't averaged).
+pub fn resolve_depth_ms_cs() -> Result<Vec<u32>> {
+    let src = RESOLVE_DEPTH_CS
+        .replace("var depth_image: texture_depth_2d;", "var depth_image: texture_depth_multisampled_2d;")
+        .replace("var stencil_image: texture_2d<u32>;", "var stencil_image: texture_multisampled_2d<u32>;")
+        .replace("textureLoad(depth_image, at, 0)", "textureLoad(depth_image, at, i32(firstTrailingBit(p.samples | 0x10u)))")
+        .replace("textureLoad(stencil_image, at, 0)", "textureLoad(stencil_image, at, i32(firstTrailingBit(p.samples | 0x10u)))");
+    debug_assert!(src.contains("texture_depth_multisampled_2d") && src.contains("firstTrailingBit"));
+    compile(&src)
 }
 
 /// Texture untile: one invocation per block of a level slice; reads the
@@ -311,6 +353,231 @@ pub fn resolve_cs_log_bpp(format: u32) -> Option<u32> {
 
 pub fn resolve_cs() -> Result<Vec<u32>> {
     compile(RESOLVE_CS)
+}
+
+/// EDRAM transfers (`edram.rs`): one render target's tiles are stored into
+/// an EDRAM-layout buffer as the EDRAM words of its format (`store`), and
+/// another target reads its own samples back from the same words
+/// (`load`), so overlapping targets of different formats or sample counts
+/// see each other's bits as the hardware does. A tile is 80x16 samples of
+/// 32 bpp or 40x16 of 64 bpp (5120 bytes); 2x stacks a pixel's samples
+/// vertically, 4x 2x2; depth tiles have their 40-sample halves swapped.
+/// Word layout: 8888 R in bits 0-7; 2_10_10_10 and 7e3 R in bits 0-9, A in
+/// 30-31; 16-bit formats R low; 64 bpp word 0 = R, G, word 1 = B, A; depth
+/// = 24-bit depth (unorm or 20e4) << 8 | stencil.
+const EDRAM_COMMON: &str = r#"
+struct Target {
+    base: u32,
+    tiles_per_row: u32,
+    msaa: u32,
+    format: u32,
+    lo: u32,
+    hi: u32,
+    y0: u32,
+    width: u32,
+    rows: u32,
+    samples: u32,
+    mode: u32,
+    _pad: u32,
+}
+var<immediate> p: Target;
+
+fn is_depth() -> bool { return p.format >= 0x100u; }
+fn is_wide() -> bool { return p.format == 5u || p.format == 7u || p.format == 15u; }
+
+// The word of guest sample g of pixel (x, y) in the EDRAM buffer, or
+// 0xFFFFFFFF outside the tiles [lo, hi).
+fn edram_word(x: u32, y: u32, g: u32) -> u32 {
+    var sx = 0u;
+    var sy = 0u;
+    var px = x;
+    var py = y;
+    if (p.msaa == 1u) { py = y * 2u; sy = g & 1u; }
+    if (p.msaa >= 2u) { px = x * 2u; py = y * 2u; sx = g & 1u; sy = (g >> 1u) & 1u; }
+    let X = px + sx;
+    let Y = py + sy;
+    let tile_w = select(80u, 40u, is_wide());
+    let tile = p.base + (Y / 16u) * p.tiles_per_row + X / tile_w;
+    if (tile < p.lo || tile >= p.hi) { return 0xFFFFFFFFu; }
+    var col = X % tile_w;
+    if (is_depth()) { col = (col + 40u) % 80u; }
+    let words = select(1u, 2u, is_wide());
+    return (tile % 2048u) * 1280u + ((Y % 16u) * tile_w + col) * words;
+}
+
+// Guest sample g's host sample (Vulkan's standard 2x positions swap the pair).
+fn host_sample(g: u32) -> i32 {
+    if (p.samples == 1u) { return 0; }
+    if (p.samples == 2u) { return i32(g ^ 1u); }
+    return i32(g);
+}
+fn guest_sample(h: u32) -> u32 {
+    if (p.samples == 2u) { return h ^ 1u; }
+    return h;
+}
+
+fn to_un(v: f32, bits: u32) -> u32 {
+    let m = f32((1u << bits) - 1u);
+    return u32(clamp(v, 0.0, 1.0) * m + 0.5);
+}
+fn to_7e3(v: f32) -> u32 {
+    let f = select(clamp(v, 0.0, 31.875), 0.0, !(v > 0.0));
+    if (f < 0.25) { return u32(f * 512.0 + 0.5); }
+    let b = bitcast<u32>(f);
+    let e = ((b >> 23u) & 0xFFu) - 124u;
+    return min((e << 7u) + (((b & 0x7FFFFFu) + 0x8000u) >> 16u), 0x3FFu);
+}
+fn from_7e3(v: u32) -> f32 {
+    let e = (v >> 7u) & 7u;
+    let m = f32(v & 0x7Fu) / 128.0;
+    if (e == 0u) { return m * 0.25; }
+    return exp2(f32(e) - 3.0) * (1.0 + m);
+}
+fn to_fixed16(v: f32) -> u32 {
+    return u32(i32(round(clamp(v, -32.0, 32.0) / 32.0 * 32767.0))) & 0xFFFFu;
+}
+fn from_fixed16(v: u32) -> f32 {
+    let s = f32(i32(v << 16u) >> 16u);
+    return max(s / 32767.0 * 32.0, -32.0);
+}
+fn to_float24(f: f32) -> u32 {
+    let c = clamp(f, 0.0, 1.9999999);
+    if (c < 6.1035156e-5) { return u32(c / 6.1035156e-5 * 1048576.0); }
+    let bits = bitcast<u32>(c);
+    let e = ((bits >> 23u) & 0xFFu) - 112u;
+    return (e << 20u) | ((bits >> 3u) & 0xFFFFFu);
+}
+fn from_float24(v: u32) -> f32 {
+    let e = (v >> 20u) & 0xFu;
+    let m = v & 0xFFFFFu;
+    if (e == 0u) { return f32(m) / 1048576.0 * 6.1035156e-5; }
+    return bitcast<f32>(((e + 112u) << 23u) | (m << 3u));
+}
+
+// A colour target's texel as its EDRAM word(s).
+fn encode(c: vec4<f32>) -> vec2<u32> {
+    switch p.format {
+        case 2u: { return vec2<u32>(to_un(c.x, 10u) | (to_un(c.y, 10u) << 10u) | (to_un(c.z, 10u) << 20u) | (to_un(c.w, 2u) << 30u), 0u); }
+        case 3u: { return vec2<u32>(to_7e3(c.x) | (to_7e3(c.y) << 10u) | (to_7e3(c.z) << 20u) | (to_un(c.w, 2u) << 30u), 0u); }
+        case 4u: { return vec2<u32>(to_fixed16(c.x) | (to_fixed16(c.y) << 16u), 0u); }
+        case 5u: { return vec2<u32>(to_fixed16(c.x) | (to_fixed16(c.y) << 16u), to_fixed16(c.z) | (to_fixed16(c.w) << 16u)); }
+        case 6u: { return vec2<u32>(pack2x16float(c.xy), 0u); }
+        case 7u: { return vec2<u32>(pack2x16float(c.xy), pack2x16float(c.zw)); }
+        case 14u: { return vec2<u32>(bitcast<u32>(c.x), 0u); }
+        case 15u: { return vec2<u32>(bitcast<u32>(c.x), bitcast<u32>(c.y)); }
+        default: { return vec2<u32>(to_un(c.x, 8u) | (to_un(c.y, 8u) << 8u) | (to_un(c.z, 8u) << 16u) | (to_un(c.w, 8u) << 24u), 0u); }
+    }
+}
+
+// EDRAM word(s) as a colour target's texel (the values its host format
+// stores back to the same bits).
+fn decode(w: vec2<u32>) -> vec4<f32> {
+    let v = w.x;
+    switch p.format {
+        case 2u: { return vec4<f32>(f32(v & 0x3FFu) / 1023.0, f32((v >> 10u) & 0x3FFu) / 1023.0, f32((v >> 20u) & 0x3FFu) / 1023.0, f32(v >> 30u) / 3.0); }
+        case 3u: { return vec4<f32>(from_7e3(v & 0x3FFu), from_7e3((v >> 10u) & 0x3FFu), from_7e3((v >> 20u) & 0x3FFu), f32(v >> 30u) / 3.0); }
+        case 4u: { return vec4<f32>(from_fixed16(v & 0xFFFFu), from_fixed16(v >> 16u), 0.0, 1.0); }
+        case 5u: { return vec4<f32>(from_fixed16(v & 0xFFFFu), from_fixed16(v >> 16u), from_fixed16(w.y & 0xFFFFu), from_fixed16(w.y >> 16u)); }
+        case 6u: { return vec4<f32>(unpack2x16float(v), 0.0, 1.0); }
+        case 7u: { return vec4<f32>(unpack2x16float(v), unpack2x16float(w.y)); }
+        case 14u: { return vec4<f32>(bitcast<f32>(v), 0.0, 0.0, 1.0); }
+        case 15u: { return vec4<f32>(bitcast<f32>(v), bitcast<f32>(w.y), 0.0, 1.0); }
+        default: { return vec4<f32>(f32(v & 0xFFu), f32((v >> 8u) & 0xFFu), f32((v >> 16u) & 0xFFu), f32(v >> 24u)) / 255.0; }
+    }
+}
+"#;
+
+/// Store: one invocation per (pixel, guest sample) of the source rows; the
+/// texel's EDRAM word(s) into the buffer where its tile is in [lo, hi).
+const EDRAM_STORE_CS: &str = r#"
+@group(0) @binding(0) var<storage, read_write> edram: array<u32>;
+@group(0) @binding(1) var src: texture_2d<f32>;
+
+fn word_of(at: vec2<i32>, smp: i32) -> vec2<u32> {
+    return encode(textureLoad(src, at, 0));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.width || id.y >= p.rows) { return; }
+    let y = p.y0 + id.y;
+    let a = edram_word(id.x, y, id.z);
+    if (a == 0xFFFFFFFFu) { return; }
+    let w = word_of(vec2<i32>(i32(id.x), i32(y)), host_sample(id.z));
+    edram[a] = w.x;
+    if (is_wide()) { edram[a + 1u] = w.y; }
+}
+"#;
+
+/// Load: a full-target triangle shaded per sample; each sample in a tile in
+/// [lo, hi) takes its EDRAM word(s) from the buffer. Colour targets output
+/// the decoded texel; depth targets the depth (`mode` 0, the pipeline
+/// writes stencil 0) and then one stencil bit per draw (`mode` 1..8: the
+/// sample is discarded unless bit mode-1 is set; the pipeline writes it).
+const EDRAM_LOAD: &str = r#"
+@group(0) @binding(0) var<storage, read> edram: array<u32>;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let uv = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fn fetch(pos: vec4<f32>, si: u32) -> vec2<u32> {
+    var g = 0u;
+    if (p.samples > 1u) { g = guest_sample(si); }
+    let a = edram_word(u32(pos.x), u32(pos.y), g);
+    if (a == 0xFFFFFFFFu) { discard; }
+    var w = vec2<u32>(edram[a], 0u);
+    if (is_wide()) { w.y = edram[a + 1u]; }
+    return w;
+}
+
+@fragment
+fn fs_color(@builtin(position) pos: vec4<f32>, @builtin(sample_index) si: u32) -> @location(0) vec4<f32> {
+    return decode(fetch(pos, si));
+}
+
+@fragment
+fn fs_depth(@builtin(position) pos: vec4<f32>, @builtin(sample_index) si: u32) -> @builtin(frag_depth) f32 {
+    let v = fetch(pos, si).x;
+    if (p.mode != 0u && ((v >> (p.mode - 1u)) & 1u) == 0u) { discard; }
+    if ((p.format & 1u) != 0u) { return from_float24(v >> 8u); }
+    return f32(v >> 8u) / 16777215.0;
+}
+"#;
+
+/// The store shader for a colour or depth source, single or multisampled.
+pub fn edram_store_cs(depth: bool, ms: bool) -> Result<Vec<u32>> {
+    let mut src = format!("{EDRAM_COMMON}{EDRAM_STORE_CS}");
+    if depth {
+        src = src
+            .replace(
+                "var src: texture_2d<f32>;",
+                "var src: texture_depth_2d;\n@group(0) @binding(2) var src_stencil: texture_2d<u32>;",
+            )
+            .replace(
+                "    return encode(textureLoad(src, at, 0));",
+                r#"    let d = textureLoad(src, at, 0);
+    let s = textureLoad(src_stencil, at, 0).x & 0xFFu;
+    var v: u32;
+    if ((p.format & 1u) != 0u) { v = to_float24(d); } else { v = u32(clamp(d, 0.0, 1.0) * 16777215.0 + 0.5); }
+    return vec2<u32>((v << 8u) | s, 0u);"#,
+            );
+    }
+    if ms {
+        src = src
+            .replace("texture_2d<f32>", "texture_multisampled_2d<f32>")
+            .replace("texture_depth_2d", "texture_depth_multisampled_2d")
+            .replace("texture_2d<u32>", "texture_multisampled_2d<u32>")
+            .replace("at, 0)", "at, smp)");
+    }
+    compile(&src)
+}
+
+/// The load shaders (entry points `vs`, `fs_color`, `fs_depth`).
+pub fn edram_load() -> Result<Vec<u32>> {
+    compile(&format!("{EDRAM_COMMON}{EDRAM_LOAD}"))
 }
 
 /// WGSL → SPIR-V (no coordinate-space adjustment: the renderer's
@@ -470,7 +737,16 @@ pub fn textured_ps() -> Result<Vec<u32>> {
 mod tests {
     #[test]
     fn test_shaders_compile() {
-        for s in [super::resolve_cs(), super::resolve_depth_cs(), super::untile_cs(), super::test_vs(), super::test_ps(), super::textured_vs(), super::textured_ps()] {
+        for s in [
+            super::edram_store_cs(false, false),
+            super::edram_store_cs(false, true),
+            super::edram_store_cs(true, false),
+            super::edram_store_cs(true, true),
+            super::edram_load(),
+        ] {
+            assert_eq!(s.unwrap()[0], 0x0723_0203);
+        }
+        for s in [super::resolve_cs(), super::resolve_depth_cs(), super::resolve_ms_cs(), super::resolve_depth_ms_cs(), super::untile_cs(), super::test_vs(), super::test_ps(), super::textured_vs(), super::textured_ps()] {
             assert_eq!(s.unwrap()[0], 0x0723_0203);
         }
     }

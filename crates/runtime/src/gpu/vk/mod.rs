@@ -66,6 +66,9 @@ struct RenderTarget {
     /// Depth targets: depth-only and stencil-only views (depth resolves).
     depth_view: vk::ImageView,
     stencil_view: vk::ImageView,
+    /// Host samples per pixel (1, 2, 4: the EDRAM MSAA mode, or 1 with
+    /// MSAA off).
+    samples: u32,
     edram: edram::Use,
 }
 
@@ -164,6 +167,8 @@ struct PipelineKey {
     masks: [u32; 4],
     blend: [u32; 4],
     depth: vk::Format,
+    /// Rasterization samples (the targets' host sample count).
+    samples: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -274,6 +279,11 @@ struct ResolveCompute {
     depth_module: vk::ShaderModule,
     untile_pipeline: vk::Pipeline,
     untile_module: vk::ShaderModule,
+    /// The colour and depth resolves of multisampled targets.
+    ms_pipeline: vk::Pipeline,
+    ms_module: vk::ShaderModule,
+    depth_ms_pipeline: vk::Pipeline,
+    depth_ms_module: vk::ShaderModule,
     scratch: vk::Buffer,
     scratch_memory: vk::DeviceMemory,
 }
@@ -301,7 +311,9 @@ struct ResolveParams {
     swap: u32,
     scale: f32,
     log_bpp: u32,
-    _pad: [u32; 2],
+    /// Multisampled sources: host samples averaged (bit i = sample i).
+    samples: u32,
+    _pad: u32,
 }
 
 pub struct Renderer {
@@ -387,6 +399,13 @@ pub struct Renderer {
     sync_ns: u64,
     sync_calls: u64,
     unconverted_pairs: HashSet<(RtKey, RtKey)>,
+    /// Cross-format/MSAA overlaps by (user, writer): count (summary).
+    overlap_pairs: HashMap<(RtKey, RtKey), u64>,
+    /// Draws by primitive type (all, drawn).
+    prims: [[u64; 2]; 32],
+    /// Render targets with their EDRAM sample count (`ITC_MSAA`, on by
+    /// default with the compute resolve); off: every target is 1x.
+    msaa: bool,
 }
 
 // The raw pointers are mappings owned by the renderer, used on its thread only.
@@ -407,6 +426,54 @@ fn color_vk_format(f: u32) -> vk::Format {
         K_32_32_FLOAT => vk::Format::R32G32_SFLOAT,
         _ => vk::Format::R8G8B8A8_UNORM,
     }
+}
+
+/// Whether render targets get their EDRAM sample counts: `ITC_MSAA` (default
+/// 1), the compute resolve (it reads multisampled images; the CPU readback
+/// path can't), per-sample shading (EDRAM transfers) and 2/4 samples in
+/// every render target format.
+fn msaa_supported(gpu: &Gpu, compute_resolve: bool) -> bool {
+    if std::env::var("ITC_MSAA").is_ok_and(|v| v == "0") || !compute_resolve || !gpu.sample_rate_shading() {
+        return false;
+    }
+    let attach = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED;
+    let mut formats: Vec<(vk::Format, vk::ImageUsageFlags)> =
+        (0..16).map(|f| (color_vk_format(f), attach | vk::ImageUsageFlags::COLOR_ATTACHMENT)).collect();
+    for f in [gpu.d24s8, vk::Format::D32_SFLOAT_S8_UINT] {
+        formats.push((f, attach | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT));
+    }
+    let ok = formats.iter().all(|&(f, u)| gpu.supports_samples(f, u, 2) && gpu.supports_samples(f, u, 4));
+    if !ok {
+        tracing::warn!("[vk] a render target format can't be multisampled: MSAA off");
+    }
+    ok
+}
+
+/// The host samples a resolve reads (bit i = host sample i) for
+/// RB_COPY_CONTROL copy_sample_select (0-3 one sample, 4 samples 0+1,
+/// 5 samples 2+3, 6 all four) from a target with `samples` host samples.
+/// Xenos 2x stacks its samples vertically (0 above 1); Vulkan's standard 2x
+/// positions put sample 1 at the top-left and 0 at the bottom-right, so the
+/// pair is swapped. The standard 4x positions follow the guest's order (top
+/// left, top right, bottom left, bottom right). Depth isn't averaged: the
+/// lowest selected sample.
+fn resolve_sample_mask(samples: u32, select: u32, depth: bool) -> u32 {
+    let guest: u32 = match (samples, select) {
+        (1, _) => return 1,
+        (2, 0..=3) => 1 << (select & 1),
+        (2, _) => 0b11,
+        (_, 0..=3) => 1 << select,
+        (_, 4) => 0b0011,
+        (_, 5) => 0b1100,
+        _ => 0b1111,
+    };
+    let guest = if depth { guest & guest.wrapping_neg() } else { guest };
+    host_sample_bits(samples, guest)
+}
+
+/// Guest sample bits to host sample bits (2x: the pair swapped).
+fn host_sample_bits(samples: u32, guest: u32) -> u32 {
+    if samples == 2 { ((guest & 1) << 1) | ((guest >> 1) & 1) } else { guest }
 }
 
 fn host_vk_format(f: HostFormat) -> vk::Format {
@@ -722,6 +789,16 @@ impl Renderer {
                 let depth_pipeline = d
                     .create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(depth_layout)], None)
                     .map_err(|(_, e)| anyhow!("depth resolve pipeline: {e}"))?[0];
+                let compute = |module: vk::ShaderModule, layout: vk::PipelineLayout| {
+                    let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+                    d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None)
+                        .map_err(|(_, e)| anyhow!("compute pipeline: {e}"))
+                        .map(|p| p[0])
+                };
+                let ms_module = gpu.shader_module(&host_shaders::resolve_ms_cs()?)?;
+                let ms_pipeline = compute(ms_module, layout)?;
+                let depth_ms_module = gpu.shader_module(&host_shaders::resolve_depth_ms_cs()?)?;
+                let depth_ms_pipeline = compute(depth_ms_module, depth_layout)?;
                 let (scratch, scratch_memory) =
                     gpu.device_buffer(UNTILE_SCRATCH, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC)?;
                 Some(ResolveCompute {
@@ -739,17 +816,23 @@ impl Renderer {
                     depth_module,
                     untile_pipeline,
                     untile_module,
+                    ms_pipeline,
+                    ms_module,
+                    depth_ms_pipeline,
+                    depth_ms_module,
                     scratch,
                     scratch_memory,
                 })
             } else {
                 None
             };
+            let msaa = msaa_supported(&gpu, resolve_cs.is_some());
             tracing::info!(
-                "[vk] renderer on {}: resolves {}; guest physical memory {}",
+                "[vk] renderer on {}: resolves {}; guest physical memory {}; MSAA {}",
                 gpu.name,
                 if resolve_cs.is_some() { "by compute shader into guest memory" } else { "read back and converted on the CPU" },
-                if imported { "imported with VK_EXT_external_memory_host (zero copy)" } else { "mirrored in a host-visible buffer (ranges copied per draw)" }
+                if imported { "imported with VK_EXT_external_memory_host (zero copy)" } else { "mirrored in a host-visible buffer (ranges copied per draw)" },
+                if msaa { "2x/4x targets multisampled" } else { "off (2x/4x targets drawn at 1x)" }
             );
             Ok(Renderer {
                 resolve_cs,
@@ -813,6 +896,9 @@ impl Renderer {
                 sync_ns: 0,
                 sync_calls: 0,
                 unconverted_pairs: HashSet::new(),
+                overlap_pairs: HashMap::new(),
+                prims: [[0; 2]; 32],
+                msaa,
                 gpu,
             })
         }
@@ -1105,7 +1191,8 @@ impl Renderer {
             let usage = usage | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED;
             let mutable = format == vk::Format::R8G8B8A8_UNORM;
             let flags = if mutable { vk::ImageCreateFlags::MUTABLE_FORMAT } else { vk::ImageCreateFlags::empty() };
-            let (image, memory, view) = self.gpu.image_aspect(format, w, h, usage, aspect, flags)?;
+            let samples = if self.msaa { 1 << key.msaa.min(2) } else { 1 };
+            let (image, memory, view) = self.gpu.image_aspect(format, w, h, samples, usage, aspect, flags)?;
             let sub_view = |format: vk::Format, aspect: vk::ImageAspectFlags| unsafe {
                 self.gpu.device.create_image_view(
                     &vk::ImageViewCreateInfo::default()
@@ -1140,10 +1227,22 @@ impl Renderer {
                 }
             }
             self.barrier();
-            tracing::info!("[vk] render target {key:X?}: {format:?} {w}x{h}");
+            tracing::info!("[vk] render target {key:X?}: {format:?} {w}x{h}, {samples} sample(s)");
             self.rts.insert(
                 key,
-                RenderTarget { image, memory, view, format, width: w, height: h, srgb_view, depth_view, stencil_view, edram: Default::default() },
+                RenderTarget {
+                    image,
+                    memory,
+                    view,
+                    format,
+                    width: w,
+                    height: h,
+                    srgb_view,
+                    depth_view,
+                    stencil_view,
+                    samples,
+                    edram: Default::default(),
+                },
             );
         }
         Ok(&self.rts[&key])
@@ -1180,7 +1279,7 @@ impl Renderer {
         let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology).primitive_restart_enable(restart);
         let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
         let rs = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).line_width(1.0).depth_bias_enable(true);
-        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::from_raw(key.samples.max(1)));
         let ds = vk::PipelineDepthStencilStateCreateInfo::default();
         let attachments: Vec<_> = (0..4)
             .map(|i| {
@@ -1875,15 +1974,15 @@ impl Renderer {
         self.begin()?;
 
         // Pipeline.
-        let pkey = PipelineKey { vs: vs_id, ps: ps_id, topology, colors, masks, blend, depth: depth_format };
+        let first = pass.colors.iter().flatten().chain(pass.depth.iter()).next().copied().unwrap();
+        let (tw, th, samples) = {
+            let rt = &self.rts[&first];
+            (rt.width, rt.height, rt.samples)
+        };
+        let pkey = PipelineKey { vs: vs_id, ps: ps_id, topology, colors, masks, blend, depth: depth_format, samples };
         let pipeline = self.pipeline(pkey, vs_mod, ps_mod)?;
 
         // Uniforms and indices into the ring.
-        let first = pass.colors.iter().flatten().chain(pass.depth.iter()).next().copied().unwrap();
-        let (tw, th) = {
-            let rt = &self.rts[&first];
-            (rt.width, rt.height)
-        };
         let (ndc_scale, ndc_offset) = regs::ndc_transform(regs, tw, th);
         let cc = ColorControl::decode(regs[regs::RB_COLORCONTROL as usize]);
         let mut sys = xenos::SystemConstants {
@@ -2071,9 +2170,9 @@ impl Renderer {
         self.render_target(src_key)?;
         self.flush_tracked_pass();
         self.rt_sync(src_key, (r.rect.3 + r.src_offset.1).max(0) as u32)?;
-        let (image, format, iw, ih) = {
+        let (image, format, iw, ih, samples) = {
             let rt = self.render_target(src_key)?;
-            (rt.image, rt.format, rt.width, rt.height)
+            (rt.image, rt.format, rt.width, rt.height, rt.samples)
         };
         self.stats.resolves += 1;
         self.frame_stats.resolves += 1;
@@ -2100,6 +2199,7 @@ impl Renderer {
             let w = w.min(iw.saturating_sub(sx as u32)).min(r.dest_pitch.saturating_sub(x0 as u32));
             let h = h.min(ih.saturating_sub(sy as u32)).min(if r.dest_height != 0 { r.dest_height.saturating_sub(y0 as u32) } else { u32::MAX });
             let log_bpp = log_bpp.unwrap();
+            let sample_mask = resolve_sample_mask(samples, r.control.sample_select, depth);
             let params = ResolveParams {
                 src: [sx, sy],
                 dst: [x0 as u32, y0 as u32],
@@ -2112,7 +2212,8 @@ impl Renderer {
                 swap: r.dest.swap as u32,
                 scale: 2f32.powi(r.dest.exp_bias),
                 log_bpp,
-                _pad: [0; 2],
+                samples: sample_mask,
+                _pad: 0,
             };
             let bytes = unsafe { std::slice::from_raw_parts(&params as *const _ as *const u8, std::mem::size_of::<ResolveParams>()) };
             self.ensure_ring(bytes.len() as u64 + self.ubo_align)?;
@@ -2146,7 +2247,12 @@ impl Renderer {
             };
             let (set_layout, pipeline, playout) = {
                 let c = self.resolve_cs.as_ref().unwrap();
-                if depth { (c.depth_set_layout, c.depth_pipeline, c.depth_layout) } else { (c.set_layout, c.pipeline, c.layout) }
+                match (depth, samples > 1) {
+                    (true, false) => (c.depth_set_layout, c.depth_pipeline, c.depth_layout),
+                    (true, true) => (c.depth_set_layout, c.depth_ms_pipeline, c.depth_layout),
+                    (false, false) => (c.set_layout, c.pipeline, c.layout),
+                    (false, true) => (c.set_layout, c.ms_pipeline, c.layout),
+                }
             };
             let set = self.alloc_set(set_layout)?;
             let d = &self.gpu.device;
@@ -2200,6 +2306,11 @@ impl Renderer {
             self.pending.push((start, end, self.submitted + 1));
             self.resolve_gen += 1;
             self.resolved.push((start, end, self.resolve_gen));
+        } else if copy && !depth && samples > 1 {
+            // vkCmdCopyImageToBuffer can't read a multisampled image (the
+            // compute path takes every format the readback would, except
+            // unaligned linear 8/16 bpp rows).
+            self.log_once(format!("resolve of a multisampled target to format {} (linear {}) not copied", r.dest.format, r.dest.linear));
         } else if copy && !depth && w > 0 && h > 0 && sx >= 0 && sy >= 0 {
             let w = w.min(iw.saturating_sub(sx as u32));
             let h = h.min(ih.saturating_sub(sy as u32));
@@ -2235,43 +2346,70 @@ impl Renderer {
             let bias = if depth { 0 } else { ColorInfo::decode(regs[regs::COLOR_INFO[r.control.src_select as usize & 3] as usize]).exp_bias };
             self.trace_resolve(&r, src_key, bias, image, format, (iw, ih));
         }
-        // Clears after the copy.
+        // Clears after the copy, over the resolve rectangle in the source
+        // (EDRAM) coordinates: the rest of the target keeps its contents.
         if r.control.color_clear || r.control.depth_clear {
-            let color_key = {
-                let ci = ColorInfo::decode(regs[regs::COLOR_INFO[(r.control.src_select & 3) as usize] as usize]);
-                RtKey { base: ci.base, pitch: surface.pitch, format: rt_storage_format(ci.format), msaa: surface.msaa }
-            };
+            let rect = (sx, sy, w, h);
             if r.control.color_clear && r.control.src_select < 4 {
-                let img = self.render_target(color_key)?.image;
-                self.rt_written(color_key, u32::MAX);
-                let c = clear_color(color_key.format, regs[regs::RB_COLOR_CLEAR as usize], regs[regs::RB_COLOR_CLEAR_LO as usize]);
-                let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
-                unsafe { self.gpu.device.cmd_clear_color_image(self.cmd, img, vk::ImageLayout::GENERAL, &c, &[range]) };
+                let ci = ColorInfo::decode(regs[regs::COLOR_INFO[r.control.src_select as usize] as usize]);
+                let key = RtKey { base: ci.base, pitch: surface.pitch, format: rt_storage_format(ci.format), msaa: surface.msaa };
+                let c = clear_color(key.format, regs[regs::RB_COLOR_CLEAR as usize], regs[regs::RB_COLOR_CLEAR_LO as usize]);
+                self.clear_rect(key, rect, vk::ClearValue { color: c })?;
             }
             if r.control.depth_clear {
                 let di = DepthInfo::decode(regs[regs::RB_DEPTH_INFO as usize]);
                 let key = RtKey { base: di.base, pitch: surface.pitch, format: 0x100 | di.format, msaa: surface.msaa };
-                let img = self.render_target(key)?.image;
-                self.rt_written(key, u32::MAX);
                 let v = regs[regs::RB_DEPTH_CLEAR as usize];
                 let depth = if di.format == 0 { (v >> 8) as f32 / 16_777_215.0 } else { texture::float24_to_f32(v >> 8) };
-                let range = vk::ImageSubresourceRange::default()
-                    .aspect_mask(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
-                    .level_count(1)
-                    .layer_count(1);
-                unsafe {
-                    self.gpu.device.cmd_clear_depth_stencil_image(
-                        self.cmd,
-                        img,
-                        vk::ImageLayout::GENERAL,
-                        &vk::ClearDepthStencilValue { depth, stencil: v & 0xFF },
-                        &[range],
-                    )
-                };
+                self.clear_rect(key, rect, vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth, stencil: v & 0xFF } })?;
             }
-            self.barrier();
         }
         Ok(true)
+    }
+
+    /// Clears `rect` (x, y, w, h in pixels) of a target, bringing the rest
+    /// of its rows up to date first (a partial write).
+    fn clear_rect(&mut self, key: RtKey, rect: (i32, i32, u32, u32), value: vk::ClearValue) -> Result<()> {
+        let (iw, ih) = {
+            let rt = self.render_target(key)?;
+            (rt.width, rt.height)
+        };
+        let (x0, y0) = (rect.0.clamp(0, iw as i32) as u32, rect.1.clamp(0, ih as i32) as u32);
+        let x1 = (rect.0 + rect.2 as i32).clamp(x0 as i32, iw as i32) as u32;
+        let y1 = (rect.1 + rect.3 as i32).clamp(y0 as i32, ih as i32) as u32;
+        if x1 <= x0 || y1 <= y0 {
+            return Ok(());
+        }
+        self.begin()?;
+        self.end_pass();
+        self.rt_sync(key, y1)?;
+        self.rt_written(key, y1);
+        let rt = &self.rts[&key];
+        let area = vk::Rect2D { offset: vk::Offset2D { x: x0 as i32, y: y0 as i32 }, extent: vk::Extent2D { width: x1 - x0, height: y1 - y0 } };
+        let attachment = vk::RenderingAttachmentInfo::default()
+            .image_view(rt.view)
+            .image_layout(vk::ImageLayout::GENERAL)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE);
+        let colors = [attachment];
+        let mut info = vk::RenderingInfo::default().render_area(area).layer_count(1);
+        let aspect = if key.is_depth() {
+            info = info.depth_attachment(&attachment).stencil_attachment(&attachment);
+            vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+        } else {
+            info = info.color_attachments(&colors);
+            vk::ImageAspectFlags::COLOR
+        };
+        let clear = [vk::ClearAttachment { aspect_mask: aspect, color_attachment: 0, clear_value: value }];
+        let rects = [vk::ClearRect { rect: area, base_array_layer: 0, layer_count: 1 }];
+        unsafe {
+            let d = &self.gpu.device;
+            d.cmd_begin_rendering(self.cmd, &info);
+            d.cmd_clear_attachments(self.cmd, &clear, &rects);
+            d.cmd_end_rendering(self.cmd);
+        }
+        self.barrier();
+        Ok(())
     }
 }
 
@@ -2280,6 +2418,11 @@ impl Backend for Renderer {
         let t0 = std::time::Instant::now();
         let r = self.try_draw(regs, shaders, packet);
         self.frame_stats.us_draw += t0.elapsed().as_micros() as u64;
+        let pt = (packet.initiator.prim_type & 31) as usize;
+        self.prims[pt][0] += 1;
+        if matches!(r, Ok(true)) {
+            self.prims[pt][1] += 1;
+        }
         match r {
             Ok(drawn) => drawn,
             Err(e) => {
@@ -2373,7 +2516,18 @@ impl Backend for Renderer {
     }
 
     fn summary(&self) -> String {
-        self.stats_line()
+        let mut line = self.stats_line();
+        let prims: Vec<String> =
+            self.prims.iter().enumerate().filter(|(_, c)| c[0] != 0).map(|(i, c)| format!("{i:#x}: {}/{}", c[1], c[0])).collect();
+        line += &format!("; primitives (drawn/all): {}", prims.join(", "));
+        if !self.overlap_pairs.is_empty() {
+            let mut pairs: Vec<_> = self.overlap_pairs.iter().collect();
+            pairs.sort_by_key(|p| std::cmp::Reverse(*p.1));
+            for ((k, o), n) in pairs.iter().take(12) {
+                line += &format!("\n    overlap x{n}: {k:X?} over {o:X?}");
+            }
+        }
+        line
     }
 }
 
@@ -2423,6 +2577,10 @@ impl Drop for Renderer {
                 d.destroy_buffer(c.shadow, None);
                 d.free_memory(c.shadow_memory, None);
                 d.destroy_pipeline(c.untile_pipeline, None);
+                for (p, m) in [(c.ms_pipeline, c.ms_module), (c.depth_ms_pipeline, c.depth_ms_module)] {
+                    d.destroy_pipeline(p, None);
+                    d.destroy_shader_module(m, None);
+                }
                 d.destroy_pipeline(c.depth_pipeline, None);
                 d.destroy_shader_module(c.depth_module, None);
                 d.destroy_pipeline_layout(c.depth_layout, None);

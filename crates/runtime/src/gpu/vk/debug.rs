@@ -151,13 +151,47 @@ impl Renderer {
         self.begin()?;
         self.end_pass();
         self.barrier();
+        // Multisampled: averaged into a single-sample image first.
+        let samples = self.rts.values().find(|rt| rt.image == image).map_or(1, |rt| rt.samples);
+        let mut temp = None;
+        let (src, sx, sy) = if samples > 1 {
+            let (img, mem, view) = self.gpu.image_aspect(
+                format,
+                w,
+                h,
+                1,
+                vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::ImageAspectFlags::COLOR,
+                vk::ImageCreateFlags::empty(),
+            )?;
+            self.to_general(img, vk::ImageAspectFlags::COLOR, 1);
+            let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+            let region = vk::ImageResolve::default()
+                .src_subresource(layers)
+                .dst_subresource(layers)
+                .src_offset(vk::Offset3D { x, y, z: 0 })
+                .extent(vk::Extent3D { width: w, height: h, depth: 1 });
+            unsafe { self.gpu.device.cmd_resolve_image(self.cmd, image, vk::ImageLayout::GENERAL, img, vk::ImageLayout::GENERAL, &[region]) };
+            self.barrier();
+            temp = Some((img, mem, view));
+            (img, 0, 0)
+        } else {
+            (image, x, y)
+        };
         let region = vk::BufferImageCopy::default()
             .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
-            .image_offset(vk::Offset3D { x, y, z: 0 })
+            .image_offset(vk::Offset3D { x: sx, y: sy, z: 0 })
             .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
-        unsafe { self.gpu.device.cmd_copy_image_to_buffer(self.cmd, image, vk::ImageLayout::GENERAL, buf, &[region]) };
+        unsafe { self.gpu.device.cmd_copy_image_to_buffer(self.cmd, src, vk::ImageLayout::GENERAL, buf, &[region]) };
         self.barrier();
         self.submit(true)?;
+        if let Some((img, mem, view)) = temp {
+            unsafe {
+                self.gpu.device.destroy_image_view(view, None);
+                self.gpu.device.destroy_image(img, None);
+                self.gpu.device.free_memory(mem, None);
+            }
+        }
         let data = unsafe { std::slice::from_raw_parts(ptr, size as usize) };
         let px = data.chunks_exact(bpp as usize).map(|b| decode_texel(format, b)).collect();
         unsafe {
