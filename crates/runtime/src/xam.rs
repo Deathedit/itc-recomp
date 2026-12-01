@@ -174,6 +174,9 @@ guest_import! {
             unsafe { st32(returned, n as u32) };
         }
         let r = if n != 0 { ERROR_SUCCESS } else { ERROR_NO_MORE_FILES };
+        if e.item_size == XCONTENT_DATA_SIZE {
+            tracing::info!("[xam] XamEnumerate(content): {n} returned");
+        }
         if ov != 0 { complete_overlapped(ov, r, n as u32) } else { r }
     }
 }
@@ -276,6 +279,7 @@ guest_import! {
                 items.extend(d);
             }
         }
+        tracing::info!("[xam] XamContentCreateEnumerator(user {user}, device {device}, type {ty:#x}, flags {flags:#x}, {count} at a time): {} packages", items.len() / XCONTENT_DATA_SIZE as usize);
         if handle_ptr != 0 {
             unsafe { st32(handle_ptr, new_enumerator(XCONTENT_DATA_SIZE, items)) };
         }
@@ -286,6 +290,7 @@ guest_import! {
 guest_import! {
     /// XDEVICE_DATA: DeviceID, DeviceType, total bytes, free bytes, name.
     pub fn XamContentGetDeviceData(device: u32, data: u32) -> u32 {
+        tracing::debug!("[xam] XamContentGetDeviceData({device})");
         if device != HDD_DEVICE {
             return ERROR_DEVICE_NOT_CONNECTED;
         }

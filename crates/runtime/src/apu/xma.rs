@@ -515,7 +515,7 @@ impl Walk<'_> {
         while index < self.input.packets {
             let p = self.input.packet(index);
             let first = packet_first_frame(p);
-            if first < PACKET_BITS - 15 {
+            if first < PACKET_BITS {
                 return Some(index * PACKET_BITS + first);
             }
             index += 1 + packet_skip(p);
@@ -680,12 +680,12 @@ fn next_frame_in(c: &mut Context, d: &mut Words, w: &mut Walk, first: u32, frame
     let next = if start.is_some_and(|s| s / PACKET_BITS == end_packet) {
         let n = if c.packet_frames < c.packet_expected { w.normalize(end) } else { None };
         match n {
-            Some(n) if n % PACKET_BITS <= PACKET_BITS - 15 => Some(n),
+            Some(n) => Some(n),
             _ => w.first_frame_from(following),
         }
     } else {
         let f = packet_first_frame(w.input.packet(end_packet));
-        if f < PACKET_BITS - 15 { Some(end_packet * PACKET_BITS + f) } else { w.first_frame_from(following) }
+        if f < PACKET_BITS { Some(end_packet * PACKET_BITS + f) } else { w.first_frame_from(following) }
     };
     match next {
         None => end_of_buffer(d, stats),

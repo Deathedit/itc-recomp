@@ -132,9 +132,14 @@ pub fn set_autopress(on: bool) {
     if let Some(n) = std::env::var("ITC_AUTOPRESS_UNTIL").ok().and_then(|v| v.parse().ok()) {
         AUTOPRESS_UNTIL.store(n, Ordering::Relaxed);
     }
+    if let Some(n) = std::env::var("ITC_AUTOPRESS_PERIOD").ok().and_then(|v| v.parse().ok()) {
+        PERIOD.store(n, Ordering::Relaxed);
+    }
     if on {
         tracing::info!(
-            "[input] --autopress: START then A in turn, 8 frames every {AUTOPRESS_PERIOD} frames from frame {AUTOPRESS_FROM}{}",
+            "[input] --autopress: {} for 8 frames every {} frames from frame {AUTOPRESS_FROM}{}",
+            if autopress_sequence().is_empty() { "START then A in turn".to_string() } else { format!("{} buttons from ITC_AUTOPRESS_SEQ", autopress_sequence().len()) },
+            PERIOD.load(Ordering::Relaxed),
             match AUTOPRESS_UNTIL.load(Ordering::Relaxed) {
                 u64::MAX => String::new(),
                 n => format!(" to frame {n}"),
@@ -145,6 +150,7 @@ pub fn set_autopress(on: bool) {
 
 const AUTOPRESS_FROM: u64 = 150;
 const AUTOPRESS_PERIOD: u64 = 90;
+static PERIOD: AtomicU64 = AtomicU64::new(AUTOPRESS_PERIOD);
 const AUTOPRESS_HOLD: u64 = 8;
 
 /// What --autopress holds at presented frame `frame`: START, then A, ... for
@@ -153,11 +159,48 @@ pub fn autopress_pad(frame: u64) -> Pad {
     if !AUTOPRESS.load(Ordering::Relaxed) || frame < AUTOPRESS_FROM || frame >= AUTOPRESS_UNTIL.load(Ordering::Relaxed) {
         return Pad::IDLE;
     }
-    let n = (frame - AUTOPRESS_FROM) / AUTOPRESS_PERIOD;
-    if (frame - AUTOPRESS_FROM) % AUTOPRESS_PERIOD >= AUTOPRESS_HOLD {
+    let period = PERIOD.load(Ordering::Relaxed).max(AUTOPRESS_HOLD + 1);
+    let n = (frame - AUTOPRESS_FROM) / period;
+    if (frame - AUTOPRESS_FROM) % period >= AUTOPRESS_HOLD {
         return Pad::IDLE;
     }
-    Pad { buttons: if n % 2 == 0 { buttons::START } else { buttons::A }, ..Pad::IDLE }
+    let seq = autopress_sequence();
+    let b = if seq.is_empty() {
+        if n % 2 == 0 { buttons::START } else { buttons::A }
+    } else {
+        seq[(n as usize).min(seq.len() - 1)]
+    };
+    Pad { buttons: b, ..Pad::IDLE }
+}
+
+/// ITC_AUTOPRESS_SEQ=START,A,DOWN,...: the buttons --autopress presses in
+/// turn (the last one repeats); START and A alternate without it.
+fn autopress_sequence() -> &'static [u16] {
+    static SEQ: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+    SEQ.get_or_init(|| std::env::var("ITC_AUTOPRESS_SEQ").map(|s| parse_buttons(&s)).unwrap_or_default())
+}
+
+pub fn parse_buttons(s: &str) -> Vec<u16> {
+    s.split(',')
+        .filter_map(|b| {
+            Some(match b.trim().to_ascii_uppercase().as_str() {
+                "START" | "S" => buttons::START,
+                "BACK" => buttons::BACK,
+                "A" => buttons::A,
+                "B" => buttons::B,
+                "X" => buttons::X,
+                "Y" => buttons::Y,
+                "UP" | "U" => buttons::DPAD_UP,
+                "DOWN" | "D" => buttons::DPAD_DOWN,
+                "LEFT" | "L" => buttons::DPAD_LEFT,
+                "RIGHT" | "R" => buttons::DPAD_RIGHT,
+                "LB" => buttons::LEFT_SHOULDER,
+                "RB" => buttons::RIGHT_SHOULDER,
+                "-" | "NONE" => 0,
+                _ => return None,
+            })
+        })
+        .collect()
 }
 
 // ---- --record / --replay (port 0; the clock is presented frames) ----

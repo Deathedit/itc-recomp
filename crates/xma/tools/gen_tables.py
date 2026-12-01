@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Converts FFmpeg's libavcodec/wmaprodata.h into src/tables.rs.
 
-Usage: gen_tables.py <path to wmaprodata.h> > src/tables.rs
+Usage: gen_tables.py <path to wmaprodata.h> > src/tables.rs && cargo fmt -p xma
 
 Only the arrays are converted (every `static const T name[] = {...};`); the
 pointer table `default_decorrelation` (for > 2 coupled channels, never used by
