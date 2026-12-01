@@ -62,6 +62,7 @@ fn memory_type(instance: &ash::Instance, pd: vk::PhysicalDevice, bits: u32, flag
 
 impl Window {
     pub fn new(title: &str, width: u32, height: u32) -> Result<Window> {
+        let _init = super::VULKAN_INIT.lock().unwrap_or_else(|e| e.into_inner());
         let sdl = sdl3::init().map_err(|e| anyhow!("SDL_Init: {e}"))?;
         let video = sdl.video().map_err(|e| anyhow!("SDL video: {e}"))?;
         let window = video.window(title, width, height).vulkan().resizable().build().context("SDL window")?;

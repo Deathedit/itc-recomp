@@ -33,6 +33,10 @@ static DRAWS: AtomicU64 = AtomicU64::new(0);
 static PACKETS: AtomicU64 = AtomicU64::new(0);
 static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 
+/// Held while the window or the renderer creates its Vulkan instance and
+/// device: doing both at once on two threads crashed in the driver.
+pub static VULKAN_INIT: Mutex<()> = Mutex::new(());
+
 /// The renderer's totals (logged at exit).
 static SUMMARY: Mutex<String> = Mutex::new(String::new());
 

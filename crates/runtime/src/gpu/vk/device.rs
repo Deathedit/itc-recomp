@@ -24,6 +24,7 @@ pub const PHYSICAL_SIZE: u64 = 512 << 20;
 
 impl Gpu {
     pub fn new() -> Result<Gpu> {
+        let _init = super::super::VULKAN_INIT.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let entry = ash::Entry::load().context("loading Vulkan")?;
             let app = vk::ApplicationInfo::default()
