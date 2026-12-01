@@ -57,8 +57,10 @@ draws are counted and skipped and resolves fill their destination with the last 
   7e3 and resolved "as 16_16_16_16" (the race's last passes) is one image.
   **Overlaps** (`edram.rs`): each target remembers the order of its last write and the rows written. When a
   pass (on a pass change) or a resolve uses a target whose EDRAM tiles a later-written target covers, the
-  newer tiles are copied in with `vkCmdCopyImage`, one region per 80x16-sample tile (40x16 at 64 bpp), for
-  the same storage format and MSAA at any base and pitch. A different format or sample count would need a
+  newer tiles are copied in with `vkCmdCopyImage` (80x16-sample tiles, 40x16 at 64 bpp, merged into
+  rectangles where both sides continue: one region per copy at equal pitch; per-tile regions cost ~1 ms a
+  frame in driver blits), for the same storage format and MSAA at any base and pitch. The renderer's
+  summary line counts copies, unconverted overlaps, checks and their CPU time (~0.2 ms a race frame). A different format or sample count would need a
   bit-level conversion: counted and logged once per pair. The title and race always clear or redraw such
   reuses, so the copies (~10 per race frame) change nothing visible there. `ITC_NO_EDRAM_SYNC=1` turns it off.
   **Gamma:** 8_8_8_8_GAMMA draws through an `R8G8B8A8_SRGB` view of the RGBA8 image (`MUTABLE_FORMAT`),

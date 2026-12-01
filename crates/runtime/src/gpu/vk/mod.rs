@@ -28,7 +28,7 @@ use super::texture::{self, HostFormat, TextureFetch};
 use anyhow::{Context, Result, anyhow};
 use ash::vk;
 use device::Gpu;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 const RING_SIZE: u64 = 256 << 20;
@@ -384,6 +384,9 @@ pub struct Renderer {
     tracked_rows: u32,
     overlaps_copied: u64,
     overlaps_unconverted: u64,
+    sync_ns: u64,
+    sync_calls: u64,
+    unconverted_pairs: HashSet<(RtKey, RtKey)>,
 }
 
 // The raw pointers are mappings owned by the renderer, used on its thread only.
@@ -807,6 +810,9 @@ impl Renderer {
                 tracked_rows: 0,
                 overlaps_copied: 0,
                 overlaps_unconverted: 0,
+                sync_ns: 0,
+                sync_calls: 0,
+                unconverted_pairs: HashSet::new(),
                 gpu,
             })
         }
@@ -2375,7 +2381,7 @@ impl Renderer {
     pub fn stats_line(&self) -> String {
         let s = self.stats;
         format!(
-            "{} drawn, {} skipped for shaders, {} skipped otherwise, {} no-op, {} resolves, {} pipelines, {} texture uploads, {} submits; {} shaders translated, {} failed; EDRAM overlaps: {} copied, {} not converted",
+            "{} drawn, {} skipped for shaders, {} skipped otherwise, {} no-op, {} resolves, {} pipelines, {} texture uploads, {} submits; {} shaders translated, {} failed; EDRAM overlaps: {} copied, {} not converted ({} checks, {} ms)",
             s.drawn,
             s.skipped_shader,
             s.skipped_other,
@@ -2387,7 +2393,9 @@ impl Renderer {
             self.translations.translated,
             self.translations.failed,
             self.overlaps_copied,
-            self.overlaps_unconverted
+            self.overlaps_unconverted,
+            self.sync_calls,
+            self.sync_ns / 1_000_000
         )
     }
 }

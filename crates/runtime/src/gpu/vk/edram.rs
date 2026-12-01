@@ -52,6 +52,19 @@ pub fn tile_copies(src: &RtKey, dst: &RtKey, lo: u32, hi: u32, src_size: (u32, u
         if w == 0 || h == 0 {
             continue;
         }
+        // Extend the previous region along the row when both sides continue it.
+        if let Some(p) = out.last_mut() {
+            let p: &mut vk::ImageCopy = p;
+            if p.src_offset.y == sy as i32
+                && p.dst_offset.y == dy as i32
+                && p.extent.height == h
+                && p.src_offset.x + p.extent.width as i32 == sx as i32
+                && p.dst_offset.x + p.extent.width as i32 == dx as i32
+            {
+                p.extent.width += w;
+                continue;
+            }
+        }
         let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::empty()).layer_count(1);
         out.push(
             vk::ImageCopy::default()
@@ -62,7 +75,23 @@ pub fn tile_copies(src: &RtKey, dst: &RtKey, lo: u32, hi: u32, src_size: (u32, u
                 .extent(vk::Extent3D { width: w, height: h, depth: 1 }),
         );
     }
-    out
+    // Then stack rows that continue each other vertically (same pitch: one rectangle).
+    let mut merged: Vec<vk::ImageCopy> = Vec::with_capacity(out.len());
+    for r in out {
+        if let Some(p) = merged.last_mut() {
+            if p.src_offset.x == r.src_offset.x
+                && p.dst_offset.x == r.dst_offset.x
+                && p.extent.width == r.extent.width
+                && p.src_offset.y + p.extent.height as i32 == r.src_offset.y
+                && p.dst_offset.y + p.extent.height as i32 == r.dst_offset.y
+            {
+                p.extent.height += r.extent.height;
+                continue;
+            }
+        }
+        merged.push(r);
+    }
+    merged
 }
 
 impl Renderer {
@@ -93,6 +122,14 @@ impl Renderer {
         if *OFF.get_or_init(|| std::env::var("ITC_NO_EDRAM_SYNC").is_ok_and(|v| v != "0")) {
             return Ok(());
         }
+        let t0 = std::time::Instant::now();
+        let r = self.rt_sync_inner(key, rows);
+        self.sync_ns += t0.elapsed().as_nanos() as u64;
+        self.sync_calls += 1;
+        r
+    }
+
+    fn rt_sync_inner(&mut self, key: RtKey, rows: u32) -> Result<()> {
         let Some(me) = self.rts.get(&key) else { return Ok(()) };
         let (my_seq, my_size) = (me.edram.seq, (me.width, me.height));
         let (lo, hi) = tile_range(&key, rows.min(my_size.1));
@@ -119,9 +156,10 @@ impl Renderer {
             let same = other.format == key.format && other.msaa == key.msaa;
             if !same {
                 self.overlaps_unconverted += 1;
-                self.log_once(format!(
-                    "EDRAM overlap not converted: {key:X?} uses tiles last written as {other:X?} (different format or MSAA)"
-                ));
+                // The first few pairs (most are reuses the game clears anyway); the totals are in the summary.
+                if self.unconverted_pairs.len() < 8 && self.unconverted_pairs.insert((key, other)) {
+                    tracing::warn!("[vk] EDRAM overlap not converted: {key:X?} uses tiles last written as {other:X?} (different format or MSAA)");
+                }
                 continue;
             }
             let (a, b) = tile_range(&other, src_rows);
@@ -173,13 +211,17 @@ mod tests {
         assert_eq!(tile_geometry(&b), (26, 40, 8));
         // Same target one tile row further down: rows shift by 16.
         let c = RtKey { base: 16, ..a };
-        let r = tile_copies(&a, &c, 16, 32, (1280, 2048), (1280, 2048));
-        assert_eq!(r.len(), 16);
+        let r = tile_copies(&a, &c, 16, 48, (1280, 2048), (1280, 2048));
+        assert_eq!(r.len(), 1, "two whole tile rows merge into one rectangle");
         assert_eq!((r[0].src_offset.y, r[0].dst_offset.y, r[0].dst_offset.x), (16, 0, 0));
-        assert_eq!((r[15].src_offset.x, r[15].extent.width), (1200, 80));
+        assert_eq!((r[0].extent.width, r[0].extent.height), (1280, 32));
         // A narrower pitch re-flows the tiles: tile 5 of a 4-tile row is (1, 1).
         let d = RtKey { pitch: 320, ..a };
         let r = tile_copies(&a, &d, 5, 6, (1280, 2048), (320, 2048));
         assert_eq!((r[0].src_offset.x, r[0].src_offset.y, r[0].dst_offset.x, r[0].dst_offset.y), (400, 0, 80, 16));
+        // Tiles 2..10 of the wide target: 2, 3 end a 4-tile row of the narrow one, 4..8 fill the next, 8, 9 start the one after.
+        let r = tile_copies(&a, &d, 2, 10, (1280, 2048), (320, 2048));
+        let rects: Vec<_> = r.iter().map(|r| (r.src_offset.x, r.dst_offset.x, r.dst_offset.y, r.extent.width)).collect();
+        assert_eq!(rects, vec![(160, 160, 0, 160), (320, 0, 16, 320), (640, 0, 32, 160)]);
     }
 }
