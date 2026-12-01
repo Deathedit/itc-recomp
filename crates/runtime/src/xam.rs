@@ -28,6 +28,8 @@ pub const ERROR_NOT_FOUND: u32 = 1168;
 const PLAYER_NAME: &str = "Player";
 const XUID: u64 = 0xE000_0000_1234_5678; // an offline XUID
 const HDD_DEVICE: u32 = 1;
+const DEVICE_TOTAL_BYTES: u64 = 0xF000_0000;
+const DEVICE_FREE_BYTES: u64 = 0xE000_0000;
 
 /// XOVERLAPPED: Error +0, Length +4, hEvent +0xC, ExtendedError +0x18. The
 /// result goes last, so a thread polling it reads the rest as written.
@@ -355,7 +357,8 @@ guest_import! {
 // ---- content (XCONTENT_DATA: DeviceID, ContentType, DisplayName[128] wchar, FileName[42]) ----
 
 const XCONTENT_DATA_SIZE: u32 = 0x134;
-static MOUNTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Open packages: (root name, lower case; folder).
+static MOUNTED: Mutex<Vec<(String, std::path::PathBuf)>> = Mutex::new(Vec::new());
 
 fn content_dir() -> std::path::PathBuf {
     crate::vfs::user_dir().join("content")
@@ -405,7 +408,9 @@ guest_import! {
                 let _ = std::fs::write(name_file(&dir), &display);
             }
             crate::vfs::mount(&format!("{root_name}:"), &dir, false);
-            MOUNTED.lock().unwrap().push(root_name.to_lowercase());
+            let mut m = MOUNTED.lock().unwrap();
+            m.retain(|(r, _)| *r != root_name.to_lowercase());
+            m.push((root_name.to_lowercase(), dir.clone()));
         }
         tracing::info!("[xam] XamContentCreate({root_name}:, \"{name}\" type {ty:#x}, flags {flags:#x}) = {r}");
         complete_overlapped(ov, r, 0)
@@ -417,7 +422,7 @@ guest_import! {
         let root_name = memory::read_cstr(root, 64);
         tracing::info!("[xam] XamContentClose({root_name}:)");
         crate::vfs::unmount(&format!("{root_name}:"));
-        MOUNTED.lock().unwrap().retain(|r| *r != root_name.to_lowercase());
+        MOUNTED.lock().unwrap().retain(|(r, _)| *r != root_name.to_lowercase());
         complete_overlapped(ov, ERROR_SUCCESS, 0)
     }
 }
@@ -427,6 +432,7 @@ guest_import! {
         let ty = unsafe { ld32(data + 4) };
         let dir = content_dir().join(format!("{ty:08X}")).join(content_file_name(data));
         let _ = std::fs::remove_file(name_file(&dir));
+        let _ = std::fs::remove_file(thumb_file(&dir));
         let r = if std::fs::remove_dir_all(dir).is_ok() { ERROR_SUCCESS } else { ERROR_FILE_NOT_FOUND };
         complete_overlapped(ov, r, 0)
     }
@@ -473,8 +479,12 @@ guest_import! {
         unsafe {
             st32(data, HDD_DEVICE);
             st32(data + 4, 1); // hard disk
-            st64(data + 8, 16 << 30);
-            st64(data + 0x10, 8 << 30);
+            // Sizes under 4 GiB: ITC keeps only the low 32 bits of the free
+            // bytes (820A0320) before comparing them with the save's size
+            // (8228FCB0), so 8 GiB read as 0 and every save asked for a
+            // storage device.
+            st64(data + 8, DEVICE_TOTAL_BYTES);
+            st64(data + 0x10, DEVICE_FREE_BYTES);
             for (i, c) in "Hard Drive".encode_utf16().enumerate() {
                 st16(data + 0x18 + i as u32 * 2, c);
             }
@@ -483,7 +493,30 @@ guest_import! {
     }
 }
 
-guest_import! { pub fn XamContentSetThumbnail(root: u32, data: u32, size: u32, ov: u32) -> u32 { complete_overlapped(ov, ERROR_SUCCESS, 0) } }
+/// `<package folder>.thumb`: the package's thumbnail (a PNG on the console).
+fn thumb_file(dir: &std::path::Path) -> std::path::PathBuf {
+    let mut s = dir.as_os_str().to_owned();
+    s.push(".thumb");
+    s.into()
+}
+
+guest_import! {
+    /// (root, image, size, overlapped): kept beside the open package.
+    pub fn XamContentSetThumbnail(root: u32, data: u32, size: u32, ov: u32) -> u32 {
+        let root_name = memory::read_cstr(root, 64);
+        let dir = MOUNTED.lock().unwrap().iter().find(|(r, _)| *r == root_name.to_lowercase()).map(|(_, d)| d.clone());
+        let r = match dir {
+            Some(d) if data != 0 && size <= 0x10_0000 => {
+                let bytes = unsafe { memory::slice_mut(data, size as usize) }.to_vec();
+                if std::fs::write(thumb_file(&d), bytes).is_ok() { ERROR_SUCCESS } else { ERROR_ACCESS_DENIED }
+            }
+            Some(_) => ERROR_INVALID_PARAMETER,
+            None => ERROR_PATH_NOT_FOUND,
+        };
+        tracing::info!("[xam] XamContentSetThumbnail({root_name}:, {size} bytes) = {r}");
+        complete_overlapped(ov, r, 0)
+    }
+}
 
 guest_import! {
     pub fn XamContentGetCreator(user: u32, data: u32, is_creator: u32, xuid: u32, ov: u32) -> u32 {
@@ -997,8 +1030,18 @@ mod tests {
         assert_eq!(call(XamContentCreate, &[0, root as u64, data as u64, 3, disp as u64, 0, 0]), ERROR_PATH_NOT_FOUND as u64);
         assert_eq!(call(XamContentCreate, &[0, root as u64, data as u64, 1, disp as u64, 0, 0]), 0);
         assert!(crate::vfs::resolve("save:\\file.bin").unwrap().host.ends_with("content/00000001/SaveGame01/file.bin"));
+        let dd = crate::heap::alloc(0x50);
+        assert_eq!(call(XamContentGetDeviceData, &[HDD_DEVICE as u64, dd as u64]), 0);
+        let free = unsafe { abi::mem::ld64(dd + 0x10) };
+        assert!(free >= 0x1_0000 && free <= u32::MAX as u64, "free bytes must survive a 32-bit truncation");
+        let png = crate::heap::alloc(4);
+        memory::write_cstr(png, "PNG");
+        assert_eq!(call(XamContentSetThumbnail, &[root as u64, png as u64, 4, 0]), 0);
+        let dir = crate::vfs::resolve("save:\\x").unwrap().host.parent().unwrap().to_path_buf();
+        assert_eq!(std::fs::read(thumb_file(&dir)).unwrap(), b"PNG\0");
         assert_eq!(call(XamContentClose, &[root as u64, 0]), 0);
         assert!(crate::vfs::resolve("save:\\file.bin").is_none());
+        assert_eq!(call(XamContentSetThumbnail, &[root as u64, png as u64, 4, 0]), ERROR_PATH_NOT_FOUND as u64);
         let sz = crate::heap::alloc(8);
         assert_eq!(call(XamContentCreateEnumerator, &[0, 1, 1, 0, 4, sz as u64, sz as u64 + 4]), 0);
         let buf = crate::heap::alloc(4 * XCONTENT_DATA_SIZE);
@@ -1009,6 +1052,13 @@ mod tests {
         assert_eq!(content_file_name(buf), "SaveGame01");
         assert_eq!(memory::read_utf16(buf + 8, 128).trim_end_matches('\0'), "Quest 1");
         assert_eq!(call(XamEnumerate, &[h as u64, 0, buf as u64, 4 * XCONTENT_DATA_SIZE as u64, n as u64, 0]), ERROR_NO_MORE_FILES as u64);
+        // Nothing left, with an overlapped: as Xenia, ERROR_FUNCTION_FAILED
+        // and HRESULT(ERROR_NO_MORE_FILES) in the overlapped.
+        let ov = crate::heap::alloc(0x1C);
+        memory::zero(ov, 0x1C);
+        call(XamEnumerate, &[h as u64, 0, buf as u64, 4 * XCONTENT_DATA_SIZE as u64, 0, ov as u64]);
+        assert_eq!(unsafe { ld32(ov) }, ERROR_FUNCTION_FAILED);
+        assert_eq!(unsafe { ld32(ov + 0x18) }, 0x8007_0000 | ERROR_NO_MORE_FILES);
         // With an overlapped and an event.
         let ov = crate::heap::alloc(0x1C);
         assert_eq!(call(XamContentDelete, &[0, data as u64, ov as u64]), ERROR_IO_PENDING as u64);
