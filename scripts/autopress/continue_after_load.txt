@@ -1,0 +1,8 @@
+# With a --user dir that holds a save (from save_after_first_race.txt): the game loads it
+# after the profile is chosen ("Loaded game data successfully.", about frame 770-1300; only A
+# closes it, then the title wants START again), then A+START from there on: PRESS START,
+# Quest Mode (the saved game: 1,500,000 CP, Wed, day 2), Course In (~frame 1800), then the
+# RX-8 out on the C1 (~frame 2700).
+S A S A S A        # title, "Choose a Gamer Profile"
+-*3                # the save loads
+A+S                # then A and START together from here on

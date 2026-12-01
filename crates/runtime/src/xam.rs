@@ -28,16 +28,23 @@ pub const ERROR_NOT_FOUND: u32 = 1168;
 const PLAYER_NAME: &str = "Player";
 const XUID: u64 = 0xE000_0000_1234_5678; // an offline XUID
 const HDD_DEVICE: u32 = 1;
+const DEVICE_TOTAL_BYTES: u64 = 0xF000_0000;
+const DEVICE_FREE_BYTES: u64 = 0xE000_0000;
 
 /// XOVERLAPPED: Error +0, Length +4, hEvent +0xC, ExtendedError +0x18. The
 /// result goes last, so a thread polling it reads the rest as written.
 pub fn complete_overlapped(ov: u32, result: u32, length: u32) -> u32 {
+    complete_overlapped_ex(ov, result, if result == 0 { 0 } else { 0x8007_0000 | (result & 0xFFFF) }, length)
+}
+
+/// complete_overlapped with its own extended error (an HRESULT).
+pub fn complete_overlapped_ex(ov: u32, result: u32, extended: u32, length: u32) -> u32 {
     if ov == 0 {
         return result;
     }
     unsafe {
         st32(ov + 4, length);
-        st32(ov + 0x18, if result == 0 { 0 } else { 0x8007_0000 | (result & 0xFFFF) });
+        st32(ov + 0x18, extended);
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         st32(ov, result);
     }
@@ -112,10 +119,12 @@ guest_import! {
 }
 
 guest_import! {
-    /// No stored settings: each requested one comes back with source 0
-    /// (default), and the game uses its defaults.
+    /// The profile's settings: stored ones (`<user>/profile/<id>.bin`), else
+    /// a fresh profile's defaults for the dashboard settings, else no value
+    /// (title-specific blobs the game never wrote).
     pub fn XamUserReadProfileSettings(ctx; title: u32, user: u32, xuid_count: u32, xuids: u32, count: u32, ids: u32, size_ptr: u32, buffer: u32, ov: u32) -> u32 {
-        let need = 8 + count * 0x28;
+        let id_list: Vec<u32> = (0..count).map(|i| unsafe { ld32(ids + i * 4) }).collect();
+        let need = profile_buffer_size(&id_list);
         let have = if size_ptr != 0 { unsafe { ld32(size_ptr) } } else { 0 };
         if buffer == 0 || have < need {
             if size_ptr != 0 {
@@ -123,20 +132,164 @@ guest_import! {
             }
             return ERROR_INSUFFICIENT_BUFFER;
         }
-        memory::zero(buffer, need as usize);
-        unsafe {
-            st32(buffer, count);
-            st32(buffer + 4, buffer + 8);
-            for i in 0..count {
-                let e = buffer + 8 + i * 0x28;
-                st32(e, 0); // source: default
-                st32(e + 4, user);
-                st32(e + 0x10, ld32(ids + i * 4));
+        if user != 0 && xuid_count == 0 {
+            return complete_overlapped(ov, ERROR_NO_SUCH_USER, 0);
+        }
+        let (stored, defaults) = write_profile_settings(buffer, user, &id_list);
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let list = id_list.iter().map(|id| format!("{id:08X}")).collect::<Vec<_>>().join(" ");
+            tracing::info!("[xam] XamUserReadProfileSettings ids: {list}");
+        }
+        tracing::info!(
+            "[xam] XamUserReadProfileSettings(title {title:08X}, user {user}, {count} settings): {stored} stored, {defaults} defaults, {} without a value",
+            count as usize - stored - defaults
+        );
+        complete_overlapped(ov, ERROR_SUCCESS, 0)
+    }
+}
+
+// ---- profile settings ----
+// A setting id: data type in bits 28-31 (1 int32, 2 int64, 3 double,
+// 4 UTF-16 string, 5 float, 6 binary, 7 FILETIME), the largest size in
+// bits 16-27, the number in bits 0-15. The game imports no
+// XamUserWriteProfileSettings, so it never writes any; a stored value
+// (`<user>/profile/<id:08X>.bin`, the value's big-endian bytes) can be put
+// there by hand and overrides the default.
+
+/// XUSER_PROFILE_SOURCE
+const XSOURCE_NO_VALUE: u32 = 0;
+const XSOURCE_DEFAULT: u32 = 1;
+const XSOURCE_TITLE: u32 = 2;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Setting {
+    Int(i32),
+    Float(f32),
+    /// A UTF-16 string (big-endian, no terminator) or binary data.
+    Bytes(Vec<u8>),
+}
+
+fn setting_type(id: u32) -> u8 {
+    (id >> 28) as u8
+}
+
+fn setting_max_size(id: u32) -> u32 {
+    (id >> 16) & 0xFFF
+}
+
+/// What a fresh profile holds for the dashboard's settings (XPROFILE_*):
+/// vibration on, no y-axis inversion, normal difficulty, medium
+/// sensitivity, automatic transmission, triggers for the pedals.
+pub fn profile_default(id: u32) -> Option<Setting> {
+    Some(match id {
+        0x1004_0001 => Setting::Int(1),            // XPROFILE_GAMER_TYPE
+        0x1004_0002 => Setting::Int(0),            // XPROFILE_GAMER_YAXIS_INVERSION: off
+        0x1004_0003 => Setting::Int(3),            // XPROFILE_OPTION_CONTROLLER_VIBRATION: on
+        0x1004_0004 => Setting::Int(0),            // XPROFILE_GAMERCARD_ZONE
+        0x1004_0005 => Setting::Int(0),            // XPROFILE_GAMERCARD_REGION
+        0x1004_0006 => Setting::Int(0),            // XPROFILE_GAMERCARD_CRED
+        0x5004_000B => Setting::Float(0.0),        // XPROFILE_GAMERCARD_REP
+        0x1004_000C => Setting::Int(0),            // XPROFILE_OPTION_VOICE_MUTED
+        0x1004_000D => Setting::Int(0),            // XPROFILE_OPTION_VOICE_THRU_SPEAKERS
+        0x1004_000E => Setting::Int(100),          // XPROFILE_OPTION_VOICE_VOLUME
+        0x402C_0011 => Setting::Bytes(Vec::new()), // XPROFILE_GAMERCARD_MOTTO
+        0x1004_0012 => Setting::Int(1),            // XPROFILE_GAMERCARD_TITLES_PLAYED
+        0x1004_0013 => Setting::Int(0),            // XPROFILE_GAMERCARD_ACHIEVEMENTS_EARNED
+        0x1004_0015 => Setting::Int(0),            // XPROFILE_GAMER_DIFFICULTY: normal
+        0x1004_0018 => Setting::Int(0),            // XPROFILE_GAMER_CONTROL_SENSITIVITY: medium
+        0x1004_001D => Setting::Int(0),            // XPROFILE_GAMER_PREFERRED_COLOR_FIRST: none
+        0x1004_001E => Setting::Int(0),            // XPROFILE_GAMER_PREFERRED_COLOR_SECOND
+        0x1004_0022 => Setting::Int(1),            // XPROFILE_GAMER_ACTION_AUTO_AIM: on
+        0x1004_0023 => Setting::Int(0),            // XPROFILE_GAMER_ACTION_AUTO_CENTER: off
+        0x1004_0024 => Setting::Int(0),            // XPROFILE_GAMER_ACTION_MOVEMENT_CONTROL: left stick
+        0x1004_0026 => Setting::Int(0),            // XPROFILE_GAMER_RACE_TRANSMISSION: automatic
+        0x1004_0027 => Setting::Int(0),            // XPROFILE_GAMER_RACE_CAMERA_LOCATION: behind
+        0x1004_0028 => Setting::Int(0),            // XPROFILE_GAMER_RACE_BRAKE_CONTROL: trigger
+        0x1004_0029 => Setting::Int(0),            // XPROFILE_GAMER_RACE_ACCELERATOR_CONTROL: trigger
+        0x1004_0038 => Setting::Int(0),            // XPROFILE_GAMERCARD_TITLE_CRED_EARNED
+        0x1004_0039 => Setting::Int(0),            // XPROFILE_GAMERCARD_TITLE_ACHIEVEMENTS_EARNED
+        0x1004_003A => Setting::Int(1),            // XPROFILE_GAMER_TIER: silver
+        0x4064_000F => Setting::Bytes(Vec::new()), // XPROFILE_GAMERCARD_PICTURE_KEY
+        _ => return None,
+    })
+}
+
+fn profile_dir() -> std::path::PathBuf {
+    crate::vfs::user_dir().join("profile")
+}
+
+pub fn profile_stored(id: u32) -> Option<Setting> {
+    let bytes = std::fs::read(profile_dir().join(format!("{id:08X}.bin"))).ok()?;
+    Some(match setting_type(id) {
+        1 if bytes.len() >= 4 => Setting::Int(i32::from_be_bytes(bytes[..4].try_into().ok()?)),
+        5 if bytes.len() >= 4 => Setting::Float(f32::from_be_bytes(bytes[..4].try_into().ok()?)),
+        4 | 6 => Setting::Bytes(bytes),
+        _ => return None,
+    })
+}
+
+pub fn profile_store(id: u32, value: &Setting) -> std::io::Result<()> {
+    std::fs::create_dir_all(profile_dir())?;
+    let bytes = match value {
+        Setting::Int(v) => v.to_be_bytes().to_vec(),
+        Setting::Float(v) => v.to_be_bytes().to_vec(),
+        Setting::Bytes(b) => b.clone(),
+    };
+    std::fs::write(profile_dir().join(format!("{id:08X}.bin")), bytes)
+}
+
+/// The buffer XamUserReadProfileSettings needs: the result header, a
+/// 0x28-byte XUSER_PROFILE_SETTING per id, then room for each string or
+/// binary setting's largest value.
+fn profile_buffer_size(ids: &[u32]) -> u32 {
+    let extra: u32 = ids.iter().filter(|&&id| matches!(setting_type(id), 4 | 6)).map(|&id| (setting_max_size(id) + 3) & !3).sum();
+    8 + ids.len() as u32 * 0x28 + extra
+}
+
+/// XUSER_READ_PROFILE_SETTING_RESULT { count, settings* } at `buffer`. Each
+/// XUSER_PROFILE_SETTING: source +0, user index +8, setting id +0x10,
+/// XUSER_DATA +0x18 (type byte, then the value at +0x20: a number, or
+/// { size, pointer } for strings and binary data, which go after the
+/// array). Returns (stored, defaults).
+fn write_profile_settings(buffer: u32, user: u32, ids: &[u32]) -> (usize, usize) {
+    let need = profile_buffer_size(ids);
+    memory::zero(buffer, need as usize);
+    let mut extra = buffer + 8 + ids.len() as u32 * 0x28;
+    let (mut stored, mut defaults) = (0, 0);
+    unsafe {
+        st32(buffer, ids.len() as u32);
+        st32(buffer + 4, buffer + 8);
+        for (i, &id) in ids.iter().enumerate() {
+            let e = buffer + 8 + i as u32 * 0x28;
+            st32(e + 8, user);
+            st32(e + 0x10, id);
+            let (source, value) = if let Some(v) = profile_stored(id) {
+                stored += 1;
+                (XSOURCE_TITLE, Some(v))
+            } else if let Some(v) = profile_default(id) {
+                defaults += 1;
+                (XSOURCE_DEFAULT, Some(v))
+            } else {
+                (XSOURCE_NO_VALUE, None)
+            };
+            st32(e, source);
+            let Some(value) = value else { continue };
+            st8(e + 0x18, setting_type(id));
+            match value {
+                Setting::Int(v) => st32(e + 0x20, v as u32),
+                Setting::Float(v) => abi::mem::stf32(e + 0x20, v),
+                Setting::Bytes(mut b) => {
+                    b.truncate(setting_max_size(id) as usize);
+                    st32(e + 0x20, b.len() as u32);
+                    st32(e + 0x24, extra);
+                    memory::write_bytes(extra, &b);
+                    extra += (setting_max_size(id) + 3) & !3;
+                }
             }
         }
-        tracing::info!("[xam] XamUserReadProfileSettings(title {title:08X}, {count} settings): defaults");
-        complete_overlapped(ov, ERROR_SUCCESS, need)
     }
+    (stored, defaults)
 }
 
 // ---- enumerators ----
@@ -173,11 +326,19 @@ guest_import! {
         if returned != 0 {
             unsafe { st32(returned, n as u32) };
         }
-        let r = if n != 0 { ERROR_SUCCESS } else { ERROR_NO_MORE_FILES };
         if e.item_size == XCONTENT_DATA_SIZE {
             tracing::info!("[xam] XamEnumerate(content): {n} returned");
         }
-        if ov != 0 { complete_overlapped(ov, r, n as u32) } else { r }
+        // Nothing left: ERROR_NO_MORE_FILES, but an overlapped gets
+        // ERROR_FUNCTION_FAILED with HRESULT_FROM_WIN32(ERROR_NO_MORE_FILES)
+        // as its extended error (Xenia; ITC's storage manager checks
+        // XGetOverlappedResult for 0x65B, "no packages", at 820A4ABC).
+        match (n != 0, ov != 0) {
+            (true, true) => complete_overlapped(ov, ERROR_SUCCESS, n as u32),
+            (true, false) => ERROR_SUCCESS,
+            (false, true) => complete_overlapped_ex(ov, ERROR_FUNCTION_FAILED, 0x8007_0000 | ERROR_NO_MORE_FILES, 0),
+            (false, false) => ERROR_NO_MORE_FILES,
+        }
     }
 }
 
@@ -196,7 +357,8 @@ guest_import! {
 // ---- content (XCONTENT_DATA: DeviceID, ContentType, DisplayName[128] wchar, FileName[42]) ----
 
 const XCONTENT_DATA_SIZE: u32 = 0x134;
-static MOUNTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Open packages: (root name, lower case; folder).
+static MOUNTED: Mutex<Vec<(String, std::path::PathBuf)>> = Mutex::new(Vec::new());
 
 fn content_dir() -> std::path::PathBuf {
     crate::vfs::user_dir().join("content")
@@ -246,7 +408,9 @@ guest_import! {
                 let _ = std::fs::write(name_file(&dir), &display);
             }
             crate::vfs::mount(&format!("{root_name}:"), &dir, false);
-            MOUNTED.lock().unwrap().push(root_name.to_lowercase());
+            let mut m = MOUNTED.lock().unwrap();
+            m.retain(|(r, _)| *r != root_name.to_lowercase());
+            m.push((root_name.to_lowercase(), dir.clone()));
         }
         tracing::info!("[xam] XamContentCreate({root_name}:, \"{name}\" type {ty:#x}, flags {flags:#x}) = {r}");
         complete_overlapped(ov, r, 0)
@@ -258,7 +422,7 @@ guest_import! {
         let root_name = memory::read_cstr(root, 64);
         tracing::info!("[xam] XamContentClose({root_name}:)");
         crate::vfs::unmount(&format!("{root_name}:"));
-        MOUNTED.lock().unwrap().retain(|r| *r != root_name.to_lowercase());
+        MOUNTED.lock().unwrap().retain(|(r, _)| *r != root_name.to_lowercase());
         complete_overlapped(ov, ERROR_SUCCESS, 0)
     }
 }
@@ -268,6 +432,7 @@ guest_import! {
         let ty = unsafe { ld32(data + 4) };
         let dir = content_dir().join(format!("{ty:08X}")).join(content_file_name(data));
         let _ = std::fs::remove_file(name_file(&dir));
+        let _ = std::fs::remove_file(thumb_file(&dir));
         let r = if std::fs::remove_dir_all(dir).is_ok() { ERROR_SUCCESS } else { ERROR_FILE_NOT_FOUND };
         complete_overlapped(ov, r, 0)
     }
@@ -314,8 +479,12 @@ guest_import! {
         unsafe {
             st32(data, HDD_DEVICE);
             st32(data + 4, 1); // hard disk
-            st64(data + 8, 16 << 30);
-            st64(data + 0x10, 8 << 30);
+            // Sizes under 4 GiB: ITC keeps only the low 32 bits of the free
+            // bytes (820A0320) before comparing them with the save's size
+            // (8228FCB0), so 8 GiB read as 0 and every save asked for a
+            // storage device.
+            st64(data + 8, DEVICE_TOTAL_BYTES);
+            st64(data + 0x10, DEVICE_FREE_BYTES);
             for (i, c) in "Hard Drive".encode_utf16().enumerate() {
                 st16(data + 0x18 + i as u32 * 2, c);
             }
@@ -324,7 +493,30 @@ guest_import! {
     }
 }
 
-guest_import! { pub fn XamContentSetThumbnail(root: u32, data: u32, size: u32, ov: u32) -> u32 { complete_overlapped(ov, ERROR_SUCCESS, 0) } }
+/// `<package folder>.thumb`: the package's thumbnail (a PNG on the console).
+fn thumb_file(dir: &std::path::Path) -> std::path::PathBuf {
+    let mut s = dir.as_os_str().to_owned();
+    s.push(".thumb");
+    s.into()
+}
+
+guest_import! {
+    /// (root, image, size, overlapped): kept beside the open package.
+    pub fn XamContentSetThumbnail(root: u32, data: u32, size: u32, ov: u32) -> u32 {
+        let root_name = memory::read_cstr(root, 64);
+        let dir = MOUNTED.lock().unwrap().iter().find(|(r, _)| *r == root_name.to_lowercase()).map(|(_, d)| d.clone());
+        let r = match dir {
+            Some(d) if data != 0 && size <= 0x10_0000 => {
+                let bytes = unsafe { memory::slice_mut(data, size as usize) }.to_vec();
+                if std::fs::write(thumb_file(&d), bytes).is_ok() { ERROR_SUCCESS } else { ERROR_ACCESS_DENIED }
+            }
+            Some(_) => ERROR_INVALID_PARAMETER,
+            None => ERROR_PATH_NOT_FOUND,
+        };
+        tracing::info!("[xam] XamContentSetThumbnail({root_name}:, {size} bytes) = {r}");
+        complete_overlapped(ov, r, 0)
+    }
+}
 
 guest_import! {
     pub fn XamContentGetCreator(user: u32, data: u32, is_creator: u32, xuid: u32, ov: u32) -> u32 {
@@ -616,6 +808,20 @@ guest_import! { pub fn XGetVideoMode(mode: u32) { write_video_mode(mode) } }
 
 guest_import! {
     pub fn XMsgInProcessCall(app: u32, msg: u32, p1: u32, p2: u32) -> u32 {
+        // XMP (app 0xFA) 0x7001B, XMPGetPlaybackController(client,
+        // controller*, locked*): the title controls playback, not locked
+        // (the game's wrapper 82589408 passes the three words at p1).
+        if app == 0xFA && msg == 0x7_001B && p1 >= 0x10000 {
+            unsafe {
+                for ptr in [ld32(p1 + 4), ld32(p1 + 8)] {
+                    if ptr >= 0x10000 {
+                        st32(ptr, 0);
+                    }
+                }
+            }
+            tracing::info!("[xam] XMPGetPlaybackController: the title, unlocked");
+            return 0;
+        }
         tracing::info!("[xam] XMsgInProcessCall(app {app:#x}, message {msg:#x}, {p1:#x}, {p2:#x}): not implemented");
         0
     }
@@ -770,6 +976,42 @@ mod tests {
     }
 
     #[test]
+    fn profile_settings() {
+        crate::runtime::test_init();
+        crate::vfs::fixture();
+        // Vibration, y inversion, a title-specific blob (none stored), the motto.
+        let ids = [0x1004_0003u32, 0x1004_0002, 0x63E8_3FFF, 0x402C_0011];
+        let idp = crate::heap::alloc(16);
+        for (i, id) in ids.iter().enumerate() {
+            unsafe { st32(idp + i as u32 * 4, *id) };
+        }
+        let size = crate::heap::alloc(4);
+        unsafe { st32(size, 0) };
+        let args = |buf: u32| [0, 0, 0, 0, ids.len() as u64, idp as u64, size as u64, buf as u64, 0];
+        assert_eq!(call(XamUserReadProfileSettings, &args(0)), ERROR_INSUFFICIENT_BUFFER as u64);
+        let need = unsafe { ld32(size) };
+        assert_eq!(need, 8 + 4 * 0x28 + 0x3E8 + 0x2C);
+        let buf = crate::heap::alloc(need);
+        assert_eq!(call(XamUserReadProfileSettings, &args(buf)), 0);
+        unsafe {
+            assert_eq!(ld32(buf), 4);
+            let s = ld32(buf + 4);
+            assert_eq!((ld32(s), ld32(s + 0x10), memory::ld8(s + 0x18), ld32(s + 0x20)), (XSOURCE_DEFAULT, 0x1004_0003, 1, 3));
+            assert_eq!((ld32(s + 0x28), ld32(s + 0x28 + 0x20)), (XSOURCE_DEFAULT, 0));
+            assert_eq!(ld32(s + 0x50), XSOURCE_NO_VALUE);
+            assert_eq!((ld32(s + 0x78), memory::ld8(s + 0x78 + 0x18), ld32(s + 0x78 + 0x20)), (XSOURCE_DEFAULT, 4, 0));
+        }
+        // A stored value wins over the default.
+        profile_store(0x1004_0002, &Setting::Int(1)).unwrap();
+        assert_eq!(call(XamUserReadProfileSettings, &args(buf)), 0);
+        unsafe {
+            let s = ld32(buf + 4) + 0x28;
+            assert_eq!((ld32(s), ld32(s + 0x20)), (XSOURCE_TITLE, 1));
+        }
+        let _ = std::fs::remove_file(profile_dir().join("10040002.bin"));
+    }
+
+    #[test]
     fn content_round_trip() {
         crate::runtime::test_init();
         crate::vfs::fixture();
@@ -788,8 +1030,18 @@ mod tests {
         assert_eq!(call(XamContentCreate, &[0, root as u64, data as u64, 3, disp as u64, 0, 0]), ERROR_PATH_NOT_FOUND as u64);
         assert_eq!(call(XamContentCreate, &[0, root as u64, data as u64, 1, disp as u64, 0, 0]), 0);
         assert!(crate::vfs::resolve("save:\\file.bin").unwrap().host.ends_with("content/00000001/SaveGame01/file.bin"));
+        let dd = crate::heap::alloc(0x50);
+        assert_eq!(call(XamContentGetDeviceData, &[HDD_DEVICE as u64, dd as u64]), 0);
+        let free = unsafe { abi::mem::ld64(dd + 0x10) };
+        assert!(free >= 0x1_0000 && free <= u32::MAX as u64, "free bytes must survive a 32-bit truncation");
+        let png = crate::heap::alloc(4);
+        memory::write_cstr(png, "PNG");
+        assert_eq!(call(XamContentSetThumbnail, &[root as u64, png as u64, 4, 0]), 0);
+        let dir = crate::vfs::resolve("save:\\x").unwrap().host.parent().unwrap().to_path_buf();
+        assert_eq!(std::fs::read(thumb_file(&dir)).unwrap(), b"PNG\0");
         assert_eq!(call(XamContentClose, &[root as u64, 0]), 0);
         assert!(crate::vfs::resolve("save:\\file.bin").is_none());
+        assert_eq!(call(XamContentSetThumbnail, &[root as u64, png as u64, 4, 0]), ERROR_PATH_NOT_FOUND as u64);
         let sz = crate::heap::alloc(8);
         assert_eq!(call(XamContentCreateEnumerator, &[0, 1, 1, 0, 4, sz as u64, sz as u64 + 4]), 0);
         let buf = crate::heap::alloc(4 * XCONTENT_DATA_SIZE);
@@ -800,6 +1052,13 @@ mod tests {
         assert_eq!(content_file_name(buf), "SaveGame01");
         assert_eq!(memory::read_utf16(buf + 8, 128).trim_end_matches('\0'), "Quest 1");
         assert_eq!(call(XamEnumerate, &[h as u64, 0, buf as u64, 4 * XCONTENT_DATA_SIZE as u64, n as u64, 0]), ERROR_NO_MORE_FILES as u64);
+        // Nothing left, with an overlapped: as Xenia, ERROR_FUNCTION_FAILED
+        // and HRESULT(ERROR_NO_MORE_FILES) in the overlapped.
+        let ov = crate::heap::alloc(0x1C);
+        memory::zero(ov, 0x1C);
+        call(XamEnumerate, &[h as u64, 0, buf as u64, 4 * XCONTENT_DATA_SIZE as u64, 0, ov as u64]);
+        assert_eq!(unsafe { ld32(ov) }, ERROR_FUNCTION_FAILED);
+        assert_eq!(unsafe { ld32(ov + 0x18) }, 0x8007_0000 | ERROR_NO_MORE_FILES);
         // With an overlapped and an event.
         let ov = crate::heap::alloc(0x1C);
         assert_eq!(call(XamContentDelete, &[0, data as u64, ov as u64]), ERROR_IO_PENDING as u64);

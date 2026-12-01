@@ -3,6 +3,7 @@
 
 pub mod apu;
 pub mod debug;
+pub mod game;
 pub mod gpu;
 pub mod heap;
 pub mod imports;

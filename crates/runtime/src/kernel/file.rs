@@ -264,6 +264,45 @@ guest_import! {
 }
 
 /// A read or write at `offset` (or the file position for null / -1 / -2).
+/// Optional disc read speed, bytes per second: `ITC_DISC_MBPS=12` (MB/s,
+/// about the 360's 12x DVD drive) makes reads from the disc (read-only
+/// devices) take that long in the reading thread. Off by default: loads at
+/// host speed are a feature, but they expose timing races the console's
+/// drive hides (the post-race hub, see game/mod.rs); this finds others.
+fn disc_rate() -> f64 {
+    static RATE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *RATE.get_or_init(|| {
+        let mbps = std::env::var("ITC_DISC_MBPS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+        mbps.max(0.0) * 1_000_000.0
+    })
+}
+
+fn disc_time(bytes: u32) {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+    thread_local! { static DEBT: Cell<f64> = const { Cell::new(0.0) }; }
+    let rate = disc_rate();
+    if rate == 0.0 || bytes == 0 {
+        return;
+    }
+    DEBT.with(|d| {
+        let owed = d.get() + bytes as f64 / rate;
+        if owed < 0.002 {
+            d.set(owed);
+            return;
+        }
+        let t = Instant::now();
+        std::thread::sleep(Duration::from_secs_f64(owed));
+        d.set(owed - t.elapsed().as_secs_f64());
+    });
+}
+
+/// ITC_LOG_READS: log every read and write (size, offset, file).
+fn log_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ITC_LOG_READS").is_some())
+}
+
 fn transfer(f: &FileObj, write: bool, buf: u32, len: u32, offset_ptr: u32) -> (u32, u32) {
     if f.directory {
         return (status::INVALID_PARAMETER, 0);
@@ -299,6 +338,9 @@ fn transfer(f: &FileObj, write: bool, buf: u32, len: u32, offset_ptr: u32) -> (u
     };
     match r {
         Ok(n) => {
+            if log_reads() {
+                tracing::info!("[file] {} {n:#x} at {off:#x}: {}", if write { "write" } else { "read" }, f.guest_path);
+            }
             st.position = off + n as u64;
             let s = if !write && n == 0 && len != 0 { status::END_OF_FILE } else { 0 };
             (s, n as u32)
@@ -313,6 +355,9 @@ fn transfer(f: &FileObj, write: bool, buf: u32, len: u32, offset_ptr: u32) -> (u
 fn io(handle: u32, event: u32, apc: u32, apc_ctx: u32, iosb: u32, buf: u32, len: u32, off: u32, write: bool) -> u32 {
     let Some(f) = objects::get_as::<FileObj>(handle) else { return status::INVALID_HANDLE };
     let (s, n) = transfer(&f, write, buf, len, off);
+    if !write && f.read_only {
+        disc_time(n);
+    }
     complete(iosb, s, n);
     signal_event(event);
     queue_completion(apc, apc_ctx, iosb);

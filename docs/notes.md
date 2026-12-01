@@ -353,6 +353,51 @@ unpack in resolves and the luminance adaptation inputs.
   title music and menu sounds from 15 s on, rms 0.02-0.04, peaks 0.25-0.52, no samples over 1.0,
   0 XMA errors, 0 audio underruns. Race (story race): rms 0.059.
 
+### Post-race black screen: a load-timing race (`crates/runtime/src/game/mod.rs`)
+- Symptom: after the first story race the screen stayed black at 30 frames/s. The game drew only
+  clear quads and a front-buffer copy, with no scene. The renderer agent confirmed nothing was
+  predicated away. There were no file or content calls, and the main thread just waited per frame.
+- Scenes: the scene id is at 826032DC and the previous id at 826032E0. 4 = title/main menu,
+  2 = Quest Mode hub, 3 = movie, 1 = race. After a race the game goes back to the hub, scene 2:
+  ctor 82106DB8, vtable 82006B9C. Its init is 82197278, its start callback is vtable slot 9
+  (82197B00), and its update is slot 6 (82197D50).
+- The hub preloads 12 screens in a block at hub+0x350, allocated with 82295398. Each screen has
+  a state at +0x2584 and a loaded flag at +0x2588. 82197278 picks the screen to open (+0x27B68):
+  - 4 (the car shop) when you have no car (save data +0x18B8 <= 0);
+  - 3 when coming from a race whose state *(*826C5B2C+0xA3AF4) is 0 or 1;
+  - else 0 (the results/garage screen).
+  82197B00 runs every frame. It posts command 1, the screens' tick. Once 82197130 sees all 12
+  loaded flags, it posts the command that opens the chosen screen: 6, 0x13 or 0xA. It never
+  posts that command again.
+- Screens dispatch commands through (state, command) tables registered with 82106158. For the
+  results screen (ctor 82190B18), (9, 6) -> 8218D9B8 sets state 4 (open), but state 2 has no
+  entry for command 6. State 2 (8218E420) holds the screen for a 60-frame fade-in, counted on
+  826D841C, before it moves to 9 or 4, however fast the load was.
+- At host speed the hub's load (~32 MB from BUILD.DAT, measured with ITC_LOG_READS) finishes in
+  ~0.45 s. In the trace, all screens were loaded at 126.66 s while the results screen was still in
+  state 2 with the counter at 0x0E of 0x3C. Command 6 was dropped, 8218D9B8 was never called, and
+  every screen ended in state 9 with nothing open. A 12x DVD (~12 MB/s) takes ~2.7 s for the
+  same load, longer than the fade-in.
+- The fix, on by default (`ITC_NO_GAME_FIXES=1` turns it off): `game::install()` swaps the
+  function-table slot of 82197B00 for a wrapper. While any loaded screen is still in state 2, the
+  wrapper zeroes that screen's loaded word for the duration of the original call, so 82197130
+  answers 0, then restores it. The rest of 82197B00 runs, including the tick that advances the
+  fade. The open command goes out on the first frame after the fade, which is the console's
+  order. Each hub entry now waits ~1.7 s (log: `[game] hub ...: holding its start ...` /
+  `fade-in over`). After the race the garage opens with Iwasaki's dialog (frame 4050 of
+  `throttle_first_race.txt`).
+- Condition: this only works while 82197B00 is reached only through the table. Today it is
+  vtable slot 9, called through the 8223D4C0 stub with `bctr`, and there are no direct
+  `bl 0x82197B00` in generated/. A direct call added by a later recompiler change would bypass
+  the fix silently. If that happens, move the fix to a recompiler hook (config/hooks.toml).
+- `ITC_DISC_MBPS=12` (kernel/file.rs, off by default) makes reads from read-only devices (the
+  disc) take bytes/rate in the reading thread, to look for other races of this kind. It also fixes
+  this one without the wrapper, but slows every load, and the race intro alone is ~127 MB.
+  `ITC_LOG_READS=1` logs every read (size, offset, file).
+- Tools used: ITC_WATCH with ITC_WATCH_PEEK (`r4*350*2584`: watched-call arguments followed
+  through pointers), ITC_PEEK (globals), and ITC_SAMPLE (per-thread back-chain histograms). See
+  debug.rs.
+
 ### Saves (`crates/runtime/src/xam.rs`)
 - Where: `<--user dir>/content/<content type:08X>/<package file name>/`, a folder per package
   (type 1 = saved game), plus `<package file name>.name` beside it holding the display name
@@ -366,16 +411,48 @@ unpack in resolves and the luminance adaptation inputs.
   the overlapped). With a package present the game enumerates it, opens it (XamContentCreate
   `TXR360:`, OPEN_EXISTING) and closes it again: its storage state machine (820A5AD0) opens and
   closes every package once as a scan.
-- Not seen yet: an in-game save. Nothing saved while buying a car or during the first story race.
-  After that race (a loss, ~360 s with the scripted autopress) the screen stays black at
-  30 frames/s with 8 draws per frame and no file activity, so the quest hub, where it presumably
-  saves, was not reached. With a hand-made package (`content/00000001/ITCSAVE/` holding junk),
-  System > Load Game Data scans it (open + close, no file read) and says "Unable to find Import
-  Tuner Challenge game data": something in the package metadata decides that before
-  `TXR_DATA_1` is opened (display name, file name or the scan flags at +0x54; to trace through
-  the virtual load call 820A0510).
-- XamUserReadProfileSettings answers source 0 (default) for all 26 settings the game asks for;
-  the game goes on with its own defaults (nothing stored per profile yet).
+- When the game saves: only when you ask it to, from Garage > System > Save Game Data. There is
+  no autosave after buying a car or after a race; Garage > System only appears after the first
+  story race, which became reachable with the post-race fix above. Main menu > System has Load
+  Game Data but no save. Script: `scripts/autopress/save_after_first_race.txt` (~205 s).
+- The flow: Save Game Data -> select device (vtable+4 820A5750, XamShowDeviceSelectorUI) ->
+  enumerate (state 5) -> scan (state 6, open + close each package) -> idle (3) ->
+  "Accessing Storage Device" for 90 frames -> space check 8228FC50 -> "Cannot find Import Tuner
+  Challenge game data. Would you like to create new game data?". The cursor starts on No.
+  Then Yes -> 8228FB00 -> 820A0490 -> vtable+0x3C (820A52E0, requires state 3) -> state 7:
+  - XamContentCreate(`TXR360:`, "SystemData.bin", type 1, flags 0x12: CREATE_ALWAYS);
+  - create `TXR360:\TXR_DATA_1`, one 0x1F978-byte write;
+  - XamContentClose;
+  - a re-scan (enumerate: 1 package; OPEN_EXISTING, close);
+  - "Game data has been saved."
+  Display name "GAME DATA   2026/12/1 22:22" (UTC, from the XConfig time zone). The car count at
+  +0x18B8 is 1. XamContentSetThumbnail and XamContentGetCreator are imported but not called on
+  this path. SetThumbnail now stores `<package>.thumb` in case another path uses it.
+- Bug that blocked it: ITC keeps only the low 32 bits of the device's free bytes (820A0320
+  `rlwinm r3,r3,0,0,31` on vtable+0xC's u64 at +0x28) before comparing them with
+  82295C18(0x1F978) at 8228FD2C. We reported 8 GiB free = 0x2_0000_0000, so the low word was 0
+  and the game said "Not enough storage room ... You need 240KB". XamContentGetDeviceData now
+  reports 3.75 GiB total / 3.5 GiB free (both below 4 GiB).
+- Load: the game loads by itself. Right after "Choose a Gamer Profile" (~26 s) it selects the
+  device, enumerates, scans, then XamContentCreate(OPEN_EXISTING) + one 0x1F978-byte read of
+  `TXR_DATA_1` + close, and shows "Loaded game data successfully.". Round trip: run 1 is
+  save_after_first_race.txt; its user dir is copied into run 2's, which runs
+  `continue_after_load.txt`. In run 2, Quest Mode resumes the saved game (1,500,000 CP, WED,
+  2 DAYS, the red RX-8). Frame 1800 is Course In and frame 2700 is the RX-8 on the C1. Only A
+  closes the message; the title then wants START again. The earlier
+  "Unable to find Import Tuner Challenge game data" came from a hand-made package: the game only
+  accepts a package whose file name (XCONTENT_DATA +0x108) is `SystemData.bin` (compare loop at
+  8228FCE0), so packages under any other name are skipped after the scan and never read.
+- Storage manager (one 0x3E8-byte record per user at *(mgr+0x2C)): +0x24 device id (the
+  selector writes it), +0x28 free bytes, +0x3BC user, +0x3C0..+0x3D4 request flags (select,
+  device data, save, load, ...), +0x3D8 package count, +0x3DC state (3 idle, 4 selecting,
+  5 enumerating, 6 scanning, 7 saving, 8 loading), +0x3E0 last result. The garage UI's save
+  dialog state is at *(826D8478)+0x284 (mode) / +0x288 (message: 0 selected, 1 no data / create,
+  5 overwrite, 6 exit?, 7 no room, 0xB no device) / +0x28C (frame counter).
+- XamUserReadProfileSettings: the game asks for 26 settings. Stored values come from
+  `<user>/profile/<id>.bin`; otherwise 23 get a fresh profile's dashboard defaults and 3
+  title-specific ones get no value. The game imports no XamUserWriteProfileSettings, so there
+  are no writes to persist.
 
 ## Combined check on main after the input/audio merge (2026-12-01, 9506edd)
 75 runtime + 16 xma tests pass. 100 s headless `--autopress` run with `ITC_DUMP_FRAMES=build/frames:300`

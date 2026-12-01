@@ -1,0 +1,13 @@
+# As throttle_first_race.txt up to the garage, then Garage > System > Save Game Data.
+S A S A S A        # title, "Choose a Gamer Profile", main menu: Quest Mode
+S A S A S A        # New Game, the car shop
+- D A A A          # the car shop opens; the RX-8: colour, plate, buy
+S S S S A          # "Would you like to buy this car? Yes", the story intro
+-*9                # the intro movie and loading (about frames 2000-3000)
+RT!*11             # the race (about frames 3160-3860): accelerator held
+A*7                # results, Iwasaki's dialog (garage menu at about frame 4470)
+D*6 A              # Garage > System
+D*6 A              # Save Game Data
+- - U A            # "Cannot find ... game data. Create new game data?" Yes (the cursor starts on No)
+-*3 A              # saving, then OK
+-                  # then nothing
