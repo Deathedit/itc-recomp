@@ -1,6 +1,7 @@
 //! The runtime for the recompiled Import Tuner Challenge: it replaces the
 //! Xbox 360 kernel, XAM and GPU for the guest code (`guest::FUNCTIONS`).
 
+pub mod apu;
 pub mod debug;
 pub mod gpu;
 pub mod heap;
@@ -25,6 +26,7 @@ pub fn startup(game: &Path, user: &Path, _headless: bool) {
     vfs::init(game, user);
     // SDL's gamepad subsystem, on the main thread before the window's SDL.
     input::init();
+    apu::init();
 }
 
 pub enum Outcome {

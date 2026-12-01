@@ -1,11 +1,10 @@
-//! System information, XConfig, the executable module, title exit, and the
-//! audio driver's registration (no audio yet: it accepts and discards).
+//! System information, XConfig, the executable module and title exit
+//! (the audio driver is in crate::apu).
 
 use super::status;
 use crate::imports::ImportList;
 use crate::memory::{self, st8, st16, st32};
 use abi::guest_import;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 guest_import! {
     pub fn ExGetXConfigSetting(category: u16, setting: u16, buffer: u32, size: u16, required: u32) -> u32 {
@@ -78,50 +77,6 @@ pub fn quit(why: &str) -> ! {
 
 guest_import! { pub fn HalReturnToFirmware(routine: u32) -> () { quit(&format!("HalReturnToFirmware({routine})")) } }
 
-// ---- audio driver (accepted, nothing played) ----
-
-static AUDIO_CLIENTS: AtomicU32 = AtomicU32::new(0);
-
-guest_import! {
-    pub fn XAudioRegisterRenderDriverClient(callback: u32, driver_out: u32) -> u32 {
-        let n = AUDIO_CLIENTS.fetch_add(1, Ordering::Relaxed);
-        let cb = if callback != 0 { unsafe { memory::ld32(callback) } } else { 0 };
-        tracing::info!("[audio] render driver client {n}: callback {cb:08X} (not called: no audio yet)");
-        if driver_out != 0 {
-            unsafe { st32(driver_out, 0x4155_0000 | n) };
-        }
-        status::SUCCESS
-    }
-}
-guest_import! { pub fn XAudioUnregisterRenderDriverClient(driver: u32) -> u32 { status::SUCCESS } }
-guest_import! { pub fn XAudioSubmitRenderDriverFrame(driver: u32, samples: u32) -> u32 { status::SUCCESS } }
-guest_import! {
-    pub fn XAudioGetVoiceCategoryVolumeChangeMask(driver: u32, mask: u32) -> u32 {
-        if mask != 0 {
-            unsafe { st32(mask, 0) };
-        }
-        status::SUCCESS
-    }
-}
-guest_import! {
-    pub fn XAudioGetVoiceCategoryVolume(category: u32, out: u32) -> u32 {
-        if out != 0 {
-            unsafe { abi::mem::stf32(out, 1.0) };
-        }
-        status::SUCCESS
-    }
-}
-guest_import! {
-    pub fn XMACreateContext(out: u32) -> u32 {
-        let c = crate::heap::alloc(0x40);
-        if out != 0 {
-            unsafe { st32(out, c) };
-        }
-        status::SUCCESS
-    }
-}
-guest_import! { pub fn XMAReleaseContext(c: u32) { crate::heap::user().free(c); } }
-
 pub const IMPORTS: ImportList = crate::exports![
     ExGetXConfigSetting,
     ExRegisterTitleTerminateNotification,
@@ -132,11 +87,4 @@ pub const IMPORTS: ImportList = crate::exports![
     XexGetProcedureAddress,
     RtlImageXexHeaderField,
     HalReturnToFirmware,
-    XAudioRegisterRenderDriverClient,
-    XAudioUnregisterRenderDriverClient,
-    XAudioSubmitRenderDriverFrame,
-    XAudioGetVoiceCategoryVolumeChangeMask,
-    XAudioGetVoiceCategoryVolume,
-    XMACreateContext,
-    XMAReleaseContext,
 ];

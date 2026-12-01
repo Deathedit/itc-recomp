@@ -188,6 +188,28 @@ pub fn all_threads() -> Vec<Arc<GuestThread>> {
     v.iter().filter_map(|w| w.upgrade()).collect()
 }
 
+/// The processor number a thread reports (PCR+0x10C): the lowest of its
+/// affinity mask's hardware threads, or `id % 6` without one. XAudio's
+/// workers (one created per hardware thread, ExCreateThread flags >> 24)
+/// meet at a spin barrier indexed by it.
+pub fn processor_of(affinity: u32, id: u32) -> u8 {
+    let mask = affinity & 0x3F;
+    if mask != 0 && mask != 0x3F { mask.trailing_zeros() as u8 } else { (id % 6) as u8 }
+}
+
+/// A thread's affinity changed: its processor number follows.
+pub fn set_affinity(t: &GuestThread, affinity: u32) -> u32 {
+    let prev = t.affinity.swap(affinity, Ordering::Relaxed);
+    let ctx = t.ctx.load(Ordering::Acquire);
+    if !ctx.is_null() {
+        let pcr = unsafe { (*ctx).r[13] } as u32;
+        if pcr != 0 {
+            unsafe { st8(pcr + 0x10C, processor_of(affinity, t.id)) };
+        }
+    }
+    prev
+}
+
 /// Runs `body` on the calling host thread with a guest context: PCR, TLS
 /// and stack in guest memory, r1/r13 set, DAZ|FTZ on. Returns the exit code
 /// (`body`'s result, or ExTerminateThread's).
@@ -212,7 +234,7 @@ pub fn run_on_guest_context(stack_size: u32, body: impl FnOnce(&mut PpcContext) 
         st32(pcr + 0x70, stack_top);
         st32(pcr + 0x74, stack_top - stack);
         st32(pcr + 0x100, teb);
-        st8(pcr + 0x10C, (me.id % 6) as u8);
+        st8(pcr + 0x10C, processor_of(me.affinity.load(Ordering::Relaxed), me.id));
         let (raw, raw_size) = *TLS_RAW.lock().unwrap();
         if raw_size != 0 {
             std::ptr::copy_nonoverlapping(crate::memory::host(raw), crate::memory::host(tls), raw_size.min(TLS_SIZE) as usize);
