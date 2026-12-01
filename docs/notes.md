@@ -161,6 +161,12 @@ Build: `cargo run --release -p itc-recomp -- config/itc.toml` once (generated/ i
   cube); getWeights 0 for cube; getBCF 0; render-target format clamps (fixed16 ±32, 7e3) not applied;
   call stack 4 deep; texture sign modes 2/3 in the shader only with `FLAG_TEXTURE_SIGNS`.
 
+- Round 3 (renderer stream owns xenos this round): `SystemConstants` gains `color_exp_scale` (2^RB_COLOR_INFO
+  exp bias) and `color_clamp` per colour target, applied to oC i before export (7e3 [0, 31.875] with alpha
+  0..1, 16-bit fixed ±32); its `Default` is "no transform", not zeros. `Options::ps_dropped_outputs` builds a
+  PS variant that doesn't export colours without an attachment (alpha test still runs). vfetch constant
+  select 3 (invalid) clamps to constant 95 (the fuzz test found an out-of-bounds `fk[48]`).
+
 ## Renderer (crates/runtime/src/gpu, 2026-12-01)
 Design and module list: `docs/plans/gpu-renderer.md`.
 - **The startup movie, the Genki logo, the disclaimer and the title screen ("PRESS START BUTTON")
@@ -227,6 +233,65 @@ strong reddish-brown haze, low contrast: most likely the HDR/bloom composite thr
 (format 3 drawn, resolved as format 12; 7e3 clamps not modelled) or the bloom/luminance chain (AdaptLuminancePS,
 AvgLum4x4*, Bloom1-4PS in DATA/SHADERS). Next renderer task: compare against real footage, check the 7e3 pack/
 unpack in resolves and the luminance adaptation inputs.
+## Renderer round 3: image correctness (2026-12-01)
+### The race haze (fixed)
+- **Cause: 16-bit fixed resolves were packed snorm and sampled unorm.** The race's post chain (traced with
+  `ITC_DUMP_RESOLVES`): the 1024x576 2X 7e3 scene is resolved to **k_16_16_16_16** (format 26, not a float
+  format) with **exp bias −3**, then the full-screen passes sample it unsigned (fetch signs 00) with a
+  **vertex colour of 8.0** (rectangle vertices, 10 dwords: pos, colour, uv) that undoes the bias: the game
+  expects the round trip to be the identity. Resolves wrote x·32767 (snorm) and the texture read /65535
+  (unorm), halving every pass: the tonemap pass (`ps b6f20bd0`: scene × 8 + bloom, exponential tonemap off,
+  c33.w = 0) and its own resolve (k_16_16_16_16, bias 0) each lost 2x, so the colour-correction pass
+  (`ps 744412e3`) got a quarter of the intended brightness. That pass lifts black on purpose
+  (`sat(x + c38.x)`, per-channel gamma `pow(x, c37.zyx)`, contrast `(x − 0.5)·c38.y + 0.5`, saturation lerp
+  c38.z; bool b128 on): with c37 = 1/(1.3, 0.645, 0.5), c38 = (0.05, 0.85, 0.5) black maps to exactly
+  (0.1326, 0.0942, 0.0912), the measured minimum of the pass's output. A dark scene under that fixed red
+  floor was the haze. The motion-vector pass (k_16_16, values around 0.5 = still) had the same 2x error.
+- Fix: k_16_16 and k_16_16_16_16 resolve destinations are unorm (like 8_8_8_8), CPU and GPU paths.
+- Before/after, attract race frame 1800 (different camera shots, same frame number): mean RGB 44/29/28 with a
+  black floor of 34/24/23 → 76/82/78, the final pass's minimum 0. The night highway, buildings, signs, lit
+  cars and street lights read with full contrast. Some replay cameras keep a warm sepia grade (frame 1500:
+  the same pass with the per-channel gamma above and saturation 0.5); that's the game's own constants (they
+  change per camera: frame 1800 has c37 = 0.667 for all channels, c38 = (0.05, 1.975, 0)).
+- No luminance adaptation runs in this race: AvgLum*/AdaptLuminance aren't among the frame's shaders; the
+  bloom chain is 256x144 7e3 passes (bright pass `e938a33d`: 16-tap max − threshold c33.x, Gaussian
+  `5da76661` in four directions, combine) resolved to k_16_16_16_16 with bias −3.
+### The post-race black screen: not the renderer
+- Reached at ~146 s now (30 frames/s): `ITC_AUTOPRESS_SEQ=S,A,S,A,S,A,S,A,S,A,S,A,D,A,A,A,S,S,S,S,A,-` with
+  `--autopress` and a fresh `--user` buys the RX-8 and starts the first battle (frame ~3081, 107 s); with no
+  input after it the car sits still and the battle ends at frame ~4260. From then on every frame is the same
+  56 draws (48 masked no-op points + 8): a 1280x720 2X 7e3 target rendered with predicated tiling in three
+  bands of 256/256/208 rows, each band = clear quads (vertex colour black) + a resolve with window offset
+  (0, −256·n) to 00C5B000 (k_2_10_10_10, the right addresses, all bands read back 0.0), then a textured quad
+  copies 00C5B000 into the 1280x720 8888 front buffer target and resolves to 004B2000.
+- The only predicated packets (`ITC_TRACE_PREDICATION`) are per-band SET_CONSTANT (0x2D, window offset and
+  scissor) with masks 3/0xC/0x30 against selects 0x80000002/8/0x20, run exactly once per band; DRAW_INDX_2
+  is never predicated. So no draw is dropped: the game submits no scene geometry, only its clear + present.
+  That's the game-state side (the main thread waits in sub_82297D58 via sub_820920D8 < sub_82099A98 <
+  sub_82099D50 < sub_8209A760; no file activity).
+### Gaps closed
+- PS output transform: RB_COLOR_INFO exp bias and the EDRAM format's range clamp (7e3, 16-bit fixed) per
+  target; k_16_16(_16_16) targets are R32G32(B32A32) float so the ±32 range fits.
+- 7e3 clears decode the 32-bit EDRAM word (were read as half floats); 16-bit fixed clears decode ±32; the
+  7e3 encoder no longer turns values just under 0.25 into 0.
+- Gamma (sign 3) and biased (sign 2) texture components: the shader applies them (`FLAG_TEXTURE_SIGNS`, set
+  when a bound texture uses them; Xenos piecewise-linear degamma, after filtering).
+- Resolves of every destination format run on the GPU: 8/16 bpp (one invocation per word, bits outside the
+  rectangle kept), 7e3, 10_11_11, 11_11_10, besides 32/64 bpp. 8/16 bpp tiled surfaces interleave their
+  32-row tile rows unless the pitch is a multiple of 128/64 texels, so their shadow span is the whole
+  surface. A GPU test compares 14 formats x tiled/linear x endian with the CPU resolve byte for byte.
+- EDRAM overlaps: when a pass or a resolve uses a target whose tiles another target wrote later, those
+  tiles are copied in (same storage format and MSAA, any base and pitch; `edram.rs`). Different formats or
+  sample counts are counted and logged once per pair, not converted. In the attract race ~10 copies per
+  frame (e.g. the 560-pitch 8888 pass over the front-buffer target), all redrawn by the game anyway; the
+  title/race render the same with `ITC_NO_EDRAM_SYNC=1`.
+- Validation: `Undefined-Value-ShaderOutputNotConsumed` (a PS writing oC0 in a depth-only pass) is gone via
+  `ps_dropped_outputs`; `ITC_VK_VALIDATION=1` is silent through the title and the race.
+- Debug: `ITC_DUMP_RESOLVES=dir[:frame]` (default 1800) logs the frame's draws (targets with exp bias, MSAA,
+  blend; textures with format, signs, exp adjust, swizzle; PS constants, bools and rectangle vertices of
+  full-screen passes) and resolves, and writes each resolve's source as PFM (floats) + PPM; the CP's frame
+  debug line counts predicated packets skipped; `ITC_TRACE_PREDICATION=frame`.
+
 ## Input/Audio/Saves (2026-12-01)
 ### Input (`crates/runtime/src/input.rs`)
 - Gamepads: SDL3 gamepad subsystem, initialised in `startup` on the main thread, events off, an

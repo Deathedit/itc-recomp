@@ -58,3 +58,13 @@ We port the logic to Rust; we don't link or run it.
 - `interpolator_count` = SQ_PROGRAM_CNTL vs_export_count + 1 (xenos writes all 16 anyway).
 - Fetch-constant swizzle is applied through the image view component mapping; `FLAG_TEXTURE_SIGNS` unused so far.
 - `xenos::Options` must stay `Hash + Eq` (translation cache key).
+
+## Additions from the renderer stream, round 3 (2026-12-01)
+- `SystemConstants` grows (std140, 144 bytes): after `_pad`, `color_exp_scale: [f32; 4]` (oC i ×
+  2^RB_COLOR_INFO exp bias) and `color_clamp: [[f32; 4]; 4]` (per target: rgb min, rgb max, alpha min,
+  alpha max of the EDRAM format; ±f32::MAX = none). `SystemConstants::default()` is "no transform"
+  (scale 1, no clamp), no longer all zeros.
+- `Options::ps_dropped_outputs: u8`: oC i with bit i set is not exported (no attachment bound); the
+  alpha test on oC0 still runs; `ShaderInfo::color_targets` still reports what the shader writes.
+- The renderer now sets `FLAG_TEXTURE_SIGNS` when a bound texture uses sign mode 2 or 3.
+- vfetch constant numbers clamp to 95 (select 3 is invalid).

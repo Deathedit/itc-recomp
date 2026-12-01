@@ -15,6 +15,7 @@
 
 mod debug;
 mod device;
+mod edram;
 pub mod host_shaders;
 pub mod spirv;
 
@@ -65,6 +66,7 @@ struct RenderTarget {
     /// Depth targets: depth-only and stencil-only views (depth resolves).
     depth_view: vk::ImageView,
     stencil_view: vk::ImageView,
+    edram: edram::Use,
 }
 
 /// EDRAM storage format of a colour target: the _AS_ variants and gamma
@@ -373,6 +375,15 @@ pub struct Renderer {
     /// ITC_DUMP_RESOLVES: the traced frame and where its dumps go.
     dump: Option<debug::DumpConfig>,
     trace_seq: u64,
+    /// EDRAM overlap tracking (`edram.rs`): the last write's number, and
+    /// overlaps copied / left unconverted.
+    write_seq: u64,
+    /// The pass whose draws haven't been recorded as writes yet, and the
+    /// rows they reached.
+    tracked_pass: Option<PassKey>,
+    tracked_rows: u32,
+    overlaps_copied: u64,
+    overlaps_unconverted: u64,
 }
 
 // The raw pointers are mappings owned by the renderer, used on its thread only.
@@ -791,6 +802,11 @@ impl Renderer {
                 }),
                 dump: debug::config(),
                 trace_seq: 0,
+                write_seq: 0,
+                tracked_pass: None,
+                tracked_rows: 0,
+                overlaps_copied: 0,
+                overlaps_unconverted: 0,
                 gpu,
             })
         }
@@ -1119,7 +1135,10 @@ impl Renderer {
             }
             self.barrier();
             tracing::info!("[vk] render target {key:X?}: {format:?} {w}x{h}");
-            self.rts.insert(key, RenderTarget { image, memory, view, format, width: w, height: h, srgb_view, depth_view, stencil_view });
+            self.rts.insert(
+                key,
+                RenderTarget { image, memory, view, format, width: w, height: h, srgb_view, depth_view, stencil_view, edram: Default::default() },
+            );
         }
         Ok(&self.rts[&key])
     }
@@ -1927,7 +1946,6 @@ impl Renderer {
         self.ring.write(index_offset, &index_bytes);
 
         // Record.
-        self.begin_pass(pass)?;
         let sc = ScModeCntl::decode(regs[regs::PA_SU_SC_MODE_CNTL as usize]);
         if topology == Topology::PointList && !self.logged.contains("points") {
             self.logged.insert("points".into());
@@ -1962,6 +1980,15 @@ impl Renderer {
             regs::scissor(regs[regs::PA_SC_SCREEN_SCISSOR_TL as usize], regs[regs::PA_SC_SCREEN_SCISSOR_BR as usize]);
         let (x0, y0) = (x0.max(ax0).clamp(0, tw as i32), y0.max(ay0).clamp(0, th as i32));
         let (x1, y1) = (x1.min(ax1).clamp(x0, tw as i32), y1.min(ay1).clamp(y0, th as i32));
+        if self.tracked_pass != Some(pass) {
+            self.flush_tracked_pass();
+            for k in pass.colors.into_iter().flatten().chain(pass.depth) {
+                self.rt_sync(k, y1 as u32)?;
+            }
+            self.tracked_pass = Some(pass);
+        }
+        self.tracked_rows = self.tracked_rows.max(y1 as u32);
+        self.begin_pass(pass)?;
         let (sref, smask, swmask) = regs::stencil_ref_mask(regs[regs::RB_STENCILREFMASK as usize]);
         let (bref, bmask, bwmask) = regs::stencil_ref_mask(regs[regs::RB_STENCILREFMASK_BF as usize]);
         let cull = if topology == Topology::RectList || sc.poly_mode != 0 {
@@ -2035,6 +2062,9 @@ impl Renderer {
         };
         self.begin()?;
         self.end_pass();
+        self.render_target(src_key)?;
+        self.flush_tracked_pass();
+        self.rt_sync(src_key, (r.rect.3 + r.src_offset.1).max(0) as u32)?;
         let (image, format, iw, ih) = {
             let rt = self.render_target(src_key)?;
             (rt.image, rt.format, rt.width, rt.height)
@@ -2207,6 +2237,7 @@ impl Renderer {
             };
             if r.control.color_clear && r.control.src_select < 4 {
                 let img = self.render_target(color_key)?.image;
+                self.rt_written(color_key, u32::MAX);
                 let c = clear_color(color_key.format, regs[regs::RB_COLOR_CLEAR as usize], regs[regs::RB_COLOR_CLEAR_LO as usize]);
                 let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
                 unsafe { self.gpu.device.cmd_clear_color_image(self.cmd, img, vk::ImageLayout::GENERAL, &c, &[range]) };
@@ -2215,6 +2246,7 @@ impl Renderer {
                 let di = DepthInfo::decode(regs[regs::RB_DEPTH_INFO as usize]);
                 let key = RtKey { base: di.base, pitch: surface.pitch, format: 0x100 | di.format, msaa: surface.msaa };
                 let img = self.render_target(key)?.image;
+                self.rt_written(key, u32::MAX);
                 let v = regs[regs::RB_DEPTH_CLEAR as usize];
                 let depth = if di.format == 0 { (v >> 8) as f32 / 16_777_215.0 } else { texture::float24_to_f32(v >> 8) };
                 let range = vk::ImageSubresourceRange::default()
@@ -2343,7 +2375,7 @@ impl Renderer {
     pub fn stats_line(&self) -> String {
         let s = self.stats;
         format!(
-            "{} drawn, {} skipped for shaders, {} skipped otherwise, {} no-op, {} resolves, {} pipelines, {} texture uploads, {} submits; {} shaders translated, {} failed",
+            "{} drawn, {} skipped for shaders, {} skipped otherwise, {} no-op, {} resolves, {} pipelines, {} texture uploads, {} submits; {} shaders translated, {} failed; EDRAM overlaps: {} copied, {} not converted",
             s.drawn,
             s.skipped_shader,
             s.skipped_other,
@@ -2353,7 +2385,9 @@ impl Renderer {
             s.textures_uploaded,
             s.submits,
             self.translations.translated,
-            self.translations.failed
+            self.translations.failed,
+            self.overlaps_copied,
+            self.overlaps_unconverted
         )
     }
 }
