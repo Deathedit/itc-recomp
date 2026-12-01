@@ -509,3 +509,8 @@ found with a gdb hardware watchpoint). Round trip from the committed scripts: ru
 ("Game data has been saved." at frame 6300; `content/00000001/SystemData.bin/TXR_DATA_1`, 129400 bytes);
 run 2 (`continue_after_load.txt`, a copy of that user dir) opens TXR_DATA_1 at 35 s, Course In at frame 1800
 shows the saved 1,500,000 CP / Wed / 2 days, frame 2700 is the red RX-8 on the C1.
+
+## Check on main after renderer round 4 (2026-12-02)
+82 runtime + 26 xenos tests pass (3 runs). 75 s attract race: 29.9–30.0 frames/s with real 2X/4X MSAA and
+cross-format EDRAM transfers on; a full-resolution crop of frame 1800 shows smooth car outlines, lane lines,
+sign borders and walls, with no artefacts from the transfers.
