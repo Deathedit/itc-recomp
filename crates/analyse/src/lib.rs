@@ -55,6 +55,11 @@ pub enum Source {
     Config,
     /// Found as the target of a `bl`, a tail `b`, or the entry point.
     Call,
+    /// A call or branch target inside another function (MSVC funclets for
+    /// `__finally` / `catch`, entered with `bl` and r12 = the parent's
+    /// frame): a separate function from there to the parent's end,
+    /// overlapping it.
+    Entry,
 }
 
 #[derive(Clone, Debug)]
@@ -356,6 +361,29 @@ impl Analysis {
             }
         }
         let _ = fixed;
+        // Calls and branches into the middle of a function.
+        let mut entries: BTreeMap<u32, u32> = BTreeMap::new();
+        for (&s, &(e, _)) in &funcs {
+            for p in (s..e).step_by(4) {
+                let Some(i) = self.insn(p) else { continue };
+                if !matches!(i.op, Op::B | Op::Bc) {
+                    continue;
+                }
+                let t = i.target(p);
+                if !(i.lk() || t < s || t >= e) || t == p + 4 || funcs.contains_key(&t) {
+                    continue;
+                }
+                if !self.image.is_code(t) || self.in_helper_or_thunk(t) || self.is_invalid(t) {
+                    continue;
+                }
+                if let Some((_, &(pe, _))) = funcs.range(..t).next_back().filter(|(_, (pe, _))| t < *pe) {
+                    entries.insert(t, pe);
+                }
+            }
+        }
+        for (t, pe) in entries {
+            funcs.insert(t, (pe, Source::Entry));
+        }
         self.functions = funcs
             .into_iter()
             .map(|(addr, (end, source))| Function { addr, end, source, labels: BTreeSet::new() })
@@ -479,17 +507,19 @@ impl Analysis {
 
     fn find_tables_and_labels(&mut self, cfg: &Config) {
         let overrides: BTreeMap<u32, &config::SwitchOverride> = cfg.switch_overrides.iter().map(|s| (s.bctr, s)).collect();
-        let mut tables = BTreeMap::new();
+        let mut tables: BTreeMap<u32, JumpTable> = BTreeMap::new();
         let mut unresolved = Vec::new();
         let mut indirect = 0;
         let mut sites = Vec::new();
         let mut invalid = Vec::new();
         let mut labels_all = Vec::new();
         for f in &self.functions {
+            // An entry overlaps its parent (earlier in the list): only its labels are new.
+            let dup = f.source == Source::Entry;
             let mut labels = BTreeSet::from([f.addr]);
             for p in (f.addr..f.end).step_by(4) {
                 let Some(i) = self.insn(p) else {
-                    if !self.is_invalid(p) {
+                    if !dup && !self.is_invalid(p) {
                         invalid.push((p, self.image.word(p).unwrap_or(0)));
                     }
                     continue;
@@ -499,11 +529,18 @@ impl Analysis {
                         let t = i.target(p);
                         if i.lk() {
                             if Some(t) == self.setjmp {
-                                sites.push(p);
+                                if !dup {
+                                    sites.push(p);
+                                }
                                 labels.insert(p + 4);
                             }
                         } else if f.contains(t) {
                             labels.insert(t);
+                        }
+                    }
+                    Op::Bcctr if !i.lk() && dup => {
+                        if let Some(jt) = tables.get(&p) {
+                            labels.extend(jt.targets.iter().copied().filter(|&t| f.contains(t)));
                         }
                     }
                     Op::Bcctr if !i.lk() => {
@@ -517,7 +554,9 @@ impl Analysis {
                                 bound: "config",
                                 targets: o.targets.clone(),
                             });
-                        } else if let Some(jt) = jumptable::find(self, f.addr, p) {
+                        } else if let Some(jt) =
+                            jumptable::find(self, f.addr, p).or_else(|| jumptable::byte_range(self, f.addr, f.end, p))
+                        {
                             labels.extend(jt.targets.iter().copied().filter(|&t| f.contains(t)));
                             tables.insert(p, jt);
                         } else if let Some(why) = jumptable::looks_like_table(self, f.addr, p) {

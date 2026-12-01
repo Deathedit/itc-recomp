@@ -45,6 +45,7 @@ fn main() -> Result<()> {
 
     let mut untranslated: BTreeMap<String, usize> = BTreeMap::new();
     let mut unresolved: Vec<(u32, u32)> = Vec::new();
+    let mut noreturn: Vec<(u32, u32)> = Vec::new();
     let mut code: Vec<FnOut> = Vec::new();
     let shards = output::plan(&an.functions, cfg.shard_insns, cfg.big_function_insns);
     if !flag("--analyse-only") {
@@ -53,7 +54,7 @@ fn main() -> Result<()> {
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(10);
         let chunk = n.div_ceil(threads);
         let trivial = flag("--trivial");
-        let results: Vec<(Vec<FnOut>, BTreeMap<String, usize>, Vec<(u32, u32)>)> = std::thread::scope(|sc| {
+        let results: Vec<(Vec<FnOut>, BTreeMap<String, usize>, Vec<(u32, u32)>, Vec<(u32, u32)>)> = std::thread::scope(|sc| {
             let hs: Vec<_> = an
                 .functions
                 .chunks(chunk)
@@ -64,13 +65,14 @@ fn main() -> Result<()> {
                         let mut e = Emitter::new(an, hooks);
                         e.trivial = trivial;
                         let v: Vec<FnOut> = fs.iter().map(|f| e.function(f)).collect();
-                        (v, e.untranslated, e.unresolved)
+                        (v, e.untranslated, e.unresolved, e.noreturn)
                     })
                 })
                 .collect();
             hs.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        for (v, u, r) in results {
+        for (v, u, r, nr) in results {
+            noreturn.extend(nr);
             code.extend(v);
             for (k, c) in u {
                 *untranslated.entry(k).or_default() += c;
@@ -104,12 +106,13 @@ fn main() -> Result<()> {
     let by_src = |s: analyse::Source| an.functions.iter().filter(|f| f.source == s).count();
     writeln!(
         r,
-        "functions: {} (pdata entries {}, from pdata {}, config {}, call targets {}), {} instructions",
+        "functions: {} (pdata entries {}, from pdata {}, config {}, call targets {}, entries inside functions {}), {} instructions",
         an.functions.len(),
         an.pdata_count,
         by_src(analyse::Source::Pdata),
         by_src(analyse::Source::Config),
         by_src(analyse::Source::Call),
+        by_src(analyse::Source::Entry),
         total_insns
     )?;
     writeln!(r, "helpers (inlined):")?;
@@ -135,10 +138,12 @@ fn main() -> Result<()> {
     }
     writeln!(
         r,
-        "jump tables: {} ({} by bounds check, {} by mask, {} config); indirect bctr (function pointers): {}",
+        "jump tables: {} ({} by bounds check, {} by mask, {} inline, {} byte range, {} config); indirect bctr (function pointers): {}",
         an.jump_tables.len(),
         an.jump_tables.values().filter(|j| j.bound == "cmplwi").count(),
         an.jump_tables.values().filter(|j| j.bound == "mask").count(),
+        an.jump_tables.values().filter(|j| j.bound == "inline").count(),
+        an.jump_tables.values().filter(|j| j.bound == "byte range").count(),
         an.jump_tables.values().filter(|j| j.bound == "config").count(),
         an.indirect_bctr
     )?;
@@ -151,6 +156,7 @@ fn main() -> Result<()> {
     for (s, t) in unresolved.iter().take(200) {
         writeln!(r, "  {s:08X} -> {t:08X}")?;
     }
+    writeln!(r, "functions ending in a no-return call (trap if it returns): {}", noreturn.len())?;
     writeln!(r, "label checker failures: {}", an.label_failures.len())?;
     for l in an.label_failures.iter().take(200) {
         writeln!(r, "  {l}")?;

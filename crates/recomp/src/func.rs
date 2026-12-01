@@ -22,6 +22,8 @@ pub struct Emitter<'a> {
     pub untranslated: BTreeMap<String, usize>,
     /// Calls/branches the recompiler couldn't resolve: (site, target).
     pub unresolved: Vec<(u32, u32)>,
+    /// Functions ending in a call that never returns: (call, end).
+    pub noreturn: Vec<(u32, u32)>,
     /// Spike mode: every non-branch instruction becomes a trivial statement.
     pub trivial: bool,
 }
@@ -56,7 +58,7 @@ impl St<'_> {
 
 impl<'a> Emitter<'a> {
     pub fn new(an: &'a Analysis, hooks: &'a BTreeSet<u32>) -> Self {
-        Emitter { an, hooks, untranslated: BTreeMap::new(), unresolved: Vec::new(), trivial: false }
+        Emitter { an, hooks, untranslated: BTreeMap::new(), unresolved: Vec::new(), noreturn: Vec::new(), trivial: false }
     }
 
     pub fn function(&mut self, f: &Function) -> FnOut {
@@ -100,6 +102,12 @@ impl<'a> Emitter<'a> {
                     if end < f.end {
                         let g = st.goto(end);
                         st.line(&g);
+                    } else if self.an.function_at(end).is_none()
+                        && self.an.image.word(end - 4).and_then(ppc::decode).is_some_and(|i| i.op == Op::B && i.lk())
+                    {
+                        // A call that doesn't return (abort, throw) ends the function.
+                        self.noreturn.push((end - 4, end));
+                        st.line(&format!("unresolved(ctx, 0x{:08X}, 0x{end:08X}); // no-return call", end - 4));
                     } else {
                         // Falls off the end: into the next function.
                         self.tail(&mut st, end - 4, end);

@@ -376,10 +376,55 @@ pub fn find(a: &Analysis, start: u32, bctr: u32) -> Option<JumpTable> {
     Some(JumpTable { bctr, kind, table, base, bound: how, targets })
 }
 
+/// A byte-offset switch whose table or index can't be bounded (a 2-D table,
+/// an index from a call): `B + (byte << s)` can only reach 256 places, so
+/// every one inside the function is a target. Extra targets are harmless
+/// (just more match arms).
+pub fn byte_range(a: &Analysis, start: u32, end: u32, bctr: u32) -> Option<JumpTable> {
+    let v = ctr_value(a, start, bctr)?;
+    let (b, rest) = terms(&v);
+    if b == 0 || rest.len() != 1 {
+        return None;
+    }
+    let (load, shift) = match &rest[0] {
+        V::Shl(x, s) => (&**x, *s),
+        x => (x, 0),
+    };
+    let V::Load(1, _) = load else { return None };
+    if shift > 2 {
+        return None;
+    }
+    let targets: Vec<u32> = (0..256u32)
+        .map(|e| b.wrapping_add(e << shift))
+        .filter(|&t| t & 3 == 0 && t >= start && t < end && a.insn(t).is_some())
+        .collect();
+    if targets.len() < 2 {
+        return None;
+    }
+    Some(JumpTable { bctr, kind: "lbzx", table: 0, base: b, bound: "byte range", targets })
+}
+
 /// Why a `bctr` with no table found still looks like a table (a load
 /// indexed by a register from a constant base), or None (an indirect call).
 pub fn looks_like_table(a: &Analysis, start: u32, bctr: u32) -> Option<String> {
     let v = ctr_value(a, start, bctr)?;
+    // A word loaded from an array of function pointers in data: an
+    // indirect call, not a switch.
+    // Entries (at the index stride) are null or function starts.
+    if let V::Load(4, ea) = &v {
+        let (c, rest) = terms(ea);
+        let stride = match rest.as_slice() {
+            [V::Shl(_, s)] if *s >= 2 && *s <= 5 => 1u32 << s,
+            _ => 4,
+        };
+        let lead: Vec<u32> = (0..16)
+            .map_while(|k| a.image.word(c.wrapping_add(k * stride)).filter(|&w| w == 0 || a.function_at(w).is_some()))
+            .collect();
+        let fns = lead.iter().filter(|&&w| w != 0).count();
+        if c != 0 && !a.image.is_code(c) && (fns >= 2 || lead.first().is_some_and(|&w| w != 0)) {
+            return None;
+        }
+    }
     fn has_const_indexed_load(v: &V) -> bool {
         match v {
             V::Load(_, ea) => {
