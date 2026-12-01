@@ -311,3 +311,10 @@ unpack in resolves and the luminance adaptation inputs.
   the virtual load call 820A0510).
 - XamUserReadProfileSettings answers source 0 (default) for all 26 settings the game asks for;
   the game goes on with its own defaults (nothing stored per profile yet).
+
+## Combined check on main after the input/audio merge (2026-12-01, 9506edd)
+75 runtime + 16 xma tests pass. 100 s headless `--autopress` run with `ITC_DUMP_FRAMES=build/frames:300`
+and `ITC_DUMP_AUDIO`: 30.0 frames/s throughout (50–875 draws/frame); frame 900 = main menu (Quest Mode
+highlighted), frames 2100/2700 = Quest Mode car shop with the 3D RX-7 and the "You don't have enough CP" dialog
+(plain autopress keeps pressing A). Audio 6 ch float 48 kHz: movie peak 0.91 / RMS 0.11, menus peak 0.24–0.51 /
+RMS 0.012–0.036, no clipping.
