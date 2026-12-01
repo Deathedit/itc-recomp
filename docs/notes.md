@@ -196,3 +196,8 @@ Design and module list: `docs/plans/gpu-renderer.md`.
   they're serialised.
 - naga rejects a WGSL texture and sampler sharing a binding; host shaders declare samplers at
   binding 128+s and remap them with `spv::Options::binding_map` (xenos merges them in a SPIR-V post-pass).
+
+## Draw path verified on main (2026-12-01, after merging both streams)
+45 s headless run, `ITC_DUMP_FRAMES=build/frames:90`: frame 90 = Ubisoft logo movie (purple tunnel),
+frame 720 = title screen ("PRESS START BUTTON", ESRB notice), frame 1170 = loading tips ("Wing Angle",
+NOW LOADING) before the attract race. 30.0 frames/s at the title with 144 draws/frame; 62 runtime tests pass.

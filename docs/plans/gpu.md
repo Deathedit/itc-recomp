@@ -49,3 +49,12 @@ We port the logic to Rust; we don't link or run it.
 - WGSL samplers are emitted in set 2 and merged into set 1 combined image samplers by a SPIR-V
   post-pass; VS location 16 becomes PointSize. The SPIR-V delivered matches the table above.
 - Container microcode has unpatched vfetch fields (format 0); real formats come from IM_LOAD captures.
+
+## Additions from the renderer stream (2026-12-01)
+- `SystemConstants._pad` is free for host shaders (the renderer's test path stores vertex stride/mode there);
+  translated shaders never read it.
+- Host-written WGSL (resolve compute, test shaders) puts samplers at binding 128+s and remaps them with
+  naga's `spv::Options::binding_map`; translated shaders use xenos's post-pass instead.
+- `interpolator_count` = SQ_PROGRAM_CNTL vs_export_count + 1 (xenos writes all 16 anyway).
+- Fetch-constant swizzle is applied through the image view component mapping; `FLAG_TEXTURE_SIGNS` unused so far.
+- `xenos::Options` must stay `Hash + Eq` (translation cache key).
