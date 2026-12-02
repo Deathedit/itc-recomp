@@ -410,6 +410,8 @@ pub struct Renderer {
     /// of different formats are only counted).
     transfer: Option<edram::Transfer>,
     overlaps_converted: u64,
+    /// Overlay hook: GPU busy time for the stats panel (timestamps per batch).
+    overlay_timer: Option<crate::overlay::vk::GpuTimer>,
 }
 
 // The raw pointers are mappings owned by the renderer, used on its thread only.
@@ -910,6 +912,7 @@ impl Renderer {
                 msaa,
                 transfer,
                 overlaps_converted: 0,
+                overlay_timer: crate::overlay::vk::GpuTimer::new(&gpu.instance, gpu._physical, gpu.family, &gpu.device),
                 gpu,
             })
         }
@@ -956,6 +959,9 @@ impl Renderer {
             self.ring.tail = b.ring_end;
         }
         self.pending.retain(|p| p.2 > done);
+        if let Some(t) = self.overlay_timer.as_mut() {
+            t.collect(&self.gpu.device, done); // overlay hook
+        }
     }
 
     /// Room for `need` bytes in the upload ring: waits for old batches, or
@@ -1021,6 +1027,9 @@ impl Renderer {
             self.gpu
                 .device
                 .begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+        }
+        if let Some(t) = self.overlay_timer.as_mut() {
+            t.begin(&self.gpu.device, self.cmd, self.submitted + 1); // overlay hook
         }
         self.recording = true;
         self.dirty = true;
@@ -1135,6 +1144,9 @@ impl Renderer {
         self.end_pass();
         let t0 = std::time::Instant::now();
         let value = self.submitted + 1;
+        if let Some(t) = self.overlay_timer.as_mut() {
+            t.end(&self.gpu.device, self.cmd, value); // overlay hook
+        }
         unsafe {
             let d = &self.gpu.device;
             d.end_command_buffer(self.cmd)?;
@@ -2510,6 +2522,8 @@ impl Backend for Renderer {
     fn end_frame(&mut self, frame: u64) {
         self.frame = frame;
         let s = std::mem::take(&mut self.frame_stats);
+        // Overlay hook: the stats panel's draw counters, VRAM, Vulkan version.
+        crate::overlay::vk::renderer_frame(&self.gpu.instance, self.gpu._physical, s.drawn, s.resolves, self.pipelines.len(), self.textures.len());
         let line = format!(
             "frame {frame}: {} drawn, {} skipped (shader {}, other {}), {} no-op, {} resolves, {} pipelines, {} textures uploaded ({} on the GPU, {} hashed); {} submits, {} GPU fences, {} waits ({} for textures); ms: draws {:.1} (textures {:.1}: hash {:.1}, untile {:.1}) resolves {:.1} submits {:.1} waits {:.1}",
             s.drawn,
@@ -2589,6 +2603,9 @@ impl Drop for Renderer {
         unsafe {
             let d = &self.gpu.device;
             let _ = d.device_wait_idle();
+            if let Some(t) = self.overlay_timer.take() {
+                t.destroy(d); // overlay hook
+            }
             for (_, p) in self.pipelines.drain() {
                 d.destroy_pipeline(p, None);
             }

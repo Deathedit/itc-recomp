@@ -12,6 +12,7 @@ pub mod kernel;
 pub mod loader;
 pub mod log;
 pub mod memory;
+pub mod overlay;
 pub mod platform;
 pub mod runtime;
 pub mod vfs;
@@ -28,6 +29,7 @@ pub fn startup(game: &Path, user: &Path, _headless: bool) {
     // SDL's gamepad subsystem, on the main thread before the window's SDL.
     input::init();
     apu::init();
+    overlay::init(user);
 }
 
 pub enum Outcome {
@@ -41,7 +43,15 @@ pub enum Outcome {
 pub fn main_loop(entry_done: &Receiver<u32>, deadline: Option<Instant>, headless: bool) -> Outcome {
     let mut window = None;
     if !headless {
-        match gpu::window::Window::new("Import Tuner Challenge", 1280, 720) {
+        // ITC_WINDOW_SIZE=WxH: the window's initial size (default 1280x720).
+        let (ww, wh) = std::env::var("ITC_WINDOW_SIZE")
+            .ok()
+            .and_then(|v| {
+                let (w, h) = v.split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?))
+            })
+            .unwrap_or((1280, 720));
+        match gpu::window::Window::new("Import Tuner Challenge", ww, wh) {
             Ok(mut w) => {
                 if let Err(e) = w.present(gpu::test_pattern()) {
                     tracing::warn!("[window] the test pattern: {e:#}");
