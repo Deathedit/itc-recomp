@@ -62,6 +62,7 @@ fn layout_at_three_resolutions() {
 
 #[test]
 fn panel_navigation_changes_settings() {
+    let _g = panel_test_lock();
     let mut o = Overlay::default();
     o.forced = Forced::default();
     o.set_open(true);
@@ -231,4 +232,64 @@ unsafe fn render_offscreen(list: &DrawList, atlas: &mut Atlas, w: u32, h: u32, b
         instance.destroy_instance(None);
         Some(out)
     }
+}
+
+/// Back+Start held for COMBO_HOLD toggles the panel exactly once per hold,
+/// however long it's held and in whichever order the two go down; a short
+/// hold or one button alone does nothing.
+#[test]
+fn back_start_toggles_once() {
+    let _g = panel_test_lock();
+    let mut o = Overlay::default();
+    o.forced = Forced::default();
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+    let both = buttons::BACK | buttons::START;
+    // Poll every 4 ms like the input thread; returns the toggles seen.
+    let mut hold = |o: &mut Overlay, from: u64, to: u64, b: u16| {
+        let mut toggles = 0;
+        let mut t = from;
+        while t < to {
+            let was = o.panel_open;
+            pad_at(o, b, at(t));
+            toggles += (o.panel_open != was) as u32;
+            t += 4;
+        }
+        toggles
+    };
+    // START first (the game sees it), then BACK: opens 500 ms after both.
+    assert_eq!(hold(&mut o, 0, 100, buttons::START), 0);
+    assert_eq!(hold(&mut o, 100, 596, both), 0, "not before 500 ms");
+    assert_eq!(hold(&mut o, 596, 3000, both), 1, "opens once, stays open while held");
+    assert!(o.panel_open);
+    // Releasing one button, then the other: no toggle, the panel stays.
+    assert_eq!(hold(&mut o, 3000, 3100, buttons::BACK), 0);
+    assert_eq!(hold(&mut o, 3100, 3200, 0), 0);
+    assert!(o.panel_open);
+    // A short hold does nothing; a full one closes it.
+    assert_eq!(hold(&mut o, 3200, 3600, both), 0);
+    assert_eq!(hold(&mut o, 3600, 3700, 0), 0);
+    assert_eq!(hold(&mut o, 3700, 4400, both), 1);
+    assert!(!o.panel_open);
+    assert_eq!(hold(&mut o, 4400, 4500, 0), 0);
+    // BACK alone, START alone: nothing.
+    assert_eq!(hold(&mut o, 4500, 6000, buttons::BACK), 0);
+    assert_eq!(hold(&mut o, 6000, 7500, buttons::START), 0);
+    assert!(!o.panel_open);
+    o.set_open(false);
+}
+
+/// A held F1's auto-repeat doesn't close the panel it just opened.
+#[test]
+fn f1_repeat_toggles_once() {
+    let _g = panel_test_lock();
+    let opened = key(Key::F1, false);
+    assert!(opened && is_open());
+    for _ in 0..10 {
+        assert!(key(Key::F1, true), "repeats are swallowed");
+    }
+    assert!(is_open(), "auto-repeat closed the panel");
+    assert!(key(Key::Escape, true) && is_open(), "a repeated Escape doesn't close it either");
+    assert!(key(Key::F1, false));
+    assert!(!is_open());
 }
