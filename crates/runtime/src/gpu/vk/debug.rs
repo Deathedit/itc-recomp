@@ -98,7 +98,7 @@ impl Renderer {
             src.format,
             src.msaa,
             r.rect,
-            r.src_offset,
+            r.window_offset,
             r.dest_base,
             r.dest_pitch,
             r.dest_height,
@@ -115,7 +115,7 @@ impl Renderer {
         if src.is_depth() {
             return;
         }
-        let (sx, sy) = (x0 + r.src_offset.0, y0 + r.src_offset.1);
+        let (sx, sy) = (x0, y0);
         let w = ((x1 - x0).max(0) as u32).min(size.0.saturating_sub(sx.max(0) as u32));
         let h = ((y1 - y0).max(0) as u32).min(size.1.saturating_sub(sy.max(0) as u32));
         if w == 0 || h == 0 || sx < 0 || sy < 0 {

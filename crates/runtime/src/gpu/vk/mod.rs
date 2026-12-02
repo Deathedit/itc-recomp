@@ -2210,7 +2210,7 @@ impl Renderer {
         self.end_pass();
         self.render_target(src_key)?;
         self.flush_tracked_pass();
-        self.rt_sync(src_key, (r.rect.3 + r.src_offset.1).max(0) as u32)?;
+        self.rt_sync(src_key, r.rect.3.max(0) as u32)?;
         let (image, format, iw, ih, samples) = {
             let rt = self.render_target(src_key)?;
             (rt.image, rt.format, rt.width, rt.height, rt.samples)
@@ -2234,7 +2234,7 @@ impl Renderer {
         if r.control.command != 3 && resolve::dest_bpp(r.dest.format).is_none() {
             self.log_once(format!("resolve destination format {} not supported", r.dest.format));
         }
-        let (sx, sy) = (x0 + r.src_offset.0, y0 + r.src_offset.1);
+        let (sx, sy) = (x0, y0);
         if copy && w > 0 && h > 0 && sx >= 0 && sy >= 0 && self.resolve_cs.is_some() && log_bpp.is_some() {
             // Clipped to the source image and the destination surface.
             let w = w.min(iw.saturating_sub(sx as u32)).min(r.dest_pitch.saturating_sub(x0 as u32));
