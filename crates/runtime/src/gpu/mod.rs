@@ -202,8 +202,19 @@ fn command_processor(ctx: &mut PpcContext) {
 }
 
 /// Interrupt source 0 on CPU 2 at 60 Hz, as Xenia raises it.
+///
+/// The game paces itself on these: D3D's presentation interval 2 (the swap
+/// waits on the GPU until 822A0688, run from this interrupt, sees two
+/// vblanks since the last flip) and its own wait for two vblank callbacks
+/// (8258DAA8). Its simulation steps a fixed amount per frame, so
+/// `ITC_VBLANK_HZ=120` (a debug knob) gives 60 frames/s *and* runs the game
+/// twice as fast (notes, "Frame rate").
 fn vblank(ctx: &mut PpcContext) {
-    let period = Duration::from_nanos(1_000_000_000 / 60);
+    let hz: u64 = std::env::var("ITC_VBLANK_HZ").ok().and_then(|v| v.parse().ok()).filter(|&h| h > 0).unwrap_or(60);
+    if hz != 60 {
+        tracing::warn!("[gpu] ITC_VBLANK_HZ={hz}: vblanks at {hz} Hz; the game steps per frame, so it runs {:.2}x speed", hz as f64 / 60.0);
+    }
+    let period = Duration::from_nanos(1_000_000_000 / hz);
     let mut next = Instant::now() + period;
     loop {
         let now = Instant::now();

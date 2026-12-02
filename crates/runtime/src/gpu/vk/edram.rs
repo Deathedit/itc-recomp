@@ -409,17 +409,48 @@ impl Renderer {
     }
 }
 
+/// One end of a transfer: a target image's views and size.
+#[derive(Clone, Copy)]
+pub(super) struct Side {
+    view: vk::ImageView,
+    depth_view: vk::ImageView,
+    stencil_view: vk::ImageView,
+    format: vk::Format,
+    samples: u32,
+    width: u32,
+    height: u32,
+}
+
+impl RenderTarget {
+    pub(super) fn side(&self) -> Side {
+        Side {
+            view: self.view,
+            depth_view: self.depth_view,
+            stencil_view: self.stencil_view,
+            format: self.format,
+            samples: self.samples,
+            width: self.width,
+            height: self.height,
+        }
+    }
+}
+
 impl Renderer {
     /// Moves `src`'s EDRAM tiles [lo, hi) into `dst` as raw EDRAM words:
     /// stored from `src` into the EDRAM buffer, loaded into `dst`'s samples.
     /// False if there's nothing to move.
     pub(super) fn edram_transfer(&mut self, src: RtKey, dst: RtKey, lo: u32, hi: u32) -> Result<bool> {
+        let (s, d) = (self.rts[&src].side(), self.rts[&dst].side());
+        self.edram_transfer_sides(src, s, dst, d, lo, hi)
+    }
+
+    /// `edram_transfer` between images given directly (the MSAA switch moves
+    /// a target into its replacement under the same key).
+    pub(super) fn edram_transfer_sides(&mut self, src: RtKey, s: Side, dst: RtKey, t: Side, lo: u32, hi: u32) -> Result<bool> {
         if lo >= hi {
             return Ok(false);
         }
-        let s = &self.rts[&src];
         let (sv, sdv, ssv, s_samples, sw, sh) = (s.view, s.depth_view, s.stencil_view, s.samples, s.width, s.height);
-        let t = &self.rts[&dst];
         let (dv, d_format, d_samples, dw, dh) = (t.view, t.format, t.samples, t.width, t.height);
         let (sy0, sy1) = tile_rows(&src, lo, hi, sh);
         let (dy0, dy1) = tile_rows(&dst, lo, hi, dh);

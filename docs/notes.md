@@ -625,3 +625,79 @@ and small relative to the screen; the "Bloodhound" toast with its XDBF icon appe
   back:b6 start:b7) reports BACK and START fine; taps of 130–230 ms log "released before 500 ms", and the
   0.5 s holds at 35.8 s and 36.9 s opened and closed the panel. So the combo works on the hardware; the
   earlier "doesn't open" was short presses. The 0.5 s hold is kept (user OK'd).
+
+## MSAA setting (2026-12-02)
+- Settings › MSAA: **Off (1x)** / **Game (2X/4X)** (default), saved as `msaa = "off" | "game"` in
+  `<user>/settings.toml` (the old `"2x"`/`"4x"` values load as game). A forced level isn't offered:
+  host samples that differ from the EDRAM mode (4 host samples for a 2X target) would break the
+  sample-select mapping of resolves and transfers, and the game already picks 2X for the race scene
+  and 4X for the first race's bands. `ITC_MSAA=0` forces 1x and any other value forces game; either
+  way the setting is ignored.
+- **Applied live.** The overlay hands the choice to `gpu::vk::set_msaa_setting`; the renderer checks it
+  in `end_frame` (after XE_SWAP's flush, between frames). `Renderer::switch_msaa`: every target whose
+  key has an EDRAM MSAA mode gets a new image with the new host sample count (keys, EDRAM use and
+  write sequence unchanged), its rows move over through the EDRAM transfer path (store the old
+  image's words, load them into the new one: going to 1x keeps guest sample 0, going up replicates
+  the one sample into all, which is what a fresh 1x draw would have left), then one `submit(true)`
+  waits for the batches that may still use the old images and frees them. Pipelines and transfer
+  pipelines are keyed by sample count and stay cached (switching back reuses them). 1x targets and
+  textures aren't touched.
+- Checked (`ITC_MSAA_SWITCH=frame:0|1,...`, a test hook that sets the setting at presented frames):
+  attract race switching at 1500/1650/1800/1950: each switch recreates 5 targets in 1.8–2.1 ms, the
+  race stays at 29.8–30.0 frames/s; frame-to-frame differences across the switch (1499→1501: mean
+  8.6–8.8) are the same as the neighbouring frames' (7.4–9.2), no band or flash; a 2x crop shows the
+  car roof smooth at 1499 (on) and stair-stepped at 1501 (off). First race (`lose_first_race`, 4X
+  bands) switching at 3500/3600: 7 targets, 2.6 ms, 30 frames/s, the RX-8 and the tutorial arrows
+  intact. `ITC_VK_VALIDATION=1` over four switches in the race: no messages (layer output captured).
+  Test: `edram_transfers_reinterpret_bits` now switches its 2x target off and on and resolves the
+  same words after each switch.
+
+## Frame rate (2026-12-02)
+**Verdict: the game steps a fixed amount per frame. It can present above 30 only by running faster
+than real time, so the frame limit stays at 30.** Evidence:
+- **Pacing (two vblank waits, both at 2).** `sub_82092358` (the app's init) calls the graphics
+  wrapper's init `8258D568(gfx, 1, 0, 2)` with a constant presentation interval 2 (`li r6,2` at
+  820923D4). That stores the minimum vblanks per frame at gfx+0x130 (1→1, 2→2, 4→3,
+  0x80000000→0) and sets D3D's PresentationInterval (device+0x33B8). Per frame, `82091A60` →
+  `8258DC58`: D3D Swap/Present (822A8A60), then `8258DAA8`, which calls D3D's throttle 822A0718 and
+  waits on the event at 8296BD34 until the game's vblank counter 8296BD30 has reached gfx+0x130 and
+  moved since the call. The counter is bumped (with a never-reset twin at 8296BD2C) and the event
+  set by the game's vblank callback `8258D4D8`, registered through D3D's SetVerticalBlankCallback
+  (`8229DA20`, device+0x3B28) at 8258D7E8, and reset to 0 by `8258D958` (from 82098940, frame start).
+  On the GPU side 822A0718 writes `WAIT_REG_MEM` (0xC0043C00, memory, ==) on the word at
+  (device+0x2A14)+4 and an INTERRUPT whose callback 822A0688 gets `(interval << 16) | threshold`; the
+  interrupt handler `8229DEA0` (source 0 = vblank: checks MMIO 0x1951 at 7FC86544, counts vblanks at
+  device+0x3B2C, counts down device+0x3B34 and, at 0, writes 0 to that word and records the flip at
+  device+0x3B30; then calls the vblank callback). So the 30 frames/s is the 60 Hz vblank thread
+  (`gpu::vblank`) divided by 2, twice over. Nothing waits with KeWaitForSingleObject on a kernel
+  vblank event; the waits are the game's own event and the ring's WAIT_REG_MEM.
+- **Simulation step.** No timer read feeds the main loop. Timer imports: KeQueryPerformanceFrequency,
+  KeQuerySystemTime, KeTimeStampBundle (no KeQueryPerformanceCounter). mftb appears only in library
+  code (D3D 8229D714/822B2148, XAudio 8245D298, XAPI). XAPI's QueryPerformanceCounter is `825BA0C8`
+  (mftb); its game-side users are the framework timer `8258D030/8258D090/8258D0D8` (seconds = ticks /
+  frequency), used only by the worker thread function `82095AF0` to add up job time (+0xFC), plus
+  XAudio/XMedia/CRT. GetTickCount (`822956F0`, KeTimeStampBundle+0x10) is called by game code for
+  wall-clock timeouts: 10 s (0x2710 ms) against a stamp at 826C72EC (8209E9A8 / 82260758), a 10 s loop
+  in 823848B0, and the Live/profile code at 8214A280–8214FB68. The main thread's frame (`82093DC0`, called per frame under 82099A98) dispatches
+  update lists with no delta argument. The game's data holds 1/30 (0x3D088889) 229 times (mostly
+  tables at 826xxxxx) and frame counters drive timing (e.g. the hub's 60-frame fade-in on 826D841C,
+  "Post-race black screen" above).
+- **Experiment (`ITC_VBLANK_HZ`, debug knob in `gpu::vblank`).** At 120 Hz the same interval-2 pacing
+  gives 60 frames/s in the menus. Title → attract race took 716 frames / 24.0 s at 60 Hz and 738
+  frames / 12.5 s at 120 Hz: the idle timer counts frames, the wall time halves. In the attract race
+  (a replay), frame N at 120 Hz best matches frame N−22 at 60 Hz for every N checked (1460, 1500,
+  1540; mean abs difference 15–17 against ≥19 for the neighbours) although the 120 Hz run rendered
+  33 frames/s against 28: a measured delta would have drifted ~14 frames over those 80, a fixed step
+  keeps the offset. (The race doesn't reach 60 there: the render thread spends ~76 % of its time in
+  D3D waiting on the GPU, `ITC_SAMPLE`.) Audio stays right (XAudio is pulled by the SDL device at
+  187.5 callbacks/s, 0 underruns; XMA is driven by register kicks, 0 errors), but everything the game
+  times in frames — physics, animations, music cues, the hub fade — runs 2x.
+- Corollary: when rendering drops below 30 (the race at 26–29 in some runs), the game runs in slow
+  motion, as a console would; there is no catch-up from the vblank count.
+- **Unlock options assessed.** Scaling the step by a measured delta needs every per-frame quantity
+  (229 baked 1/30 constants, integer frame counters, per-frame animation speeds); there is no single
+  dt to hook. Rendering decoupled from simulation with interpolation needs to know every object's
+  transform and camera; not feasible in a recomp without deep game knowledge. Neither is safe or
+  switchable, so nothing beyond the debug knob is implemented; Settings › Frame limit shows only
+  "30 (game)" (older stored values load as 30). `ITC_VBLANK_HZ=N` stays as a fast-forward for
+  testing (frame-based autopress scripts still line up), with a warning in the log.

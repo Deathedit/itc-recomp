@@ -67,8 +67,8 @@ small marked hooks elsewhere (`// overlay hook`).
 |---|---|
 | Resolution scale | SOON (stored) |
 | VSync | the window's present mode: FIFO, or mailbox / immediate when off (swapchain recreated) |
-| Frame limit | SOON (the game paces itself at 30) |
-| MSAA | SOON: the renderer (round 4) follows the game's own EDRAM sample counts, `ITC_MSAA=0` at startup forces 1x; no runtime switch yet |
+| Frame limit | fixed: "30 (game)" only. The game steps a fixed amount per frame (D3D interval 2 plus its own two-vblank wait), so a higher rate runs it faster; notes "Frame rate". `ITC_VBLANK_HZ` is a debug fast-forward |
+| MSAA | Off (1x) / Game (2X/4X, default): `gpu::vk::set_msaa_setting`, applied live at the next frame boundary (`Renderer::switch_msaa`: MSAA targets recreated, contents moved as EDRAM words, ~2 ms); `ITC_MSAA` (0 = 1x, else game) overrides; notes "MSAA setting" |
 | UI scale | `uiScale` |
 | Show stats | Off / Compact / Full |
 | Stats corner | the stats anchor |

@@ -152,6 +152,7 @@ pub fn init(user: &Path) {
     with(|o| {
         o.settings = Settings::load(user);
         o.settings.apply_audio(true);
+        o.settings.apply_msaa();
         VSYNC.store(o.settings.vsync, Ordering::Relaxed);
         o.achievements.set_profile(user, crate::xam::XUID);
         o.user = Some(user.to_path_buf());
@@ -255,6 +256,7 @@ impl Overlay {
 
     fn settings_changed(&mut self) {
         self.settings.apply_audio(false);
+        self.settings.apply_msaa();
         if VSYNC.swap(self.settings.vsync, Ordering::Relaxed) != self.settings.vsync {
             VSYNC_DIRTY.store(true, Ordering::Release);
         }
