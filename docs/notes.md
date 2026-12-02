@@ -130,7 +130,7 @@ Build: `cargo run --release -p itc-recomp -- config/itc.toml` once (generated/ i
 - **I4**: frames go through the window path (SDL3 + ash on the RTX 5080, B8G8R8A8 swapchain). Content is
   black: every resolve has RB_COPY_CONTROL = 0 (plain copy, no colour clear), so this game/XDK clears
   EDRAM with a **clear quad draw** (D3D Clear), not resolve-with-clear. All visible content therefore
-  needs the draw path (Xenos shaders → SPIR-V), the next milestone. `ITC_DUMP_FRAMES=dir[:every]` writes
+  needs the draw path (Xenos shaders → SPIR-V), the next milestone. `ITC_DUMP_FRAMES=dir[:every[:from-to]]` writes
   presented frames as PPM for checking.
 - Boot file order: DEBFONT.XPR, txr_xact.xgs, BUILD.TOC/BUILD_CRS.TOC/.DAT, SB_SYSTEM_SE.XWB/.XSB,
   TXR\MOVIE\UBI_LOGO.wmv (the startup movie, WMV via XMEDIA, decoded on the guest CPU).
@@ -294,7 +294,7 @@ unpack in resolves and the luminance adaptation inputs.
   title/race render the same with `ITC_NO_EDRAM_SYNC=1`.
 - Validation: `Undefined-Value-ShaderOutputNotConsumed` (a PS writing oC0 in a depth-only pass) is gone via
   `ps_dropped_outputs`; `ITC_VK_VALIDATION=1` is silent through the title and the race.
-- Debug: `ITC_DUMP_RESOLVES=dir[:frame]` (default 1800) logs the frame's draws (targets with exp bias, MSAA,
+- Debug: `ITC_DUMP_RESOLVES=dir[:frame[-last]]` (default 1800) logs the frame's draws (targets with exp bias, MSAA,
   blend; textures with format, signs, exp adjust, swizzle; PS constants, bools and rectangle vertices of
   full-screen passes) and resolves, and writes each resolve's source as PFM (floats) + PPM; the CP's frame
   debug line counts predicated packets skipped; `ITC_TRACE_PREDICATION=frame`.
@@ -573,3 +573,51 @@ and small relative to the screen; the "Bloodhound" toast with its XDBF icon appe
 - Before/after (mean brightness of rows 0–256 / 256–512 / 512–720): Car Select frame 1600 106/2/108 →
   105/49/98; the car list, Car Select (RX-8 and RX-7), Color Select and the purchase dialog render whole.
   Attract race: 30.0 frames/s, frame 1800 renders normally.
+### Pad: Back+Start "doesn't open the overlay" (2026-12-02)
+- Report: with an "Xbox 360 Controller" on port 0, F1 opened the panel and the pad's B closed it, but
+  holding Back+Start never opened it. The play log (`build/play/itc.log`, git 1eaf8b7) has no toggle from
+  the `input` thread except that B close (47.1 s); the open/close pair at 6.6 s / 7.0 s is on the **main**
+  thread, i.e. window keys or the mouse (F1, Escape, the close button), 429 ms apart. The log didn't say
+  which, nor anything about the pad's buttons.
+- Not reproduced off the hardware: a uinput device built like xpad's wired pad (045e:028e,
+  BTN_SELECT/BTN_START/BTN_MODE, hat d-pad; `[input]` names it "Xbox 360 Controller" with SDL's mapping
+  `back:b6,guide:b8,start:b7`) opens and closes the panel with Back+Start held 0.5 s, once per hold, in
+  the exact build of the play log and in this one, headless and windowed, START pressed first or both
+  together; a 0.3 s hold does nothing. The code path (SDL_GetGamepadButton BACK/START → port 0 →
+  `overlay::gamepad`) is right; the main-thread SDL loop doesn't see pad events (they're disabled).
+- Found on the way: a held F1 toggled the panel at every OS key repeat (SDL KeyDown `repeat`), so holding
+  it past the repeat delay opened and closed it. Now only the arrows repeat; F1/Escape/Enter/Q/E repeats
+  are swallowed.
+- Added: `ITC_LOG_PAD=1` logs each pad's SDL mapping at connect, every button change (XInput bits, names
+  and the raw SDL joystick buttons) and the combo's progress ("Back+Start down: the panel opens after
+  500 ms", "released before 500 ms"); `[overlay] panel opened/closed (F1|Escape|click|B|Back+Start)`
+  names its source. Tests: `overlay::tests::back_start_toggles_once` (4 ms polling on a driven clock:
+  either order, held 3 s = one toggle, short hold, one button alone) and `f1_repeat_toggles_once`.
+- To check on the hardware: run with `ITC_LOG_PAD=1`, hold Back+Start, and read the `[input] port 0
+  buttons` lines. If BACK or START never shows, SDL isn't reporting that button (look at the raw button
+  bits and the mapping line; Steam's desktop layout, which this machine runs, maps Back to Escape and
+  Start to Tab as keyboard keys on top of the pad).
+### First race: the road beside the car flickers dark (2026-12-02)
+- Report: in the first story race (RX-8, `lose_first_race`), the road surface flickers. Reproduced
+  headless: in single frames (3486, 3504, 3545, 3549, … about one in ten, the same game frames every run)
+  the road right of and behind the player's car turns near black (patch mean 15 against 37) with sharp
+  edges along triangle borders. `ITC_MSAA=0`, `ITC_NO_EDRAM_TRANSFER=1`, GPU-synchronous draws, CPU
+  resolves, no depth bias, and the shadow map replaced by a constant all leave it as it was.
+- Evidence: per-draw traces of bad and neighbouring frames are the same (shaders, constants, fetch
+  constants, render state, vertex and texture data hashes). Skipping draws by pixel shader found the
+  near road is drawn by ps ffe4ad2cbd083d2f (vs 51a9b940ff432202), and in a bad frame its pixels are 0
+  in the scene resolve. The scene has a **depth pre-pass** (vs 9e91e58efe65b1fc, depth only) over the
+  same geometry; the road then draws with z func GEQUAL. Forcing that draw's depth test to ALWAYS
+  removes every bad frame, so the road was failing GEQUAL against its own pre-pass depth. Both vertex
+  shaders compute oPos with the same four instructions, but the viewport and NDC transform came from
+  the pass's first attachment: the colour pass is sized by the colour target (1040x1256 at EDRAM base 0),
+  the depth-only pass by the depth target (1040x680 at base 936). The pixels-to-NDC-and-back round trip
+  then rounds differently in the two passes, depths differ by an ulp per vertex, and whole triangles
+  flip pass/fail as the camera moves.
+- Fix (`gpu/vk/mod.rs`): every draw uses one viewport size, 8192x8192 (a power of two, so the NDC scale
+  is exact) when the device allows it, for the viewport, `ndc_transform` and the point-sprite size; the
+  scissor still clamps to the real target. After: lose_first_race frames 3450-3650 have 23 odd frames,
+  none above 12 (the remaining ones are camera motion and the intro close-up) against 55-58 before
+  with scores up to 84, and no frame has the dark road (patch means 33-38).
+- Debug aids kept: `ITC_DUMP_FRAMES=dir:every:from-to` and `ITC_DUMP_RESOLVES=dir:frame-last` (frame
+  ranges); the trace shows each texture's clamp modes and border colour.

@@ -469,7 +469,7 @@ impl Window {
                 Event::Quit { .. } => return Poll::Closed,
                 Event::Window { win_event: WindowEvent::PixelSizeChanged(..) | WindowEvent::Resized(..), .. } => resized = true,
                 // Overlay hooks: F1, the panel's keys and the mouse.
-                Event::KeyDown { scancode: Some(sc), .. } => {
+                Event::KeyDown { scancode: Some(sc), repeat, .. } => {
                     use crate::overlay::Key;
                     let key = match sc {
                         Scancode::F1 => Some(Key::F1),
@@ -483,7 +483,7 @@ impl Window {
                         Scancode::E => Some(Key::E),
                         _ => None,
                     };
-                    if key.is_some_and(crate::overlay::key) {
+                    if key.is_some_and(|k| crate::overlay::key(k, repeat)) {
                         self.dirty = true;
                     }
                 }

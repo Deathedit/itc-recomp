@@ -215,7 +215,14 @@ pub fn filter_pad(port: u32, mut pad: Pad) -> Pad {
 }
 
 impl Overlay {
+    #[cfg(test)]
     fn set_open(&mut self, open: bool) {
+        self.set_open_by(open, "");
+    }
+
+    /// Opens or closes the panel; `by` (the key, button or click) goes in
+    /// the log line.
+    fn set_open_by(&mut self, open: bool, by: &str) {
         if self.panel_open == open {
             return;
         }
@@ -225,7 +232,8 @@ impl Overlay {
             SUPPRESS.store(0xFFFF, Ordering::Relaxed);
         }
         self.follow_focus = true;
-        tracing::info!("[overlay] panel {}", if open { "opened" } else { "closed" });
+        let by = if by.is_empty() { String::new() } else { format!(" ({by})") };
+        tracing::info!("[overlay] panel {}{by}", if open { "opened" } else { "closed" });
     }
 
     fn tab_index(&self) -> usize {
@@ -291,7 +299,7 @@ impl Overlay {
         let Some((_, hit)) = self.hits.iter().rev().find(|(r, h)| *h != Hit::Content && r.contains(x, y)).copied() else { return };
         let t = self.tab_index();
         match hit {
-            Hit::Close => self.set_open(false),
+            Hit::Close => self.set_open_by(false, "click"),
             Hit::Tab(tab) => {
                 if self.tab != tab {
                     self.switch_tab(1);
@@ -527,17 +535,24 @@ pub enum Key {
     E,
 }
 
-/// A key press from the window; true when the overlay took it.
-pub fn key(k: Key) -> bool {
+/// A key press from the window (`repeat`: the OS's auto-repeat of a held
+/// key); true when the overlay took it. Only the arrows auto-repeat: a
+/// held F1 toggled the panel open, then closed it at the first repeat.
+pub fn key(k: Key, repeat: bool) -> bool {
     with(|o| {
         if k == Key::F1 {
-            let open = !o.panel_open;
-            o.set_open(open);
-            o.pad_hints = false;
+            if !repeat {
+                let open = !o.panel_open;
+                o.set_open_by(open, "F1");
+                o.pad_hints = false;
+            }
             return true;
         }
         if !o.panel_open {
             return false;
+        }
+        if repeat && !matches!(k, Key::Up | Key::Down | Key::Left | Key::Right) {
+            return true;
         }
         o.pad_hints = false;
         match k {
@@ -546,7 +561,7 @@ pub fn key(k: Key) -> bool {
             Key::Left => o.change(-1),
             Key::Right => o.change(1),
             Key::Enter => o.change(0),
-            Key::Escape => o.set_open(false),
+            Key::Escape => o.set_open_by(false, "Escape"),
             Key::Q => o.switch_tab(-1),
             Key::E => o.switch_tab(1),
             Key::F1 => {}
@@ -585,21 +600,42 @@ pub fn mouse_wheel(dy: f32) -> bool {
     })
 }
 
+/// ITC_LOG_PAD=1: log the pad's button changes (input thread) and the
+/// Back+Start combo.
+pub fn log_pad() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ITC_LOG_PAD").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// Back+Start held this long toggles the panel.
+pub const COMBO_HOLD: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// The first gamepad's buttons (input thread, every few ms): Back+Start
 /// held 0.5 s toggles the panel; while open it navigates.
 pub fn gamepad(b: u16) {
-    with(|o| {
-        let now = Instant::now();
+    let now = Instant::now();
+    with(|o| pad_at(o, b, now));
+}
+
+/// `gamepad` at time `now` (the tests drive the clock).
+fn pad_at(o: &mut Overlay, b: u16, now: Instant) {
+    {
         let combo = b & (buttons::BACK | buttons::START) == buttons::BACK | buttons::START;
         if combo {
+            if o.gamepad.combo_since.is_none() && log_pad() {
+                tracing::info!("[overlay] Back+Start down: the panel {} after {} ms", if o.panel_open { "closes" } else { "opens" }, COMBO_HOLD.as_millis());
+            }
             let since = *o.gamepad.combo_since.get_or_insert(now);
-            if !o.gamepad.combo_fired && (now - since).as_millis() >= 500 {
+            if !o.gamepad.combo_fired && now.saturating_duration_since(since) >= COMBO_HOLD {
                 o.gamepad.combo_fired = true;
                 let open = !o.panel_open;
-                o.set_open(open);
+                o.set_open_by(open, "Back+Start");
                 o.pad_hints = true;
             }
         } else {
+            if log_pad() && o.gamepad.combo_since.is_some() && !o.gamepad.combo_fired {
+                tracing::info!("[overlay] Back+Start released before {} ms", COMBO_HOLD.as_millis());
+            }
             o.gamepad.combo_since = None;
             o.gamepad.combo_fired = false;
         }
@@ -643,10 +679,21 @@ pub fn gamepad(b: u16) {
             o.switch_tab(1);
         }
         if act & buttons::B != 0 {
-            o.set_open(false);
+            o.set_open_by(false, "B");
         }
-    })
+    }
 }
 
 #[cfg(test)]
 mod tests;
+
+/// Tests that open/close the panel (CAPTURE, SUPPRESS) or read port 0
+/// through `filter_pad` take this, so they don't see each other's panel.
+#[cfg(test)]
+pub(crate) fn panel_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    CAPTURE.store(false, Ordering::Relaxed);
+    SUPPRESS.store(0, Ordering::Relaxed);
+    g
+}

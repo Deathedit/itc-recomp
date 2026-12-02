@@ -375,6 +375,62 @@ struct Opened {
     port: usize,
     rumble: (u16, u16),
     rumble_at: std::time::Instant,
+    /// ITC_LOG_PAD: the buttons and raw joystick buttons last logged.
+    logged: (u16, u32),
+}
+
+/// ITC_LOG_PAD: what SDL knows about a pad (its mapping says which raw
+/// button is Back, Start, Guide).
+fn log_gamepad_details(g: *mut sdl3::sys::gamepad::SDL_Gamepad) {
+    use sdl3::sys::{gamepad::*, joystick::*};
+    let s = |p: *const std::ffi::c_char| if p.is_null() { "-".to_string() } else { unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned() };
+    unsafe {
+        let mapping = SDL_GetGamepadMapping(g);
+        let joy = SDL_GetGamepadJoystick(g);
+        tracing::info!(
+            "[input] pad {:04x}:{:04x} type {} path {} raw buttons {}; mapping: {}",
+            SDL_GetGamepadVendor(g),
+            SDL_GetGamepadProduct(g),
+            SDL_GetGamepadType(g).0,
+            s(SDL_GetGamepadPath(g)),
+            SDL_GetNumJoystickButtons(joy),
+            s(mapping)
+        );
+        if !mapping.is_null() {
+            sdl3::sys::stdinc::SDL_free(mapping as *mut _);
+        }
+    }
+}
+
+/// The pad's raw joystick buttons (bit n = button n), under its mapping.
+fn raw_buttons(g: *mut sdl3::sys::gamepad::SDL_Gamepad) -> u32 {
+    use sdl3::sys::{gamepad::*, joystick::*};
+    unsafe {
+        let joy = SDL_GetGamepadJoystick(g);
+        let n = SDL_GetNumJoystickButtons(joy).clamp(0, 32);
+        (0..n).filter(|&i| SDL_GetJoystickButton(joy, i)).fold(0, |m, i| m | 1 << i)
+    }
+}
+
+/// "A+START+BACK".
+pub fn button_names(b: u16) -> String {
+    const NAMES: [(u16, &str); 14] = [
+        (buttons::DPAD_UP, "UP"),
+        (buttons::DPAD_DOWN, "DOWN"),
+        (buttons::DPAD_LEFT, "LEFT"),
+        (buttons::DPAD_RIGHT, "RIGHT"),
+        (buttons::START, "START"),
+        (buttons::BACK, "BACK"),
+        (buttons::LEFT_THUMB, "LS"),
+        (buttons::RIGHT_THUMB, "RS"),
+        (buttons::LEFT_SHOULDER, "LB"),
+        (buttons::RIGHT_SHOULDER, "RB"),
+        (buttons::A, "A"),
+        (buttons::B, "B"),
+        (buttons::X, "X"),
+        (buttons::Y, "Y"),
+    ];
+    NAMES.iter().filter(|(bit, _)| b & bit != 0).map(|(_, n)| *n).collect::<Vec<_>>().join("+")
 }
 
 fn poll_thread() {
@@ -413,7 +469,10 @@ fn poll_thread() {
                     let name = unsafe { SDL_GetGamepadName(pad) };
                     let name = if name.is_null() { "?".into() } else { unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy().into_owned() };
                     tracing::info!("[input] gamepad \"{name}\" connected on port {port}");
-                    opened.push(Opened { id, pad, port, rumble: (0, 0), rumble_at: std::time::Instant::now() });
+                    if crate::overlay::log_pad() {
+                        log_gamepad_details(pad);
+                    }
+                    opened.push(Opened { id, pad, port, rumble: (0, 0), rumble_at: std::time::Instant::now(), logged: (0, 0) });
                 }
                 unsafe { sdl3::sys::stdinc::SDL_free(ids as *mut _) };
             }
@@ -421,6 +480,18 @@ fn poll_thread() {
         for o in opened.iter_mut() {
             let pad = read_gamepad(o.pad);
             GAMEPADS.lock().unwrap()[o.port] = Some(pad);
+            if crate::overlay::log_pad() {
+                let raw = raw_buttons(o.pad);
+                if (pad.buttons, raw) != o.logged {
+                    tracing::info!(
+                        "[input] port {} buttons {:04X} [{}] (SDL joystick buttons {raw:08X})",
+                        o.port,
+                        pad.buttons,
+                        button_names(pad.buttons)
+                    );
+                    o.logged = (pad.buttons, raw);
+                }
+            }
             // Rumble: on a change, and refreshed while it lasts.
             let want = VIBRATION.lock().unwrap()[o.port];
             if want != o.rumble || (want != (0, 0) && o.rumble_at.elapsed() >= Duration::from_millis(500)) {
@@ -540,6 +611,7 @@ mod tests {
 
     #[test]
     fn packet_moves_on_change() {
+        let _g = crate::overlay::panel_test_lock();
         let a = port_state(0).unwrap();
         let b = port_state(0).unwrap();
         assert_eq!(a.packet, b.packet, "no change, same packet");
