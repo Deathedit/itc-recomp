@@ -123,3 +123,17 @@ pub struct Hooks {
     #[serde(default)]
     pub hooks: Vec<u32>,
 }
+
+/// `config/framerate.toml`: the frame-rate patch sites. The recompiler only
+/// reads the instruction addresses (`[[insn]] addr = ...`); the runtime reads
+/// the rules (crates/runtime/src/game/framerate.rs).
+#[derive(Deserialize, Default)]
+pub struct InsnHooks {
+    #[serde(default)]
+    pub insn: Vec<InsnHook>,
+}
+
+#[derive(Deserialize)]
+pub struct InsnHook {
+    pub addr: u32,
+}

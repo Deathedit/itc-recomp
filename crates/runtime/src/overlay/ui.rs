@@ -83,7 +83,7 @@ pub struct RowDef {
 pub const ROWS: [RowDef; 12] = [
     RowDef { section: "DISPLAY", label: "Resolution scale", kind: Kind::Slider, soon: true },
     RowDef { section: "DISPLAY", label: "VSync", kind: Kind::Toggle, soon: false },
-    RowDef { section: "DISPLAY", label: "Frame limit", kind: Kind::Seg(&["30 (game)"]), soon: false },
+    RowDef { section: "DISPLAY", label: "Frame limit", kind: Kind::Seg(&["30 (game)", "60 (exp.)"]), soon: false },
     RowDef { section: "DISPLAY", label: "MSAA", kind: Kind::Seg(&["Off (1x)", "Game (2X/4X)"]), soon: false },
     RowDef { section: "OVERLAY", label: "UI scale", kind: Kind::Seg(&["Auto", "75%", "100%", "125%", "150%"]), soon: false },
     RowDef { section: "OVERLAY", label: "Show stats", kind: Kind::Seg(&["Off", "Compact", "Full"]), soon: false },
@@ -99,7 +99,8 @@ pub const ROWS: [RowDef; 12] = [
 pub fn seg_index(s: &Settings, row: usize) -> usize {
     use super::settings::*;
     match row {
-        2 => 0,
+        // 120 and 240 (settings.toml or ITC_FRAMERATE only) show as 60.
+        2 => (s.frame_limit != FrameLimit::F30) as usize,
         3 => [Msaa::Off, Msaa::Game].iter().position(|v| *v == s.msaa).unwrap_or(1),
         4 => [UiScale::Auto, UiScale::P75, UiScale::P100, UiScale::P125, UiScale::P150].iter().position(|v| *v == s.ui_scale).unwrap_or(0),
         5 => [StatsMode::Off, StatsMode::Compact, StatsMode::Full].iter().position(|v| *v == s.show_stats).unwrap_or(0),
@@ -119,7 +120,7 @@ pub fn seg_count(row: usize) -> usize {
 pub fn set_seg(s: &mut Settings, row: usize, i: usize) {
     use super::settings::*;
     match row {
-        2 => s.frame_limit = FrameLimit::F30,
+        2 => s.frame_limit = [FrameLimit::F30, FrameLimit::F60][i.min(1)],
         3 => s.msaa = [Msaa::Off, Msaa::Game][i.min(1)],
         4 => s.ui_scale = [UiScale::Auto, UiScale::P75, UiScale::P100, UiScale::P125, UiScale::P150][i.min(4)],
         5 => s.show_stats = [StatsMode::Off, StatsMode::Compact, StatsMode::Full][i.min(2)],
@@ -450,12 +451,15 @@ fn draw_settings(p: &mut Painter, l: &Layout, st: &PanelState, out: &mut PanelOu
         }
         let lx = row.x + l.px(8.0);
         let w = p.text_box(lx, row.y, row.h, Font::Sans500, l.f(14.0), 0.0, TEXT, def.label);
-        if def.soon {
-            let tw = p.measure(Font::Sans600, l.f(10.0), l.f(10.0) * 0.08, "SOON");
+        // The frame limit is read at startup: a changed one shows RESTART.
+        let restart = i == 2 && s.frame_limit.rate() != crate::game::framerate::rate();
+        let chip_label = if def.soon { Some("SOON") } else if restart { Some("RESTART") } else { None };
+        if let Some(label) = chip_label {
+            let tw = p.measure(Font::Sans600, l.f(10.0), l.f(10.0) * 0.08, label);
             let chip = Rect::new(lx + w + l.px(6.0), (row.y + (row.h - l.px(14.0)) / 2.0).round(), tw + 2.0 * l.px(5.0), l.px(14.0));
             p.fill_round(chip, l.px(2.0), GOLD.alpha(0.14));
             let b = super::text::baseline(Font::Sans600, l.f(10.0), chip.y, chip.h);
-            p.text(chip.x + l.px(5.0), b, Font::Sans600, l.f(10.0), l.f(10.0) * 0.08, GOLD, "SOON");
+            p.text(chip.x + l.px(5.0), b, Font::Sans600, l.f(10.0), l.f(10.0) * 0.08, GOLD, label);
         }
         let right = row.right() - l.px(8.0);
         let cy = row.y + row.h / 2.0;

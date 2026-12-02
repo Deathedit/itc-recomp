@@ -1,0 +1,164 @@
+# Frame-rate patch sites (docs/framerate.md has the evidence for each).
+#
+# [[insn]]: the recompiler emits abi::insn_hook(ctx, addr) after the
+# instruction; at a rate above 30 the runtime (crates/runtime/src/game/
+# framerate.rs) rescales what it set. Changing this list needs a regenerate:
+# `target/release/itc-recomp config/itc.toml` (only touched shards rebuild).
+# ITC_FRAMERATE_SKIP=addr,... leaves [[insn]] sites alone (bisecting).
+# [[data]]: guest memory rescaled at load (no regenerate needed).
+#
+# Rules, with k = rate / 30: div (x/k), div2 (x/k^2), mul (x*k), pow (x^(1/k)),
+# lerp (1-(1-x)^(1/k)), interval (1 above 30), step / step_mul (the car physics
+# step: x/(k/2) and x*(k/2) above 60), frame (no rescale: the frame tick).
+# `reg = N` / `freg = N`: rescale that register after the instruction instead
+# (a function argument, hooked on the function's first plain instruction).
+
+# ---- pacing ----
+
+# sub_82092358 (app init): `li r6,2`, the presentation interval passed to the
+# graphics wrapper's init 8258D568. Sets the game's own vblank wait (gfx+0x130,
+# 8258DAA8) and D3D's PresentationInterval (device+0x33B8). One vblank per frame
+# above 30, with the vblank thread at the frame rate.
+[[insn]]
+addr = 0x820923D4
+rule = "interval"
+
+# ---- the game's frame tick ----
+
+# sub_82107910 (scene manager, once per game frame on the main thread):
+# `addi r10,r10,1` on the frame counter 826C5B90. Not rescaled; the frame
+# probe (ITC_FRAME_PROBE) samples here.
+[[insn]]
+addr = 0x82107930
+rule = "frame"
+
+# ---- physics ----
+
+# .data float 1/30 read by sub_820FF050 (race step, under 82174BC0) and passed
+# as dt to the physics world step 820B92C8 (0 while paused). The world keeps
+# its own clock (826C2D80, wraps at 3600 s) and last dt (826C2D84).
+[[data]]
+addr = 0x8260327C
+rule = "div"
+
+# sub_820C3020 (per car, per frame): `li r29,2`, the number of physics steps
+# per frame. Each step reads the car's input (820BFD30), runs 820B6498 (dt
+# 1/60 from car+0x930, car+0x940 = 10 substeps of 1/600) and 820C1D78. At 60
+# one step per frame gives the same steps as at 30.
+[[insn]]
+addr = 0x820C3060
+rule = "div"
+# 820B90B8 (sub_820B8D30, physics world init): stores 1/30 (820029EC) into
+# the world's +4 (its default dt).
+[[insn]]
+addr = 0x820B90B8
+rule = "div"
+
+# 820C0158 (sub_820C0150): speed (car+0x30, m/s) x 1/30 = metres per frame
+# (callers: finish-time interpolation 82163140, ...).
+[[insn]]
+addr = 0x820C0158
+rule = "div"
+
+# 820C25E8 (sub_820C23E8, after the car's physics steps, once per frame):
+# odometer += speed x 1/30 x 0.001.
+[[insn]]
+addr = 0x820C25E8
+rule = "div"
+
+# 821631A4 (sub_82163140): the finish time's sub-frame part,
+# (1 - remaining / metres per frame) x 1/30 x 1000 ms.
+[[insn]]
+addr = 0x821631A4
+rule = "div"
+
+# ---- input (framework, all menus) ----
+
+# sub_825920D0 (pad object ctor): button repeat. A held button's counter
+# (+0x11C + 4i, sub_82592188) fires at 1 and at +0x114 = 20 frames, then
+# every +0x118 = 4 frames (sub_82592548).
+[[insn]]
+addr = 0x825920E8
+rule = "mul"
+
+[[insn]]
+addr = 0x825920EC
+rule = "mul"
+
+# ---- UI animation ----
+
+# sub_8211D2F8 (vtable 8207A9B0, animation controller update): `lfs f30,2.0`
+# (820021E8), added to the animation time (+0x14) every frame.
+[[insn]]
+addr = 0x8211D4F4
+rule = "div"
+
+# ---- screen fades (all menus, scene changes) ----
+
+# sub_8209D038(frames r3, colour r4.., layer r7): fade in over r3 frames
+# (826A50DC/E0 count down, alpha 826A50D4 = 255 x left / total in
+# sub_8209D130). 79 callers; r3 rescaled after the function's first plain
+# instruction.
+[[insn]]
+addr = 0x8209D040
+rule = "mul"
+reg = 3
+
+# sub_8209D0C8(frames r3, ...): fade out over r3 frames (826A50E4/E8).
+[[insn]]
+addr = 0x8209D0D0
+rule = "mul"
+reg = 3
+
+# ---- title ----
+
+# sub_822221A0 (title screen update): idle frames (82814E34 -> +0x24),
+# `cmpwi r10,0x258`: 600 frames (20 s) without input start the attract race.
+[[insn]]
+addr = 0x82222330
+rule = "mul"
+
+# ---- car physics step above 60 ----
+# At 60 one 1/60 s step per frame (820C3060 above) is the 30 fps physics step
+# for step. At 120/240 a frame is shorter than a step, so the step itself
+# shrinks to the frame (rule step: x / (k/2); step_mul: x * (k/2)); the 10
+# substeps (car+0x940) stay, so a substep is a tenth of the step.
+
+# 820B10DC (car init, sub_820B0EE8): car+0x930 = 1/60 (820029E8), the step dt.
+[[insn]]
+addr = 0x820B10DC
+rule = "step"
+
+# 820B1104: car+0x934 and car+0x938 = 60.0 (82002978), 1 / step dt.
+[[insn]]
+addr = 0x820B1104
+rule = "step_mul"
+
+# 820B112C: car+0x93C = 1/600 (820029E4), the substep dt.
+[[insn]]
+addr = 0x820B112C
+rule = "step"
+
+# 82601838 (.data 1/60): the step dt passed per step to the car's input
+# step 820BFD30 (820BFD60), the step 820B62E8 (820C011C) and 820C3098; read
+# nowhere else.
+[[data]]
+addr = 0x82601838
+rule = "step"
+
+# ---- race: per-frame steps from per-TU copies of 1/30 ----
+
+# 8261710C (.data 1/30): x 1/30 in sub_82127200/82127300/82127480/821279E8/
+# 82127B90 (angle and vector rates turned into per-frame steps, called from
+# the race-level update 82127774.., 82127E6C..), and the unused 9.8/900
+# global 826C5D58 (static initialiser 825D9888).
+[[data]]
+addr = 0x8261710C
+rule = "div"
+
+# 82617730 (.data 1/30): sub_82145CA8 (per car of the race manager
+# 826D82F4): 1/30 x 1/3.6 / length x speed, the track fraction covered per
+# frame.
+[[data]]
+addr = 0x82617730
+rule = "div"

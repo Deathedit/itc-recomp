@@ -178,6 +178,15 @@ pub fn current_id_if_any() -> Option<u32> {
     CURRENT.try_with(|c| c.borrow().as_ref().map(|t| t.id)).ok().flatten()
 }
 
+/// The current guest thread's context, if any (for signal handlers; racy).
+pub fn current_ctx_if_any() -> *mut abi::PpcContext {
+    CURRENT
+        .try_with(|c| c.try_borrow().ok().and_then(|b| b.as_ref().map(|t| t.ctx.load(Ordering::Acquire))))
+        .ok()
+        .flatten()
+        .unwrap_or(core::ptr::null_mut())
+}
+
 fn set_current(t: Arc<GuestThread>) {
     CURRENT.with(|c| *c.borrow_mut() = Some(t));
 }

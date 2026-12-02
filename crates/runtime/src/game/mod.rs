@@ -2,6 +2,10 @@
 //! calls through the table, i.e. indirect calls, see them; the generated
 //! code is untouched). `ITC_NO_GAME_FIXES=1` leaves them out.
 
+pub mod frame_scan;
+pub mod framerate;
+pub mod watch_write;
+
 use abi::PpcContext;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};

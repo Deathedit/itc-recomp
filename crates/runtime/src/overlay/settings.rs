@@ -43,15 +43,33 @@ pub enum Corner {
     BottomRight,
 }
 
-/// The game steps a fixed 1/30 s per frame (notes, "Frame rate"): presenting
-/// faster runs the game faster, so only 30 is offered. Other stored values
-/// (older files) load as 30.
+/// The game's simulation rate. The game steps a fixed amount per frame, so
+/// rates above 30 rescale its per-frame constants (game/framerate.rs,
+/// docs/framerate.md). Chosen at startup: a change applies on restart.
+/// `ITC_FRAMERATE` overrides it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum FrameLimit {
     #[default]
-    #[serde(rename = "30", alias = "60", alias = "120", alias = "off")]
+    #[serde(rename = "30", alias = "off")]
     F30,
+    #[serde(rename = "60")]
+    F60,
+    #[serde(rename = "120")]
+    F120,
+    #[serde(rename = "240")]
+    F240,
+}
+
+impl FrameLimit {
+    pub fn rate(self) -> u32 {
+        match self {
+            FrameLimit::F30 => 30,
+            FrameLimit::F60 => 60,
+            FrameLimit::F120 => 120,
+            FrameLimit::F240 => 240,
+        }
+    }
 }
 
 /// MSAA of the game's EDRAM render targets: 1x everywhere, or the sample
@@ -176,10 +194,12 @@ mod tests {
         let l = Settings::load(&dir);
         assert!(!l.vsync);
         assert_eq!(l.master_volume, 100);
-        // Values from before MSAA and the frame limit were wired.
+        // Values from before MSAA was wired; the frame limits.
         std::fs::write(path(&dir), "msaa = \"4x\"\nframe_limit = \"60\"\n").unwrap();
         let l = Settings::load(&dir);
-        assert_eq!((l.msaa, l.frame_limit), (Msaa::Game, FrameLimit::F30));
+        assert_eq!((l.msaa, l.frame_limit), (Msaa::Game, FrameLimit::F60));
+        std::fs::write(path(&dir), "frame_limit = \"off\"\n").unwrap();
+        assert_eq!(Settings::load(&dir).frame_limit, FrameLimit::F30);
         std::fs::write(path(&dir), "msaa = \"off\"\n").unwrap();
         assert_eq!(Settings::load(&dir).msaa, Msaa::Off);
         let s = Settings { msaa: Msaa::Off, ..Default::default() };

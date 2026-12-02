@@ -201,6 +201,25 @@ pub unsafe fn unmapped_call(ctx: &mut PpcContext, target: u32) {
     unsafe { h(ctx, target) }
 }
 
+/// Called after each instruction listed in config/framerate.toml (the
+/// frame-rate patch sites); the runtime installs the handler
+/// (`set_insn_hook`), which may change the registers that instruction set.
+pub type InsnHook = unsafe extern "C-unwind" fn(&mut PpcContext, u32);
+
+unsafe extern "C-unwind" fn default_insn_hook(_ctx: &mut PpcContext, _addr: u32) {}
+
+static INSN_HOOK: AtomicPtr<()> = AtomicPtr::new(default_insn_hook as *mut ());
+
+pub fn set_insn_hook(h: InsnHook) {
+    INSN_HOOK.store(h as *mut (), Ordering::Release);
+}
+
+#[inline(never)]
+pub unsafe fn insn_hook(ctx: &mut PpcContext, addr: u32) {
+    let h: InsnHook = unsafe { core::mem::transmute(INSN_HOOK.load(Ordering::Acquire)) };
+    unsafe { h(ctx, addr) }
+}
+
 /// The table slot for a guest address, or None outside the table.
 #[inline(always)]
 pub fn table_slot(target: u32) -> Option<*mut Option<GuestFn>> {
