@@ -547,3 +547,29 @@ Design → code map, settings wiring and stats sources: `docs/plans/overlay.md`.
 `ITC_OVERLAY=stats:full,panel=achievements,toast ITC_OVERLAY_SIZE=3440x1440 ITC_UNLOCK_ACHIEVEMENT=2@1500`:
 30.0 frames/s; the stats panel sits top-left and the achievements panel right, both over the 21:9 side bars
 and small relative to the screen; the "Bloodhound" toast with its XDBF icon appears bottom centre at frame 1800.
+
+## Bugs found while playing
+### Car shop: black band over rows 256–512 (fixed, 2026-12-02)
+- Symptom: Quest Mode › Car Shop (car list, Car Select, Color Select, the "buy this car?" dialog) showed
+  an opaque black band over screen rows 256–512, full width, from the first frame of the shop; the car
+  above it was right, and the bottom 208 rows showed the *top* of the car again (roof and windshield where
+  the wheels belong).
+- Not a translucent strip or a blur: the shop draws its 3D scene into a 1280x720 2X 7e3 target with
+  predicated tiling in three bands (256/256/208 rows, as in the post-race screen above). `ITC_DUMP_RESOLVES`
+  (frame 1600) showed every band's source correct (band 2, resolve #486: the car, mean r 0.22), each
+  resolved with window offset (0, −256·n) to k_2_10_10_10 at **00C5B000 / 00D9B000 / 00EDB000 with heights
+  720 / 464 / 208**: D3D moves RB_COPY_DEST_BASE to the band's first row (0x140000 = 256 rows × 1280 × 4)
+  and shortens the height. A textured quad (ps 023bfde2…) then samples 00C5B000 as the scene, under the UI.
+- Cause: `resolve::decode` applied the window offset to the source only ("source = destination + offset")
+  and kept the screen-space rectangle as the destination, so band 2 (rows 256..512 relative to a base
+  already at row 256) went to rows 512..720 clipped by its height (its top 208 rows: the repeated roof),
+  band 3 (rows 512..720 against a height of 208) wrote nothing, and rows 256–512 were never written. The
+  code dates from the first GPU commit; it only matters for predicated tiling, which the attract race
+  doesn't use (its 26 resolves a frame have no window offset), so the race is unaffected.
+- Fix: the window offset moves the rectangle like any draw's vertices, and that one rectangle is the
+  source pixels in EDRAM and the destination texels (`Resolve::rect`; `window_offset` kept for traces).
+  Test: `gpu::resolve::tests::window_offset_moves_the_destination_too` (three bands into one tiled
+  1280x720 surface, every band at its rows).
+- Before/after (mean brightness of rows 0–256 / 256–512 / 512–720): Car Select frame 1600 106/2/108 →
+  105/49/98; the car list, Car Select (RX-8 and RX-7), Color Select and the purchase dialog render whole.
+  Attract race: 30.0 frames/s, frame 1800 renders normally.

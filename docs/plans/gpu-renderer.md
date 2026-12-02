@@ -125,7 +125,9 @@ draws are counted and skipped and resolves fill their destination with the last 
   filter, aniso, border, LOD bias and min/max mip. Set 1 holds 96 combined image samplers with dummy
   images (2D, 3D, cube) in unused slots or on a dimension mismatch.
 - **Resolves.** Rectangle from vertex fetch 0 (three screen-space corners, half pixel undone, top-left
-  rule), source = destination + window offset. With the import, a compute shader packs every destination
+  rule), moved by the window offset; the result is both the source rectangle in the render target and the
+  destination rectangle relative to RB_COPY_DEST_BASE (with predicated tiling D3D moves the base to each
+  band's first row). With the import, a compute shader packs every destination
   format (8/16 bpp: one invocation per word, the bits outside the rectangle kept; 32/64 bpp: one per texel),
   tiles, swaps and writes the shadow (then guest memory, see above). 16-bit fixed destinations (k_16_16,
   k_16_16_16_16) are **unorm**: the race resolves its 7e3 scene there with exp bias −3 and samples it
