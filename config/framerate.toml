@@ -44,3 +44,47 @@ rule = "div"
 [[insn]]
 addr = 0x820C3060
 rule = "div"
+# 820B90B8 (sub_820B8D30, physics world init): stores 1/30 (820029EC) into
+# the world's +4 (its default dt).
+[[insn]]
+addr = 0x820B90B8
+rule = "div"
+
+# 820C0158 (sub_820C0150): speed (car+0x30, m/s) x 1/30 = metres per frame
+# (callers: finish-time interpolation 82163140, ...).
+[[insn]]
+addr = 0x820C0158
+rule = "div"
+
+# 820C25E8 (sub_820C23E8, after the car's physics steps, once per frame):
+# odometer += speed x 1/30 x 0.001.
+[[insn]]
+addr = 0x820C25E8
+rule = "div"
+
+# 821631A4 (sub_82163140): the finish time's sub-frame part,
+# (1 - remaining / metres per frame) x 1/30 x 1000 ms.
+[[insn]]
+addr = 0x821631A4
+rule = "div"
+
+# ---- input (framework, all menus) ----
+
+# sub_825920D0 (pad object ctor): button repeat. A held button's counter
+# (+0x11C + 4i, sub_82592188) fires at 1 and at +0x114 = 20 frames, then
+# every +0x118 = 4 frames (sub_82592548).
+[[insn]]
+addr = 0x825920E8
+rule = "mul"
+
+[[insn]]
+addr = 0x825920EC
+rule = "mul"
+
+# ---- UI animation ----
+
+# sub_8211D2F8 (vtable 8207A9B0, animation controller update): `lfs f30,2.0`
+# (820021E8), added to the animation time (+0x14) every frame.
+[[insn]]
+addr = 0x8211D4F4
+rule = "div"

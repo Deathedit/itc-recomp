@@ -168,7 +168,7 @@ pub fn init(setting: u32) {
         None => setting,
     };
     RATE.store(rate, Ordering::Relaxed);
-    let probing = probe::init() | super::watch_write::init();
+    let probing = probe::init() | super::watch_write::init() | super::frame_scan::init();
     let table: Table = match toml::from_str(TABLE) {
         Ok(t) => t,
         Err(e) => {
@@ -304,6 +304,7 @@ unsafe extern "C-unwind" fn insn_hook(ctx: &mut PpcContext, addr: u32) {
     if site.rule == Rule::Frame {
         let n = GAME_FRAMES.fetch_add(1, Ordering::Relaxed);
         super::watch_write::frame(n);
+        super::frame_scan::frame(n);
         return probe::frame();
     }
     let k = k();
@@ -368,7 +369,7 @@ mod probe {
         let file = std::env::var("ITC_FRAME_PROBE_FILE").unwrap_or_else(|_| "probe.csv".into());
         let hex = |p: &str| u32::from_str_radix(p.trim().trim_start_matches("0x"), 16).ok();
         let mut paths = Vec::new();
-        let mut header = String::from("frame,t,wall");
+        let mut header = String::from("frame,t,wall,presented");
         for s in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             let (s, fmt) = match s.rsplit_once(':') {
                 Some((p, f)) if f.len() == 1 => (p, f.chars().next().unwrap()),
@@ -413,10 +414,11 @@ mod probe {
         let now = Instant::now();
         let start = *p.start.get_or_insert(now);
         let mut line = format!(
-            "{},{:.4},{:.4}",
+            "{},{:.4},{:.4},{}",
             p.frame,
             p.frame as f64 / super::rate() as f64,
-            (now - start).as_secs_f64()
+            (now - start).as_secs_f64(),
+            crate::gpu::frames()
         );
         for (path, fmt) in &p.paths {
             let mut a = Some(path[0]);

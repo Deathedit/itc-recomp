@@ -160,6 +160,11 @@ impl GuestHeap {
         self.allocation_of(address).map_or(0, |a| a.1)
     }
 
+    /// Every allocation: (base, size).
+    pub fn allocations(&self) -> Vec<(u32, u32)> {
+        self.inner.lock().unwrap().used.iter().map(|(&b, &s)| (b, s)).collect()
+    }
+
     pub fn used_bytes(&self) -> u64 {
         self.inner.lock().unwrap().used_bytes
     }
