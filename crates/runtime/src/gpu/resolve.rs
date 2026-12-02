@@ -15,15 +15,23 @@ pub struct Resolve {
     pub dest_base: u32,
     pub dest_pitch: u32,
     pub dest_height: u32,
-    /// The rectangle in destination texels: x0, y0, x1, y1 (exclusive).
+    /// The rectangle x0, y0, x1, y1 (exclusive) after the window offset:
+    /// both the source pixels in the render target (EDRAM) and the
+    /// destination texels relative to RB_COPY_DEST_BASE.
     pub rect: (i32, i32, i32, i32),
-    /// Source origin offset (window offset): source = dest + this.
-    pub src_offset: (i32, i32),
+    /// The window offset already applied to `rect` (for traces).
+    pub window_offset: (i32, i32),
 }
 
 /// The rectangle of a resolve draw: D3D puts three screen-space float2
 /// corners in vertex fetch constant 0. Pixel coverage follows the top-left
-/// rule after undoing the half-pixel offset.
+/// rule after undoing the half-pixel offset. The window offset moves the
+/// rectangle like any draw's vertices, and the copy writes render target
+/// pixel (x, y) to destination texel (x, y): with predicated tiling D3D
+/// offsets RB_COPY_DEST_BASE to each band's first row (and shortens the
+/// height) instead of offsetting the destination coordinates, e.g. band 2
+/// of a 1280x720 target: screen rows 256..512, window offset (0, -256),
+/// destination base at row 256, so rows 0..256 relative to it.
 pub fn decode(regs: &[u32]) -> Option<Resolve> {
     let control = CopyControl::decode(regs[regs::RB_COPY_CONTROL as usize]);
     let dest = CopyDestInfo::decode(regs[regs::RB_COPY_DEST_INFO as usize]);
@@ -43,18 +51,20 @@ pub fn decode(regs: &[u32]) -> Option<Resolve> {
     let y0 = px(ys.iter().cloned().fold(f32::MAX, f32::min));
     let x1 = px(xs.iter().cloned().fold(f32::MIN, f32::max));
     let y1 = px(ys.iter().cloned().fold(f32::MIN, f32::max));
-    let mut src_offset = (0, 0);
+    let mut window_offset = (0, 0);
     if regs::ScModeCntl::decode(regs[regs::PA_SU_SC_MODE_CNTL as usize]).window_offset_enable {
-        src_offset = regs::window_offset(regs[regs::PA_SC_WINDOW_OFFSET as usize]);
+        window_offset = regs::window_offset(regs[regs::PA_SC_WINDOW_OFFSET as usize]);
     }
+    let (ox, oy) = window_offset;
+    // Pixels moved above or left of the target's origin don't exist.
     Some(Resolve {
         control,
         dest,
         dest_base: regs[regs::RB_COPY_DEST_BASE as usize],
         dest_pitch,
         dest_height,
-        rect: (x0.max(0), y0.max(0), x1.max(0), y1.max(0)),
-        src_offset,
+        rect: ((x0 + ox).max(0), (y0 + oy).max(0), (x1 + ox).max(0), (y1 + oy).max(0)),
+        window_offset,
     })
 }
 
@@ -359,6 +369,51 @@ mod tests {
         let img = tiling::untile_32bpp(dest, 64, 32, 64, true, 2);
         // ARGB: red = x, green = y, blue = 1.0
         assert_eq!(img[5 * 64 + 7], 0xFF07_05FF);
+        crate::heap::physical().free(dest);
+        crate::heap::physical().free(verts);
+    }
+
+    /// Predicated tiling (the car shop's 1280x720 2X 7e3 target in three
+    /// bands): band 2 resolves screen rows 256..512 with window offset
+    /// (0, -256) to a destination base D3D moved to row 256 (height 464). The
+    /// band must land at rows 0..256 of that base, i.e. rows 256..512 of the
+    /// whole surface; it went to rows 256..464 of the base (rows 512..720),
+    /// and band 3 (rows 512..720, base at row 512, height 208) was clipped
+    /// away, leaving screen rows 256..512 black.
+    #[test]
+    fn window_offset_moves_the_destination_too() {
+        crate::memory::init().unwrap();
+        let mut regs = vec![0u32; 0x5003];
+        let verts = crate::heap::physical().alloc(64, 64);
+        let (pitch, rows) = (1280u32, 720u32);
+        let dest = crate::heap::physical().alloc(pitch * rows * 4, 0x1000);
+        crate::memory::zero(dest, (pitch * rows * 4) as usize);
+        regs[regs::SHADER_CONSTANT_FETCH_00_0 as usize] = physical(verts) | 3;
+        regs[regs::SHADER_CONSTANT_FETCH_00_0 as usize + 1] = 6 << 2 | 2;
+        regs[regs::PA_SU_VTX_CNTL as usize] = 4;
+        regs[regs::PA_SU_SC_MODE_CNTL as usize] = 1 << 16;
+        regs[regs::RB_COPY_CONTROL as usize] = 0x0010_0000;
+        regs[regs::RB_COPY_DEST_INFO as usize] = 0x0100_0302; // k_8_8_8_8, swap, 8-in-32
+        for (band, (top, bottom)) in [(0u32, 256u32), (256, 512), (512, 720)].into_iter().enumerate() {
+            let corners = [-0.5f32, top as f32 - 0.5, 1279.5, top as f32 - 0.5, 1279.5, bottom as f32 - 0.5];
+            for (i, v) in corners.iter().enumerate() {
+                tiling::gpu_store(verts + i as u32 * 4, 2, v.to_bits());
+            }
+            regs[regs::PA_SC_WINDOW_OFFSET as usize] = (top.wrapping_neg() & 0x7FFF) << 16;
+            regs[regs::RB_COPY_DEST_BASE as usize] = physical(dest) + top * pitch * 4;
+            regs[regs::RB_COPY_DEST_PITCH as usize] = (rows - top) << 16 | pitch;
+            let r = decode(&regs).unwrap();
+            assert_eq!(r.window_offset, (0, -(top as i32)));
+            assert_eq!(r.rect, (0, 0, 1280, (bottom - top) as i32));
+            // Source pixel (x, y) of the band's EDRAM rows; tag the band in blue.
+            let n = write_rect(&r, |x, y| [(x % 256) as f32 / 255.0, y as f32 / 255.0, band as f32 / 255.0, 1.0]);
+            assert_eq!(n, 1280 * (bottom - top));
+        }
+        let img = tiling::untile_32bpp(dest, pitch, rows, pitch, true, 2);
+        for y in [0u32, 255, 256, 300, 511, 512, 719] {
+            let (band, row) = (y / 256, y % 256);
+            assert_eq!(img[(y * pitch + 7) as usize], 0xFF07_0000 | row << 8 | band, "row {y}");
+        }
         crate::heap::physical().free(dest);
         crate::heap::physical().free(verts);
     }
