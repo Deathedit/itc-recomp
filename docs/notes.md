@@ -621,3 +621,7 @@ and small relative to the screen; the "Bloodhound" toast with its XDBF icon appe
   with scores up to 84, and no frame has the dark road (patch means 33-38).
 - Debug aids kept: `ITC_DUMP_FRAMES=dir:every:from-to` and `ITC_DUMP_RESOLVES=dir:frame-last` (frame
   ranges); the trace shows each texture's clamp modes and border colour.
+- Hardware check (2026-12-02, `build/play2/itc.log`, ITC_LOG_PAD=1): the user's wired 360 pad (045e:028e,
+  back:b6 start:b7) reports BACK and START fine; taps of 130–230 ms log "released before 500 ms", and the
+  0.5 s holds at 35.8 s and 36.9 s opened and closed the panel. So the combo works on the hardware; the
+  earlier "doesn't open" was short presses. The 0.5 s hold is kept (user OK'd).
