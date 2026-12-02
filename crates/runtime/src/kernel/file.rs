@@ -317,12 +317,15 @@ fn transfer(f: &FileObj, write: bool, buf: u32, len: u32, offset_ptr: u32) -> (u
     if file.seek(SeekFrom::Start(off)).is_err() {
         return (status::INVALID_PARAMETER, 0);
     }
-    let data = unsafe { memory::slice_mut(buf, len as usize) };
     let r = if write {
-        file.write_all(data).map(|_| len as usize)
+        file.write_all(unsafe { memory::slice(buf, len as usize) }).map(|_| len as usize)
     } else {
+        // Through a host buffer: the destination may be a page the texture
+        // write tracking closed (`gpu::watch`), which a read() syscall can't
+        // write (EFAULT); the copy faults and opens it like any store.
+        let mut data = vec![0u8; len as usize];
         let mut done = 0;
-        loop {
+        let r = loop {
             match file.read(&mut data[done..]) {
                 Ok(0) => break Ok(done),
                 Ok(n) => {
@@ -334,7 +337,9 @@ fn transfer(f: &FileObj, write: bool, buf: u32, len: u32, offset_ptr: u32) -> (u
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => break Err(e),
             }
-        }
+        };
+        memory::write_bytes(buf, &data[..done]);
+        r
     };
     match r {
         Ok(n) => {

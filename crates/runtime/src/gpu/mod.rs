@@ -11,6 +11,7 @@ pub mod texture;
 pub mod tiling;
 pub mod vd;
 pub mod vk;
+pub mod watch;
 pub mod window;
 
 use crate::kernel::thread;

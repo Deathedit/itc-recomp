@@ -157,6 +157,13 @@ pub struct Cp {
     pub wait_limit: Option<Duration>,
     /// Fence writes recorded into the GPU's command stream.
     pub gpu_fences: u64,
+    /// Per-frame CP timing: the running ring segment's start, busy time
+    /// (executing packets) and time spent in WAIT_REG_MEM this frame.
+    seg_start: Option<Instant>,
+    busy: Duration,
+    waited: Duration,
+    /// The last frame's busy time (ms).
+    pub last_busy_ms: f64,
 }
 
 impl Default for Cp {
@@ -222,6 +229,10 @@ impl Cp {
             unknown_logged: [false; 128],
             wait_limit: None,
             gpu_fences: 0,
+            seg_start: None,
+            busy: Duration::ZERO,
+            waited: Duration::ZERO,
+            last_busy_ms: 0.0,
         }
     }
 
@@ -298,7 +309,11 @@ impl Cp {
     /// Executes the ring from `read` to `write` (dwords); returns `write`.
     pub fn execute_ring(&mut self, host: &mut dyn Host, ring: u32, dwords: u32, read: u32, write: u32) -> u32 {
         let mut r = Reader { base: physical_to_guest(physical(ring)), size: dwords, pos: read, end: write };
+        self.seg_start = Some(Instant::now());
         self.execute_buffer(host, &mut r);
+        if let Some(s) = self.seg_start.take() {
+            self.busy += s.elapsed();
+        }
         write
     }
 
@@ -414,6 +429,7 @@ impl Cp {
                         std::thread::sleep(Duration::from_micros(100));
                     }
                 }
+                self.waited += start.elapsed();
             }
             op::REG_RMW => {
                 let (info, and, or) = (r.read(), r.read(), r.read());
@@ -766,12 +782,22 @@ impl Cp {
             tracing::warn!("[gpu] front buffer format {format} (expected k_8_8_8_8): shown as 32 bpp");
         }
         let argb = tiling::untile_32bpp(physical_to_guest(physical(base)), w, h, pitch, tiled, endian);
+        let now = Instant::now();
+        if let Some(s) = self.seg_start.replace(now) {
+            self.busy += now - s;
+        }
+        let busy = self.busy.saturating_sub(self.waited);
+        self.last_busy_ms = busy.as_secs_f64() * 1000.0;
         tracing::debug!(
-            "[gpu] frame {}: {w}x{h} at {base:08X}, draws skipped: {}, predicated packets skipped: {}",
+            "[gpu] frame {}: {w}x{h} at {base:08X}, draws skipped: {}, predicated packets skipped: {}; cp ms: busy {:.1} wait_reg_mem {:.1}",
             self.frames,
             self.draws_this_frame,
-            self.predicated_skips
+            self.predicated_skips,
+            busy.as_secs_f64() * 1000.0,
+            self.waited.as_secs_f64() * 1000.0
         );
+        self.busy = Duration::ZERO;
+        self.waited = Duration::ZERO;
         self.draws_this_frame = 0;
         self.predicated_skips = 0;
         host.swap(Frame { width: w, height: h, argb });

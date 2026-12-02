@@ -25,6 +25,7 @@ use super::regs::{self, BlendControl, ColorControl, ColorInfo, DepthControl, Dep
 use super::resolve;
 use super::shader::{ShaderState, TranslationCache};
 use super::texture::{self, HostFormat, TextureFetch};
+use super::watch;
 use anyhow::{Context, Result, anyhow};
 use ash::vk;
 use device::Gpu;
@@ -141,6 +142,13 @@ struct Texture {
     hash: Option<u64>,
     checked_frame: u64,
     checked_gen: u64,
+    /// `watch` generation of the last check with its pages closed (0: not
+    /// watched, checked every frame): clean while nothing wrote them since.
+    watch_gen: u32,
+    /// Checks in a row that found CPU writes; at 3 the texture is hashed
+    /// every frame (no page protection) until frame `hash_until`.
+    cpu_streak: u8,
+    hash_until: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -260,6 +268,16 @@ struct Stats {
     textures_hashed: u64,
     /// Textures untiled on the GPU from resolve output.
     textures_gpu: u64,
+    /// Textures found unwritten since their last check (`watch`).
+    textures_clean: u64,
+    ns_protect: u64,
+    /// Nanoseconds of us_draw in: EDRAM overlap syncs, index conversion,
+    /// constant blocks, set 1, command recording.
+    ns_sync: u64,
+    ns_index: u64,
+    ns_consts: u64,
+    ns_set1: u64,
+    ns_record: u64,
 }
 
 /// A circular allocator in a persistently mapped host-visible buffer: the
@@ -457,6 +475,8 @@ pub struct Renderer {
     overlaps_converted: u64,
     /// Overlay hook: GPU busy time for the stats panel (timestamps per batch).
     overlay_timer: Option<crate::overlay::vk::GpuTimer>,
+    /// `watch::FAULTS` at the last frame line.
+    faults_seen: u64,
 }
 
 // The raw pointers are mappings owned by the renderer, used on its thread only.
@@ -964,6 +984,7 @@ impl Renderer {
                 transfer,
                 overlaps_converted: 0,
                 overlay_timer: crate::overlay::vk::GpuTimer::new(&gpu.instance, gpu._physical, gpu.family, &gpu.device),
+                faults_seen: 0,
                 gpu,
             })
         }
@@ -1128,6 +1149,7 @@ impl Renderer {
             self.barrier();
         }
         let offset = (physical & 0x1FFF_FFFC) as u64;
+        watch::mark_written(offset as u32, offset as u32 + bytes.len() as u32);
         for (i, chunk) in bytes.chunks(65536).enumerate() {
             unsafe { self.gpu.device.cmd_update_buffer(self.cmd, self.physical, offset + i as u64 * 65536, chunk) };
         }
@@ -1627,23 +1649,61 @@ impl Renderer {
         let ranges = layout.ranges();
         let frame = self.frame;
         let overlaps = |s: u32, e: u32| ranges.iter().any(|&(a, b)| s < b && a < e);
-        let needs_check = match self.textures.get(&key) {
+        let watching = watch::enabled();
+        let needs_check = match self.textures.get_mut(&key) {
             None => true,
-            Some(tex) => tex.checked_frame != frame || self.resolved.iter().any(|&(s, e, g)| g > tex.checked_gen && overlaps(s, e)),
+            Some(tex) => {
+                if self.resolved.iter().any(|&(s, e, g)| g > tex.checked_gen && overlaps(s, e)) {
+                    true
+                } else if tex.checked_frame == frame {
+                    false
+                } else if tex.watch_gen != 0 && !ranges.iter().any(|&(a, b)| watch::written_since(a, b, tex.watch_gen)) {
+                    // Nothing wrote its pages since the last check.
+                    tex.checked_frame = frame;
+                    tex.checked_gen = self.resolve_gen;
+                    self.frame_stats.textures_clean += 1;
+                    false
+                } else {
+                    true
+                }
+            }
         };
         if needs_check {
             let covered = ranges.iter().all(|&(a, b)| self.shadow_valid.iter().any(|&(s, e)| s <= a && b <= e));
             let any_resolved = self.resolved.iter().any(|&(s, e, _)| overlaps(s, e));
+            // Pages closed before the bytes are read: a write from now on is seen.
+            let watch_texture = |r: &mut Renderer| -> u32 {
+                let hashed = r.textures.get(&key).is_some_and(|t| t.hash_until > frame);
+                if !watching || hashed {
+                    return 0;
+                }
+                let tp = std::time::Instant::now();
+                let g = watch::snapshot();
+                for &(a, b) in &ranges {
+                    watch::protect(a, b);
+                }
+                r.frame_stats.ns_protect += tp.elapsed().as_nanos() as u64;
+                g
+            };
             if any_resolved && covered && self.gpu_untile_ok(&layout) {
                 self.ensure_texture(key, &t, &layout, signed)?;
+                let g = watch_texture(self);
                 self.untile_on_gpu(key, &t, &layout)?;
                 if let Some(tex) = self.textures.get_mut(&key) {
                     tex.hash = None;
+                    tex.watch_gen = g;
                 }
             } else {
                 for &(a, b) in &ranges {
                     self.wait_resolves(a, b)?;
                 }
+                // CPU writes since the last watched check (a GPU untile's
+                // content is stale then: don't adopt the bytes as its hash).
+                let cpu_dirty = self
+                    .textures
+                    .get(&key)
+                    .is_some_and(|tex| tex.watch_gen != 0 && ranges.iter().any(|&(a, b)| watch::cpu_written_since(a, b, tex.watch_gen)));
+                let g = watch_texture(self);
                 self.frame_stats.textures_hashed += 1;
                 // Hash the guest bytes in place (unswapped): converts only on a change.
                 let th = std::time::Instant::now();
@@ -1653,10 +1713,21 @@ impl Renderer {
                     hash = hash.rotate_left(17) ^ texture::hash_bytes(bytes);
                 }
                 self.frame_stats.us_hash += th.elapsed().as_micros() as u64;
+                if let Some(tex) = self.textures.get_mut(&key) {
+                    tex.watch_gen = g;
+                    // Written by the CPU at every check: hash it every frame
+                    // for a while instead of faulting on its pages.
+                    tex.cpu_streak = if cpu_dirty { tex.cpu_streak.saturating_add(1) } else { 0 };
+                    if tex.cpu_streak >= 3 {
+                        tex.cpu_streak = 0;
+                        tex.hash_until = frame + 300;
+                        tex.watch_gen = 0;
+                    }
+                }
                 match self.textures.get_mut(&key) {
                     Some(tex) if tex.hash == Some(hash) => {}
                     // Loaded on the GPU from what these bytes now hold.
-                    Some(tex) if tex.hash.is_none() => tex.hash = Some(hash),
+                    Some(tex) if tex.hash.is_none() && !cpu_dirty => tex.hash = Some(hash),
                     _ => {
                         let tu = std::time::Instant::now();
                         let (data, subs) = texture::convert(&t, &layout);
@@ -1762,7 +1833,21 @@ impl Renderer {
         };
         self.textures.insert(
             key,
-            Texture { image, memory, views: HashMap::new(), host, view_type, levels, layers, hash: None, checked_frame: 0, checked_gen: 0 },
+            Texture {
+                image,
+                memory,
+                views: HashMap::new(),
+                host,
+                view_type,
+                levels,
+                layers,
+                hash: None,
+                checked_frame: 0,
+                checked_gen: 0,
+                watch_gen: 0,
+                cpu_streak: 0,
+                hash_until: 0,
+            },
         );
         Ok(())
     }
@@ -2063,6 +2148,7 @@ impl Renderer {
         }
 
         // Indices.
+        let ti = std::time::Instant::now();
         let raw = draw::read_indices(packet);
         let indices = draw::prepare_indices(&raw, regs[regs::VGT_INDX_OFFSET as usize], draw::reset_index(regs));
         let Some((mut topology, mut indices)) = draw::expand(packet.initiator.prim_type, &indices) else {
@@ -2080,6 +2166,7 @@ impl Renderer {
             self.frame_stats.skipped_other += 1;
             return Ok(false);
         }
+        self.frame_stats.ns_index += ti.elapsed().as_nanos() as u64;
 
         self.begin()?;
 
@@ -2141,6 +2228,7 @@ impl Renderer {
         // transform) is one size for every pass, not the attachment's: a
         // depth-only pass sized by its depth target and the colour pass that
         // tests EQUAL/GEQUAL against it then rasterise bit-identical depths.
+        let tc = std::time::Instant::now();
         let (vw, vh) = self.viewport_size(tw, th);
         let (ndc_scale, ndc_offset) = regs::ndc_transform(regs, vw, vh);
         let cc = ColorControl::decode(regs[regs::RB_COLORCONTROL as usize]);
@@ -2196,7 +2284,10 @@ impl Renderer {
         }
         self.begin()?;
         // Set 1 after the last possible submit (its pool belongs to the batch).
+        let t1 = std::time::Instant::now();
         let set1 = self.set1(&tex_bindings)?;
+        let t1_end = std::time::Instant::now();
+        self.frame_stats.ns_set1 += (t1_end - t1).as_nanos() as u64;
         let mut offsets = [0u32; 4];
         for (i, b) in blocks.into_iter().enumerate() {
             // The same constants as the previous draw in this batch: reuse them.
@@ -2211,6 +2302,7 @@ impl Renderer {
         }
         let index_offset = self.ring.alloc(index_bytes.len() as u64, 4).unwrap();
         self.ring.write(index_offset, &index_bytes);
+        self.frame_stats.ns_consts += ((t1 - tc) + t1_end.elapsed()).as_nanos() as u64;
 
         // Record.
         let sc = ScModeCntl::decode(regs[regs::PA_SU_SC_MODE_CNTL as usize]);
@@ -2256,6 +2348,7 @@ impl Renderer {
         }
         self.tracked_rows = self.tracked_rows.max(y1 as u32);
         self.begin_pass(pass)?;
+        let tr = std::time::Instant::now();
         let (sref, smask, swmask) = regs::stencil_ref_mask(regs[regs::RB_STENCILREFMASK as usize]);
         let (bref, bmask, bwmask) = regs::stencil_ref_mask(regs[regs::RB_STENCILREFMASK_BF as usize]);
         let cull = if topology == Topology::RectList || sprites || sc.poly_mode != 0 {
@@ -2307,6 +2400,7 @@ impl Renderer {
             d.cmd_set_depth_bias(self.cmd, bias_offset * 16_777_216.0, 0.0, bias_scale / 16.0);
             d.cmd_draw_indexed(self.cmd, indices.len() as u32, 1, 0, 0, 0);
         }
+        self.frame_stats.ns_record += tr.elapsed().as_nanos() as u64;
         if self.tracing() {
             let uses: Vec<xenos::TextureUse> =
                 ps_info.as_ref().map(|(v, p)| v.info.textures.iter().chain(p.info.textures.iter()).copied().collect()).unwrap_or_default();
@@ -2470,6 +2564,7 @@ impl Renderer {
             self.pending.push((start, end, self.submitted + 1));
             self.resolve_gen += 1;
             self.resolved.push((start, end, self.resolve_gen));
+            watch::mark_written(start, end);
         } else if copy && !depth && samples > 1 {
             // vkCmdCopyImageToBuffer can't read a multisampled image (the
             // compute path takes every format the readback would, except
@@ -2504,6 +2599,7 @@ impl Renderer {
             let (_, end, _) = resolve::dest_span(start, r.dest_pitch.max(1), height.max(1), !r.dest.linear, bpp, (x0 as u32, y0 as u32, w, h));
             self.resolve_gen += 1;
             self.resolved.push((start, end, self.resolve_gen));
+            watch::mark_written(start, end);
             self.barrier();
         }
         if self.tracing() {
@@ -2648,7 +2744,7 @@ impl Backend for Renderer {
         // Overlay hook: the stats panel's draw counters, VRAM, Vulkan version.
         crate::overlay::vk::renderer_frame(&self.gpu.instance, self.gpu._physical, s.drawn, s.resolves, self.pipelines.len(), self.textures.len());
         let line = format!(
-            "frame {frame}: {} drawn, {} skipped (shader {}, other {}), {} no-op, {} resolves, {} pipelines, {} textures uploaded ({} on the GPU, {} hashed); {} submits, {} GPU fences, {} waits ({} for textures); ms: draws {:.1} (textures {:.1}: hash {:.1}, untile {:.1}) resolves {:.1} submits {:.1} waits {:.1}",
+            "frame {frame}: {} drawn, {} skipped (shader {}, other {}), {} no-op, {} resolves, {} pipelines, {} textures uploaded ({} on the GPU, {} hashed); {} submits, {} GPU fences, {} waits ({} for textures); ms: draws {:.1} (textures {:.1}: hash {:.1}, untile {:.1}) resolves {:.1} submits {:.1} waits {:.1}; of draws: sync {:.1} idx {:.1} consts {:.1} set1 {:.1} record {:.1}; watch: {} clean, protect {:.2} ms, faults {}",
             s.drawn,
             s.skipped_shader + s.skipped_other,
             s.skipped_shader,
@@ -2670,7 +2766,16 @@ impl Backend for Renderer {
             s.us_resolve as f64 / 1000.0,
             s.us_submit as f64 / 1000.0,
             s.us_wait as f64 / 1000.0,
+            s.ns_sync as f64 / 1e6,
+            s.ns_index as f64 / 1e6,
+            s.ns_consts as f64 / 1e6,
+            s.ns_set1 as f64 / 1e6,
+            s.ns_record as f64 / 1e6,
+            s.textures_clean,
+            s.ns_protect as f64 / 1e6,
+            watch::FAULTS.load(std::sync::atomic::Ordering::Relaxed) - self.faults_seen,
         );
+        self.faults_seen = watch::FAULTS.load(std::sync::atomic::Ordering::Relaxed);
         if frame <= 5 || frame % 150 == 0 {
             tracing::info!("[vk] {line}");
         } else {
@@ -2820,7 +2925,10 @@ impl Drop for Renderer {
 }
 
 pub fn create() -> Result<Box<Renderer>> {
-    Renderer::new().map(Box::new).context("creating the Vulkan renderer")
+    let r = Renderer::new().map(Box::new).context("creating the Vulkan renderer")?;
+    // Texture checks only re-read textures whose pages were written.
+    watch::install();
+    Ok(r)
 }
 
 #[cfg(test)]
