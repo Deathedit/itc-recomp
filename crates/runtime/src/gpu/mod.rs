@@ -59,21 +59,30 @@ pub fn present(frame: Frame) {
     *LATEST.lock().unwrap() = Some((n, frame));
 }
 
-/// `ITC_DUMP_FRAMES=dir[:every]`: writes every Nth presented frame (default
-/// 30) as `dir/frame_NNNNN.ppm`, for checking output without a desktop capture.
+/// `ITC_DUMP_FRAMES=dir[:every[:from-to]]`: writes every Nth presented frame
+/// (default 30; only frames from..=to if given) as `dir/frame_NNNNN.ppm`, for
+/// checking output without a desktop capture.
 fn dump_frame(n: u64, frame: &Frame) {
-    static CFG: std::sync::OnceLock<Option<(std::path::PathBuf, u64)>> = std::sync::OnceLock::new();
+    type Cfg = (std::path::PathBuf, u64, std::ops::RangeInclusive<u64>);
+    static CFG: std::sync::OnceLock<Option<Cfg>> = std::sync::OnceLock::new();
     let cfg = CFG.get_or_init(|| {
-        let v = std::env::var("ITC_DUMP_FRAMES").ok()?;
+        let mut v = std::env::var("ITC_DUMP_FRAMES").ok()?;
+        let mut range = 0..=u64::MAX;
+        if let Some((d, r)) = v.rsplit_once(':') {
+            if let Some((a, b)) = r.split_once('-').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))) {
+                range = a..=b;
+                v = d.to_string();
+            }
+        }
         let (dir, every) = match v.rsplit_once(':') {
             Some((d, e)) if e.parse::<u64>().is_ok() => (d.to_string(), e.parse().unwrap()),
             _ => (v, 30),
         };
         std::fs::create_dir_all(&dir).ok()?;
-        Some((dir.into(), every.max(1)))
+        Some((dir.into(), every.max(1), range))
     });
-    let Some((dir, every)) = cfg else { return };
-    if n % every != 0 {
+    let Some((dir, every, range)) = cfg else { return };
+    if n % every != 0 || !range.contains(&n) {
         return;
     }
     // Overlay hook: the dump carries the overlay when something shows.

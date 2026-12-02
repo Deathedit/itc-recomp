@@ -10,22 +10,30 @@ use std::io::Write;
 pub struct DumpConfig {
     pub dir: std::path::PathBuf,
     pub frame: u64,
+    /// `dir:frame-last` traces a range of frames.
+    pub last: u64,
 }
 
 pub fn config() -> Option<DumpConfig> {
     let v = std::env::var("ITC_DUMP_RESOLVES").ok()?;
-    let (dir, frame) = match v.rsplit_once(':') {
-        Some((d, f)) if f.parse::<u64>().is_ok() => (d.to_string(), f.parse().unwrap()),
-        _ => (v, 1800),
+    let range = |f: &str| -> Option<(u64, u64)> {
+        match f.split_once('-') {
+            Some((a, b)) => Some((a.parse().ok()?, b.parse().ok()?)),
+            None => f.parse().ok().map(|a| (a, a)),
+        }
+    };
+    let (dir, (frame, last)) = match v.rsplit_once(':') {
+        Some((d, f)) if range(f).is_some() => (d.to_string(), range(f).unwrap()),
+        _ => (v, (1800, 1800)),
     };
     std::fs::create_dir_all(&dir).ok()?;
-    Some(DumpConfig { dir: dir.into(), frame })
+    Some(DumpConfig { dir: dir.into(), frame, last })
 }
 
 impl Renderer {
-    /// Whether this frame is the one being traced.
+    /// Whether this frame is (one of) the ones being traced.
     pub(super) fn tracing(&self) -> bool {
-        self.dump.as_ref().is_some_and(|d| d.frame == self.frame + 1)
+        self.dump.as_ref().is_some_and(|d| (d.frame..=d.last).contains(&(self.frame + 1)))
     }
 
     pub(super) fn trace_draw(&mut self, regs: &[u32], shaders: &ShaderState, pass: &PassKey, uses: &[xenos::TextureUse], prim: u32, count: usize) {
@@ -61,8 +69,20 @@ impl Renderer {
             let exp_adjust = ((d[3] >> 13) & 0x3F) as i32;
             let exp_adjust = (exp_adjust << 26) >> 26;
             line += &format!(
-                " | t{} fmt {} {}x{} @{:08x} signs {:02x} exp {} swz {:03x} filt {}/{}/{}",
-                u.slot, t.format, t.width, t.height, t.base, t.signs, exp_adjust, t.swizzle, t.mag_filter, t.min_filter, t.mip_filter
+                " | t{} fmt {} {}x{} @{:08x} signs {:02x} exp {} swz {:03x} filt {}/{}/{} clamp {:?} border {}",
+                u.slot,
+                t.format,
+                t.width,
+                t.height,
+                t.base,
+                t.signs,
+                exp_adjust,
+                t.swizzle,
+                t.mag_filter,
+                t.min_filter,
+                t.mip_filter,
+                t.clamp,
+                t.border_color
             );
         }
         let c = |i: u32| [0, 1, 2, 3].map(|j| f32::from_bits(regs[(0x4400 + i * 4 + j) as usize]));

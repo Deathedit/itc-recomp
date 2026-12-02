@@ -1839,6 +1839,19 @@ impl Renderer {
         }
     }
 
+    /// The viewport for a target of `tw` x `th`: 8192 square (a power of two,
+    /// so pixels to NDC and back is exact up to the offset) when the device
+    /// allows it, else the target size.
+    fn viewport_size(&self, tw: u32, th: u32) -> (u32, u32) {
+        const V: u32 = 8192;
+        let l = &self.gpu.limits;
+        if l.max_viewport_dimensions[0] >= V && l.max_viewport_dimensions[1] >= V && l.viewport_bounds_range[1] >= V as f32 && tw <= V && th <= V {
+            (V, V)
+        } else {
+            (tw, th)
+        }
+    }
+
     fn try_draw(&mut self, regs: &[u32], shaders: &ShaderState, packet: &draw::DrawPacket) -> Result<bool> {
         let mode = regs[regs::RB_MODECONTROL as usize] & 7;
         let color_mask = regs[regs::RB_COLOR_MASK as usize];
@@ -2018,8 +2031,12 @@ impl Renderer {
         let pkey = PipelineKey { vs: vs_id, ps: ps_id, topology, colors, masks, blend, depth: depth_format, samples };
         let pipeline = self.pipeline(pkey, vs_mod, ps_mod)?;
 
-        // Uniforms and indices into the ring.
-        let (ndc_scale, ndc_offset) = regs::ndc_transform(regs, tw, th);
+        // Uniforms and indices into the ring. The viewport (and the NDC
+        // transform) is one size for every pass, not the attachment's: a
+        // depth-only pass sized by its depth target and the colour pass that
+        // tests EQUAL/GEQUAL against it then rasterise bit-identical depths.
+        let (vw, vh) = self.viewport_size(tw, th);
+        let (ndc_scale, ndc_offset) = regs::ndc_transform(regs, vw, vh);
         let cc = ColorControl::decode(regs[regs::RB_COLORCONTROL as usize]);
         let (point_xy, point_minmax) = draw::point_sizes(regs);
         let mut sys = xenos::SystemConstants {
@@ -2029,7 +2046,7 @@ impl Renderer {
             alpha_func: if cc.alpha_test { cc.alpha_func } else { 7 },
             alpha_ref: regs::f(regs, regs::RB_ALPHA_REF),
             point_size: ((regs[regs::PA_SU_POINT_SIZE as usize] & 0xFFFF) as f32 / 8.0).max(1.0),
-            target_size: [tw as f32, th as f32],
+            target_size: [vw as f32, vh as f32],
             _pad: [0.0; 2],
             color_exp_scale: exp_scale,
             color_clamp: clamps,
@@ -2040,7 +2057,7 @@ impl Renderer {
             if textured_test {
                 // The unit quad over the window scissor; single-channel textures grey.
                 let (_, _, sw, sh, _) = regs::scissor(regs[regs::PA_SC_WINDOW_SCISSOR_TL as usize], regs[regs::PA_SC_WINDOW_SCISSOR_BR as usize]);
-                sys.ndc_scale = [2.0 * sw as f32 / tw as f32, 2.0 * sh as f32 / th as f32, 1.0, 1.0];
+                sys.ndc_scale = [2.0 * sw as f32 / vw as f32, 2.0 * sh as f32 / vh as f32, 1.0, 1.0];
                 sys.ndc_offset = [-1.0, -1.0, 0.0, 0.0];
                 let t = TextureFetch::decode(&regs[regs::SHADER_CONSTANT_FETCH_00_0 as usize..][..6]);
                 let single = texture::format_info(t.format).is_some_and(|i| matches!(i.host, HostFormat::R8 | HostFormat::R16 | HostFormat::R16f | HostFormat::R32f));
@@ -2157,7 +2174,7 @@ impl Renderer {
             d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
             d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[self.set0, set1], &offsets);
             d.cmd_bind_index_buffer(self.cmd, self.ring.buffer, index_offset, vk::IndexType::UINT32);
-            d.cmd_set_viewport(self.cmd, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: tw as f32, height: th as f32, min_depth: 0.0, max_depth: 1.0 }]);
+            d.cmd_set_viewport(self.cmd, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: vw as f32, height: vh as f32, min_depth: 0.0, max_depth: 1.0 }]);
             d.cmd_set_scissor(
                 self.cmd,
                 0,
