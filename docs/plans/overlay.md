@@ -68,7 +68,7 @@ small marked hooks elsewhere (`// overlay hook`).
 | Resolution scale | SOON (stored) |
 | VSync | the window's present mode: FIFO, or mailbox / immediate when off (swapchain recreated) |
 | Frame limit | SOON (the game paces itself at 30) |
-| MSAA | SOON (no runtime switch yet; the renderer stream owns MSAA) |
+| MSAA | SOON: the renderer (round 4) follows the game's own EDRAM sample counts, `ITC_MSAA=0` at startup forces 1x; no runtime switch yet |
 | UI scale | `uiScale` |
 | Show stats | Off / Compact / Full |
 | Stats corner | the stats anchor |

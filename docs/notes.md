@@ -514,3 +514,30 @@ shows the saved 1,500,000 CP / Wed / 2 days, frame 2700 is the red RX-8 on the C
 82 runtime + 26 xenos tests pass (3 runs). 75 s attract race: 29.9–30.0 frames/s with real 2X/4X MSAA and
 cross-format EDRAM transfers on; a full-resolution crop of frame 1800 shows smooth car outlines, lane lines,
 sign borders and walls, with no artefacts from the transfers.
+
+## Overlay (crates/runtime/src/overlay, 2026-12-02)
+Design → code map, settings wiring and stats sources: `docs/plans/overlay.md`.
+- F1 toggles the panel (Settings / Achievements); Back+Start held 0.5 s on a pad. While it's open the game
+  gets neutral pads (`overlay::filter_pad`) and the keys go to the panel. Stats: Settings › Show stats
+  (Off / Compact / Full). Settings persist to `<user>/settings.toml`.
+- Achievements: XDBF resource `555307EE` in default.xex: **27 achievements, 1000 G** (ids 2-28; id 2
+  "Bloodhound", defeat the rival). String tables are namespace 3 (not 5 as some docs say); names end in
+  `\n` (trimmed). Unlocks: XAPILIB XUserWriteAchievements = `XMsgStartIORequest(0xFB, 0xB0025,
+  {count, ptr})`, entries `{user u32, id u32}` (no XamUserWriteAchievements import). Stored per profile in
+  `<user>/achievements/<XUID>.toml`. The committed `save_after_first_race.txt` flow (wins the first
+  battle, saves) sends no 0xB0025: the first battle unlocks nothing; only 0xB0006 / 0x7001A appear.
+  `ITC_UNLOCK_ACHIEVEMENT=2,5@900` unlocks for testing (toast + list + file).
+- Rendering: the window blits the game frame, then one render pass draws the overlay's quads (one atlas,
+  premultiplied, WGSL → naga; naga 30 spells push constants `var<immediate>`). Frame dumps use the CPU
+  raster of the same list; `ITC_OVERLAY=stats[:compact|full],panel[=settings|achievements],toast` forces
+  elements on, `ITC_OVERLAY_SIZE=WxH` letterboxes dumps to check layouts, `ITC_DUMP_WINDOW=dir[:N]` copies
+  the presented swapchain image, `ITC_WINDOW_SIZE=WxH` sets the window.
+- Cost (release, RTX 5080, 1920x1080 window, logged every 10 s as `[overlay] build + record`): stats
+  only 33-37 us/frame, compact stats + Settings 56-59 us, full stats + Achievements + toast 90 us (380 us
+  before caching kerning and word wrap per thread). Hidden: nothing built or recorded. The attract race
+  stays at 30 fps with the overlay hidden and shown (headless and windowed); `ITC_VK_VALIDATION=1`
+  (now also on the window's instance) reports nothing for the overlay pass.
+- Checked dumps: title screen with stats + Achievements + two animated toasts (1280x720); attract race at
+  3440x1440 (full stats, Settings, toast; panels over the pillarbox), 1920x1080 (Achievements with real
+  icons for unlocked ids), 1280x800 (compact stats, Settings at s = 1); the windowed swapchain copy at
+  1697x1372; the quest race of the save flow with compact stats and a toast.
