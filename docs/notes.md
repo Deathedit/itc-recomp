@@ -541,3 +541,9 @@ Design → code map, settings wiring and stats sources: `docs/plans/overlay.md`.
   3440x1440 (full stats, Settings, toast; panels over the pillarbox), 1920x1080 (Achievements with real
   icons for unlocked ids), 1280x800 (compact stats, Settings at s = 1); the windowed swapchain copy at
   1697x1372; the quest race of the save flow with compact stats and a toast.
+
+## Check on main after the overlay merge (2026-12-02)
+96 runtime + 26 xenos tests pass (2 runs). 75 s attract race with
+`ITC_OVERLAY=stats:full,panel=achievements,toast ITC_OVERLAY_SIZE=3440x1440 ITC_UNLOCK_ACHIEVEMENT=2@1500`:
+30.0 frames/s; the stats panel sits top-left and the achievements panel right, both over the 21:9 side bars
+and small relative to the screen; the "Bloodhound" toast with its XDBF icon appears bottom centre at frame 1800.
