@@ -88,3 +88,56 @@ rule = "mul"
 [[insn]]
 addr = 0x8211D4F4
 rule = "div"
+
+# ---- screen fades (all menus, scene changes) ----
+
+# sub_8209D038(frames r3, colour r4.., layer r7): fade in over r3 frames
+# (826A50DC/E0 count down, alpha 826A50D4 = 255 x left / total in
+# sub_8209D130). 79 callers; r3 rescaled after the function's first plain
+# instruction.
+[[insn]]
+addr = 0x8209D040
+rule = "mul"
+reg = 3
+
+# sub_8209D0C8(frames r3, ...): fade out over r3 frames (826A50E4/E8).
+[[insn]]
+addr = 0x8209D0D0
+rule = "mul"
+reg = 3
+
+# ---- title ----
+
+# sub_822221A0 (title screen update): idle frames (82814E34 -> +0x24),
+# `cmpwi r10,0x258`: 600 frames (20 s) without input start the attract race.
+[[insn]]
+addr = 0x82222330
+rule = "mul"
+
+# ---- car physics step above 60 ----
+# At 60 one 1/60 s step per frame (820C3060 above) is the 30 fps physics step
+# for step. At 120/240 a frame is shorter than a step, so the step itself
+# shrinks to the frame (rule step: x / (k/2); step_mul: x * (k/2)); the 10
+# substeps (car+0x940) stay, so a substep is a tenth of the step.
+
+# 820B10DC (car init, sub_820B0EE8): car+0x930 = 1/60 (820029E8), the step dt.
+[[insn]]
+addr = 0x820B10DC
+rule = "step"
+
+# 820B1104: car+0x934 and car+0x938 = 60.0 (82002978), 1 / step dt.
+[[insn]]
+addr = 0x820B1104
+rule = "step_mul"
+
+# 820B112C: car+0x93C = 1/600 (820029E4), the substep dt.
+[[insn]]
+addr = 0x820B112C
+rule = "step"
+
+# 82601838 (.data 1/60): the step dt passed per step to the car's input
+# step 820BFD30 (820BFD60), the step 820B62E8 (820C011C) and 820C3098; read
+# nowhere else.
+[[data]]
+addr = 0x82601838
+rule = "step"

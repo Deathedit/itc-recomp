@@ -18,6 +18,8 @@
 //! - `pow`: x^(1/k) (per-frame multipliers: decay, friction);
 //! - `lerp`: 1 - (1 - x)^(1/k) (per-frame blend factors);
 //! - `interval`: the presentation interval, 1 above 30;
+//! - `step` / `step_mul`: the car physics step (1/60 s) and its rate, x / (k/2)
+//!   and x * (k/2) above 60 (at 60 one step per frame already fits);
 //! - integers round to nearest (and a non-zero count stays at least 1).
 //!
 //! The rate is chosen once at startup (`ITC_FRAMERATE` or the overlay's
@@ -39,6 +41,33 @@ pub const RATES: [u32; 4] = [30, 60, 120, 240];
 static RATE: AtomicU32 = AtomicU32::new(BASE);
 /// Game frames seen by the frame tick (only counted while a debug tool needs it).
 static GAME_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The scripts' clock above 30, in 1/rate s: one per game frame, but
+/// during a movie (scene 3, which plays at its own 30 frames/s on wall time)
+/// the vblanks that went by. See `script_frame`.
+static SCRIPT_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SCRIPT_VBLANK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The scene the game is in (826032DC): 3 = a movie.
+const SCENE: u32 = 0x8260_32DC;
+
+/// The frame `--autopress` and `--record`/`--replay` see, counted at 30
+/// frames/s whatever the rate so one script fits every rate: at 30 the
+/// presented frames; above, game frames x 30 / rate, with movies counted in
+/// wall time (they run at 30 frames/s at any rate).
+pub fn script_frame() -> u64 {
+    let r = rate();
+    if r == BASE {
+        return crate::gpu::frames();
+    }
+    SCRIPT_CLOCK.load(Ordering::Relaxed) * BASE as u64 / r as u64
+}
+
+fn tick_script_clock() {
+    let vb = crate::gpu::VBLANKS.load(Ordering::Relaxed);
+    let last = SCRIPT_VBLANK.swap(vb, Ordering::Relaxed);
+    let movie = unsafe { crate::memory::ld32(SCENE) } == 3;
+    let step = if movie && last != 0 { vb.saturating_sub(last).clamp(1, 8) } else { 1 };
+    SCRIPT_CLOCK.fetch_add(step, Ordering::Relaxed);
+}
 static SITES: OnceLock<HashMap<u32, Site>> = OnceLock::new();
 
 #[derive(Deserialize, Default)]
@@ -56,6 +85,14 @@ struct InsnEntry {
     /// Rates at which the site is left alone (e.g. a fix only needed at 60).
     #[serde(default)]
     min_rate: Option<u32>,
+    /// Rescale this integer register instead of what the instruction set
+    /// (a function argument, with the hook on the function's first plain
+    /// instruction).
+    #[serde(default)]
+    reg: Option<u8>,
+    /// The same for a floating-point register (single precision).
+    #[serde(default)]
+    freg: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -88,6 +125,11 @@ pub enum Rule {
     Pow,
     Lerp,
     Interval,
+    /// The car physics step (1/60 s, two per frame at 30): x / (k / 2) once
+    /// one step per frame isn't enough (above 60), else x.
+    Step,
+    /// x * (k / 2) above 60 (the step rate, 1 / step).
+    StepMul,
     /// No rescale: the game's frame tick (scene manager, main thread), used
     /// by the frame probe.
     Frame,
@@ -102,6 +144,8 @@ impl Rule {
             "pow" => Rule::Pow,
             "lerp" => Rule::Lerp,
             "interval" => Rule::Interval,
+            "step" => Rule::Step,
+            "step_mul" => Rule::StepMul,
             "frame" => Rule::Frame,
             _ => return None,
         })
@@ -121,6 +165,8 @@ impl Rule {
                     x
                 }
             }
+            Rule::Step => x / (k / 2.0).max(1.0),
+            Rule::StepMul => x * (k / 2.0).max(1.0),
             Rule::Frame => x,
         }
     }
@@ -135,6 +181,8 @@ impl Rule {
 struct Site {
     rule: Rule,
     word: u32,
+    /// `Some(r)`: rescale gpr r (r < 32) or fpr r - 32 instead.
+    reg: Option<u8>,
 }
 
 pub fn rate() -> u32 {
@@ -189,7 +237,7 @@ pub fn init(setting: u32) {
                 .insn
                 .iter()
                 .filter(|i| i.rule == "frame")
-                .map(|i| (i.addr, Site { rule: Rule::Frame, word: unsafe { crate::memory::ld32(i.addr) } }))
+                .map(|i| (i.addr, Site { rule: Rule::Frame, word: unsafe { crate::memory::ld32(i.addr) }, reg: None }))
                 .collect();
             let _ = SITES.set(sites);
             abi::set_insn_hook(insn_hook);
@@ -213,8 +261,18 @@ pub fn init(setting: u32) {
             patched += 1;
         }
     }
+    // ITC_FRAMERATE_SKIP=addr,...: leave these sites alone (bisecting).
+    let skip: Vec<u32> = std::env::var("ITC_FRAMERATE_SKIP")
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|v| u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
+        .collect();
     let mut sites = HashMap::new();
     for i in &table.insn {
+        if skip.contains(&i.addr) {
+            tracing::info!("[framerate] insn {:08X}: skipped (ITC_FRAMERATE_SKIP)", i.addr);
+            continue;
+        }
         let Some(rule) = Rule::parse(&i.rule) else {
             tracing::warn!("[framerate] insn {:08X}: unknown rule {}", i.addr, i.rule);
             continue;
@@ -223,11 +281,24 @@ pub fn init(setting: u32) {
             continue;
         }
         let word = unsafe { crate::memory::ld32(i.addr) };
+        let reg = match (i.reg, i.freg) {
+            (Some(r), _) if r < 32 => Some(r),
+            (None, Some(f)) if f < 32 => Some(32 + f),
+            (None, None) => None,
+            _ => {
+                tracing::warn!("[framerate] insn {:08X}: bad reg/freg", i.addr);
+                continue;
+            }
+        };
+        if reg.is_some() {
+            sites.insert(i.addr, Site { rule, word, reg });
+            continue;
+        }
         if kind(word).is_none() {
             tracing::warn!("[framerate] insn {:08X}: {word:08X} isn't an instruction the hook can rescale", i.addr);
             continue;
         }
-        sites.insert(i.addr, Site { rule, word });
+        sites.insert(i.addr, Site { rule, word, reg: None });
     }
     tracing::info!(
         "[framerate] {rate} frames/s (k = {k}): {patched} data words rescaled, {} instruction sites",
@@ -303,11 +374,21 @@ unsafe extern "C-unwind" fn insn_hook(ctx: &mut PpcContext, addr: u32) {
     let Some(site) = SITES.get().and_then(|s| s.get(&addr)) else { return };
     if site.rule == Rule::Frame {
         let n = GAME_FRAMES.fetch_add(1, Ordering::Relaxed);
+        tick_script_clock();
         super::watch_write::frame(n);
         super::frame_scan::frame(n);
         return probe::frame();
     }
     let k = k();
+    if let Some(r) = site.reg {
+        let r = r as usize;
+        if r < 32 {
+            ctx.r[r] = site.rule.apply_i(ctx.r[r] as u32 as i32 as i64, k) as u32 as u64;
+        } else {
+            ctx.f[r - 32] = site.rule.apply_f(ctx.f[r - 32], k) as f32 as f64;
+        }
+        return;
+    }
     let w = site.word;
     let d = ((w >> 21) & 31) as usize;
     let a = ((w >> 16) & 31) as usize;
@@ -369,7 +450,7 @@ mod probe {
         let file = std::env::var("ITC_FRAME_PROBE_FILE").unwrap_or_else(|_| "probe.csv".into());
         let hex = |p: &str| u32::from_str_radix(p.trim().trim_start_matches("0x"), 16).ok();
         let mut paths = Vec::new();
-        let mut header = String::from("frame,t,wall,presented");
+        let mut header = String::from("frame,t,wall,presented,script");
         for s in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             let (s, fmt) = match s.rsplit_once(':') {
                 Some((p, f)) if f.len() == 1 => (p, f.chars().next().unwrap()),
@@ -414,11 +495,12 @@ mod probe {
         let now = Instant::now();
         let start = *p.start.get_or_insert(now);
         let mut line = format!(
-            "{},{:.4},{:.4},{}",
+            "{},{:.4},{:.4},{},{}",
             p.frame,
             p.frame as f64 / super::rate() as f64,
             (now - start).as_secs_f64(),
-            crate::gpu::frames()
+            crate::gpu::frames(),
+            super::script_frame()
         );
         for (path, fmt) in &p.paths {
             let mut a = Some(path[0]);
@@ -461,6 +543,13 @@ mod tests {
             x += (target - x) * l;
         }
         assert!((x - 0.19).abs() < 1e-12);
+        // The physics step: unchanged up to 60, halved at 120.
+        assert_eq!(Rule::Step.apply_f(1.0 / 60.0, 2.0), 1.0 / 60.0);
+        assert_eq!(Rule::Step.apply_f(1.0 / 60.0, 4.0), 1.0 / 120.0);
+        assert_eq!(Rule::StepMul.apply_f(60.0, 8.0), 240.0);
+        // Two steps per frame at 30, one above.
+        assert_eq!(Rule::Div.apply_i(2, 2.0), 1);
+        assert_eq!(Rule::Div.apply_i(2, 4.0), 1);
     }
 
     #[test]

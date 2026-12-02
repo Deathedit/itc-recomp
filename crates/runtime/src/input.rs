@@ -101,7 +101,7 @@ pub fn port_state(port: u32) -> Option<Pad> {
         let frame = if raw_frames() {
             crate::gpu::frames()
         } else {
-            crate::gpu::frames() * crate::game::framerate::BASE as u64 / crate::game::framerate::rate() as u64
+            crate::game::framerate::script_frame()
         };
         pad = pad.merge(&autopress_pad(frame));
         let mut guard = RECORDING.lock().unwrap();
