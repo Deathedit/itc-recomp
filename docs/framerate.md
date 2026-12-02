@@ -3,98 +3,221 @@
 Goal: Settings › Frame limit 30 / 60 / 120 / 240, where the game *simulates* at that rate at normal
 speed (no interpolation). The game steps a fixed amount per frame (notes.md, "Frame rate"), so every
 per-frame quantity must be scaled by k = rate / 30. This file lists every site patched or examined, with
-the evidence, and the measurements. A successor should be able to continue from here.
+the evidence, and the measurements, so someone else can pick the work up from here.
+
+## Status
+
+| rate | how to get it | state |
+|---|---|---|
+| 30 | default | unchanged: no site is patched and no hook is installed |
+| 60 | overlay Frame limit "60 (exp.)", `frame_limit = "60"`, `ITC_FRAMERATE=60` | experimental: physics right, menus mostly; see Known issues |
+| 120, 240 | `frame_limit = "120"`/`"240"` in settings.toml or `ITC_FRAMERATE` only (hidden in the overlay) | physics right in the attract race (8 s measured); the renderer can't keep up |
+
+The rate is read once at startup. The overlay shows a RESTART chip on the row when the saved setting
+differs from the running rate. 120/240 saved in settings.toml show as "60 (exp.)" in the overlay.
 
 ## Mechanism (how sites are patched)
 
 - `config/framerate.toml` is the single list of sites.
-  - `[[insn]] addr, rule`: the recompiler (`crates/recomp`, `Emitter::insn_hooks`) emits
-    `abi::insn_hook(ctx, addr)` after that instruction (plain instructions only; the recompiler checks).
-    The runtime (`crates/runtime/src/game/framerate.rs`) decodes the instruction word from guest memory
-    and rescales what it set: `li`/`addi` immediate, `mulli` immediate, `cmpwi`/`cmplwi` immediate (the CR
-    field is recomputed), the value an `lfs`/`lfd`/`lwz` (and indexed/update forms) loaded.
-    Changing the list of `[[insn]]` addresses needs a regenerate (`target/release/itc-recomp
-    config/itc.toml`), only the touched shards rebuild (~8 s).
-  - `[[data]] addr, rule, type, count, stride`: guest memory rescaled once at load, before the entry
-    (so static initialisers see the patched value). No regenerate.
-  - Rules: `div` x/k, `div2` x/k², `mul` x·k, `pow` x^(1/k), `lerp` 1-(1-x)^(1/k), `interval` (1 above
-    30), `frame` (no rescale: the game's frame tick, used by the probe). Integers round to nearest and a
-    non-zero value stays non-zero.
-- At 30 nothing is patched and no hook is installed (the generated calls go to an empty default), unless
-  a debug tool (probe, write watch) wants the frame tick.
-- Rate: `ITC_FRAMERATE=30|60|120|240` or `frame_limit` in `<user>/settings.toml`; read once at startup.
-- Pacing: the vblank thread runs at `rate` Hz above 30 (60 Hz at 30), and the presentation interval patch
-  makes a frame one vblank. `ITC_VBLANK_HZ` still overrides the vblank rate (debug).
-- Scripts: `--autopress` and `--record`/`--replay` count frames at 30 frames/s whatever the rate
-  (presented frames × 30 / rate), so the same script works at every rate once the game is scaled.
-  `ITC_AUTOPRESS_RAW=1` counts presented frames (useful while menus are not scaled yet: the menus then
-  behave frame for frame as at 30).
+  - **`[[insn]] addr, rule`:** the recompiler (`crates/recomp`, `Emitter::insn_hooks`) emits
+    `abi::insn_hook(ctx, addr)` after that instruction. Only plain instructions can be hooked, and the
+    recompiler checks this.
+    - The runtime (`crates/runtime/src/game/framerate.rs`) decodes the instruction word from guest
+      memory and rescales whatever the instruction set:
+      - the immediate of `li`/`addi` or `mulli`;
+      - the immediate of `cmpwi`/`cmplwi` (the CR field is recomputed);
+      - the value loaded by `lfs`/`lfd`/`lwz`, including the indexed and update forms.
+    - With `reg = N` (or `freg = N`) it rescales that register instead. This is used for a function
+      argument, with the hook on the function's first plain instruction.
+    - Changing the list of `[[insn]]` addresses needs a regenerate (`target/release/itc-recomp
+      config/itc.toml`). Only the touched shards rebuild (~8 s).
+  - **`[[data]] addr, rule, type, count, stride`:** guest memory is rescaled once at load, before the
+    entry, so static initialisers see the patched value. No regenerate is needed.
+  - **Rules:**
+    - `div`: x/k
+    - `div2`: x/k²
+    - `mul`: x·k
+    - `pow`: x^(1/k)
+    - `lerp`: 1-(1-x)^(1/k)
+    - `interval`: 1 above 30
+    - `step` / `step_mul`: x/(k/2) and x·(k/2) above 60, else x (the car physics step, see below)
+    - `frame`: no rescale; marks the game's frame tick
+
+    Integers round to nearest, and a non-zero value stays non-zero.
+- At 30 nothing is patched and no hook is installed: the generated calls go to an empty default. The
+  exception is a debug tool (probe, write watch, frame scan) that wants the frame tick.
+- **Pacing:** above 30 the vblank thread runs at `rate` Hz (60 Hz at 30), and the presentation interval
+  patch makes a frame one vblank. `ITC_VBLANK_HZ` still overrides the vblank rate (debug).
+- **Scripts:** `--autopress` and `--record`/`--replay` count frames at 30 frames/s whatever the rate
+  (`framerate::script_frame`). Above 30 this is game frames × 30 / rate.
+  - Movies (scene 3 at 826032DC) count the vblanks that go by instead, because they play at their own
+    30 frames/s on wall time at any rate.
+  - `ITC_AUTOPRESS_RAW=1` counts presented frames instead.
 
 ## Tools (debug)
 
-- `ITC_FRAME_PROBE=path,...` (+ `ITC_FRAME_PROBE_FILE`): one CSV line per game frame, taken at the scene
-  manager's frame tick on the main thread (a consistent point): frame, game time (frame / rate), wall
-  time, values (`:x` hex, `:i` int, default float). Paths as ITC_PEEK (`826C2E34*100#3`).
-- `ITC_WATCH_WRITE=path[:len][@frame]`: from that game frame, the host page of the address is read-only;
-  writes into [addr, addr+len) record the host pc and the guest back chain (lr and 3 return addresses).
-  Logged every 5 s. Found the car position and input writers below in one run each.
-- `build/fr/*` (scratch, not committed): `dis.txt` (disassembly from the generated comments),
-  `xrefs.py` (lis/addi constant-address references, plus `*(global)+off` dereferences), `show.py ADDR
-  [func]`, `refs_to.py`, `consts.py WORD`, `run.sh NAME RATE SECONDS [args]`, `cmp.py A B` (car-0
-  trajectory by game time since the race start + path deviation), `sheet.py` (frame contact sheets).
+- **`ITC_FRAME_PROBE=path,...` (+ `ITC_FRAME_PROBE_FILE`):** one CSV line per game frame, taken at the
+  scene manager's frame tick on the main thread (a consistent point).
+  - Columns: frame, game time (frame / rate), wall time, presented frames, script frame, then the values.
+  - Value formats: `:x` hex, `:i` int, default float.
+  - Paths are as for ITC_PEEK (`826C2E34*100#3`).
+- **`ITC_WATCH_WRITE=path[:len][@frame],...`** (up to 8):
+  - From that game frame, the host page of each address is read-only.
+  - A write into [addr, addr+len) records the host pc and the guest back chain (lr and 3 return
+    addresses), as `#n ADDR: pc xCount < chain`.
+  - Logged every 5 s.
+- **`ITC_FRAME_SCAN=frame:count[:file]`:** finds per-frame state.
+  - From that game frame it compares .data/.bss and every user/virtual heap allocation, frame to frame.
+  - It keeps:
+    - integers that move by a constant ±1..4;
+    - floats with a constant delta;
+    - millisecond clocks (+33/34).
+  - With count 2, it lists every word that moved by such a step in that one frame.
+- **`ITC_FRAMERATE_SKIP=addr,...`:** leaves those `[[insn]]` sites alone (bisecting).
+- **`build/fr/*` (scratch, not committed):**
+  - `dis.txt`: disassembly from the generated comments.
+  - `xrefs.py`: lis/addi constant-address references.
+  - `show.py ADDR [func|N]`, `refs_to.py`, `consts.py`.
+  - `run.sh NAME RATE SECONDS [args]`.
+  - `cmp.py A B`: car-0 trajectory by game time since the race start, plus path deviation.
+  - `sheet.py`: frame contact sheets.
 
-## Central points
+## Patched sites
 
-### Pacing
+### Pacing and frame tick
 | site | what | rule |
 |---|---|---|
 | 820923D4 `li r6,2` (sub_82092358, app init) | presentation interval passed to 8258D568: the game's vblank wait threshold gfx+0x130 (8258DAA8) | interval |
+| 82107930 `addi r10,r10,1` (sub_82107910, scene manager) | frame counter 826C5B90; the probe/scan/script clock tick | frame |
 
 D3D's own throttle (822A0718) is inactive: device+0x33B8 (D3DRS_PRESENTINTERVAL) stays 0x80000000
 (IMMEDIATE) for the whole run (ITC_PEEK on 40024EB8), so only the game's own wait paces.
 
-### Car physics: steps per frame (the big one)
-- `sub_820C3020` (per car, per frame; from 821714D8 < 82174BC0, the race step) runs **2 physics steps**
-  per frame (`li r29,2` at **820C3060**): per step 820BFD30 (reads the car's input struct
-  *(826C5B30 + 4·i), dt 1/60 from 82601838), 820B6498 (the step: car+0x940 = 10 substeps of
-  car+0x93C = 1/600, car+0x930 = 1/60, car+0x934/0x938 = 60.0, set by the car init at 820B10C4..1134),
-  820C1D78. Then 820C23E8 (odometer etc., 1/30 from 820029EC).
-- At 60: `li r29,2` → 1 (rule div). Each frame runs one of the same 1/60 steps, so the physics is
-  step-for-step what it is at 30.
-- 120/240 need half/quarter steps: car+0x930 (step dt), car+0x940 (substeps), car+0x934/938 (1/dt), and
-  the 1/60 constants read per step (82601838 in 820BFD30 and 820C3098). Not done yet.
+### Car physics (the central point)
+- **The per-frame loop:** `sub_820C3020` is called per car, per frame, from 821714D8 < 82174BC0 (the race
+  step). It runs **2 physics steps** per frame (`li r29,2` at **820C3060**). Each step calls:
+  - 820BFD30: reads the car's input struct *(826C5B30 + 4·i), with dt 1/60 from 82601838;
+  - 820B6498: the step itself;
+  - 820C1D78.
+- **The step's constants:** 820B6498 runs car+0x940 = 10 substeps of car+0x93C = 1/600. The car also
+  holds car+0x930 = 1/60 and car+0x934/0x938 = 60.0. The car init sub_820B0EE8 sets all of them at
+  820B10C4..1134.
+- **After the steps:** 820C23E8 runs once per frame (the odometer etc.).
+- **At 60:** `li r29,2` becomes 1 (rule div). Each frame runs one of the same 1/60 steps, so the physics
+  is step for step what it is at 30.
+- **At 120/240:** a frame is shorter than a step, so the step shrinks to the frame. The steps per frame
+  stay 1. The 10 substeps stay, so a substep is a tenth of the step.
+
+| site | what | rule |
+|---|---|---|
+| 820C3060 `li r29,2` | physics steps per frame | div (2 → 1 at 60+) |
+| 820B10DC `lfs 1/60` (820029E8) | car+0x930 step dt | step |
+| 820B1104 `lfs 60.0` (82002978) | car+0x934/0x938 (1/dt) | step_mul |
+| 820B112C `lfs 1/600` (820029E4) | car+0x93C substep dt | step |
+| 82601838 (.data 1/60) | dt passed per step: 820BFD60 (input), 820C011C (820B62E8), 820C3098; no other readers (the other `0x1838(r)` users have other bases) | step (data) |
 
 ### Physics world (collisions)
-- 8260327C (.data 1/30, a per-TU `static float`) → sub_820FF050 → world step 820B92C8(dt) → contact
-  solver 820B87B0 (clock 826C2D80, last dt 826C2D84). Rule div. **No effect on the car trajectory**
-  (bit-identical car positions with and without, in the scripted first race); it times contacts.
+| site | what | rule |
+|---|---|---|
+| 8260327C (.data 1/30) | sub_820FF050 → world step 820B92C8(dt) → contact solver 820B87B0 (clock 826C2D80, last dt 826C2D84) | div (data) |
+| 820B90B8 `lfs 1/30` (820029EC) | sub_820B8D30 (world init): world+4 default dt | div |
+
+The world dt has **no effect on the car trajectory** (bit-identical car positions with and without, in
+the scripted first race); it times contacts.
+
+### Race, per-frame quantities
+| site | what | rule |
+|---|---|---|
+| 820C0158 `lfs 1/30` | sub_820C0150: speed (car+0x30) × 1/30 = metres per frame (finish-time interpolation, ...) | div |
+| 820C25E8 `lfs 1/30` | sub_820C23E8: odometer += speed × 1/30 × 0.001 | div |
+| 821631A4 `lfs 1/30` (826193A4) | sub_82163140: the finish time's sub-frame part (1 − remaining / m per frame) × 1/30 × 1000 ms | div |
+| 8261710C (.data 1/30) | ×1/30 in sub_82127200/82127300/82127480/821279E8/82127B90 (angle/vector rates → per-frame steps, under the race-level update), and the unused global 826C5D58 (initialiser 825D9888) | div (data) |
+| 82617730 (.data 1/30) | sub_82145CA8 (per car of the race manager 826D82F4): 1/30 × 1/3.6 / length × speed, the track fraction per frame | div (data) |
+
+### Menus, UI, input
+| site | what | rule |
+|---|---|---|
+| 825920E8 `li r9,20` / 825920EC `li r8,4` | sub_825920D0 (pad object ctor): button repeat delay +0x114 and period +0x118. A held button's counter (+0x11C+4i, sub_82592188) fires at 1, at the delay, then every period (sub_82592548) | mul |
+| 8211D4F4 `lfs f30,2.0` (820021E8) | sub_8211D2F8 (vtable 8207A9B0, animation controller update): animation time +0x14 += 2.0 a frame (the title/menu animations) | div |
+| 8209D040 (entry of sub_8209D038) | fade in over r3 frames: 826A50DC/E0 count down, alpha 826A50D4 = 255 × left / total (sub_8209D130, from the scene manager). 79 callers | mul, reg 3 |
+| 8209D0D0 (entry of sub_8209D0C8) | fade out over r3 frames (826A50E4/E8, 826A50AC) | mul, reg 3 |
+| 82222330 `cmpwi r10,0x258` | sub_822221A0 (title update): 600 idle frames (82814E34→+0x24) start the attract race | mul |
 
 ## Examined and rejected / not needed
-- The 229 copies of 1/30 (0x3D088889): almost all are per-TU `static const float` copies of a header
-  constant in .data, unreferenced. The 14 static initialisers 825D94C8..825D9978 compute
-  9.8·(1/30)² into 826C5B54..826C5D78; **none of those globals is ever read**. Only 38 copies have code
-  references (list in "Open sites").
-- 8296BD2C (the game's never-reset vblank twin counter): written only.
+- **The 229 copies of 1/30 (0x3D088889):** almost all are per-TU `static const float` copies of a header
+  constant in .data, and they are unreferenced.
+  - The 14 static initialisers 825D94C8..825D9978 compute 9.8·(1/30)² into 826C5B54..826C5D78; **none of
+    those globals is ever read**.
+  - Only 38 copies have code references.
+  - The `addi` references (82602854/920/990/A1C, 82616C84, 82636284, 82637BA8/C0C/C58, 82638140) are
+    loop-end pointers into tables that happen to sit at those addresses, not uses of 1/30.
+- **8296BD2C** (the game's never-reset vblank twin counter): only written.
+- **Message queue counters:** 400CA99C (+2 a frame) and 0014E114 (+1 a frame) are the dispatcher
+  821062E8's ring counters (+0x258/+0x25C, 50 slots). They are not timers.
+- **8260185C:** decremented once per frame by the scene manager (82107A2C). No reader found that times
+  anything.
+- **8212E660** (counter +0x7100, 1/600 = 820029E4 × f1): a sample/shake accumulator. It only checks
+  > 2 samples, so it was left alone.
+- **The boot logos:** the Ubisoft logo is a movie (UBI_LOGO.wmv, wall time). The Genki logo and the
+  disclaimer reach the title at the same wall time at 30 and 60 (scene 4 at 9.3 s in both runs).
 
 ## Open sites (found, not yet patched)
-- 820029EC (.rdata 1/30, 8 refs): 820B1854 (a 30-frame fade counter at +0x958, `li r11,0x1E` 820B182C),
-  820B90B8 (stores 1/30 into the physics world +4), 820C0158 (speed × 1/30: m per frame), 820C25E8
-  (odometer += speed·dt·0.001), 8210D9F8 (frames → seconds), 8210EFA8, 8211F590 (+`li r29,0x1E`,
-  `divw` by 30: something every 30 frames), 8212A5A8.
-- 8261710C (5 refs in 82127xxx), 82617730 (82145CF8), 826193A4 (821631A4: race time display, frames →
-  ms), 82602854/920/990/A1C, 82616C84, 82636284, 82637BA8/C0C/C58, 82638140 (addi: struct bases).
-- Race time is stored packed (min/sec/frame, frame field 6 bits at bits 22-27?) — see 821631A4.
+- 820029EC (.rdata 1/30), the remaining references:
+  - 820B1854: sub_820B1790, car+0x958 counts frames (up to 30) while a speed ratio is over 0.5 and
+    over 30. The factor 1 − n/30 scales car+0x11C. Candidates: the `li r11,0x1E` at 820B182C (mul), the
+    compare (mul) and the 1/30 (div).
+  - 8210D9F8: `lbz +8 ×10 ×1/30`, frames → tenths of a second.
+  - 8210EFA8: +0x3C −= f29 per frame, × 1/30.
+  - 8211F590 (+`li r29,0x1E`, `divw` by 30): something every 30 frames.
+  - 8212A5A8.
+- **Race state found by write watch** (attract race), not yet classified:
+  - 4C0A07C4: float += 1/30 per frame, written by 8212B748+0x48 (< 82126220 < 8215DEA0) and 8212B4A8.
+    Particle/skid ages, 0.6-0.7 s; other copies at 4C0A01F4.. and 4C0B01F4...
+  - 431008A4: written by 821724F8+0x1a8 (< 82172E60 < 82174BC0).
+  - 4309ECE0: written by 82169030+0x1c4.
+- **The race start offset** (below, +0.38 s at 60, +0.7 s at 120): the countdown and the start sequence
+  have not been looked at.
+- **The car shop list** (Known issues).
 
 ## Measurements
 
-Attract race, car 0 (*(826C2E34) + 0x100 position, +0x30 speed m/s), aligned at the first motion:
+**Attract race**, car 0 (*(826C2E34) + 0x100 position, +0x30 speed m/s), aligned at the first motion
+(`build/fr/cmp.py`):
 
 | run | result |
 |---|---|
-| 30 vs 30 | bit-identical (deterministic) |
+| 30 vs 30 | identical paths (the race starts ±2 frames apart from run to run: the boot movie runs on wall time) |
 | 60, pacing only | game runs 2x: position at game time t = the 30 run's at 2t |
 | 60 + physics world dt | identical to pacing only (world dt doesn't move the car) |
-| 60 + steps per frame | same path: nearest-point deviation 0.1-2 m over 26 s; time offset +0.38 s at the start, drifting to +0.8 s |
+| 60, all sites (a421d77+) | same path: nearest-point deviation 0.05-0.4 m over 16 s (1.3 m at 16 s); constant time offset +0.37 s (+0.48 in the first second) |
+| 120, all sites | same path: deviation 0.04-0.6 m over the 8 game seconds measured; offset +0.55-0.7 s |
 
-Frame rate: menus reach 60.0 frames/s; the race renders at 30 (frame time > 16.7 ms, vblank-quantised).
-The renderer's per-frame log shows ~12 ms of draws, 4.1 ms of it texture hashing.
+The offsets are constant after the first seconds: B launches slightly slower (speed at 2 s 31.4 vs
+34.6 m/s) and is identical afterwards.
+
+**Frame rate actually reached** (headless, this machine):
+- Menus/title: 60.0 frames/s at 60.
+- Boot logos: ~31 frames/s at 60 (the movie paces).
+- **The race: 30 frames/s at 60 and at 120**, because the renderer takes longer than a frame. The
+  per-frame `[vk]` log in the attract race shows draws 12.5-18.7 ms, of which 3.8-6.4 ms is texture
+  hashing (281 textures hashed per frame, re-checked every frame). Because the game steps per frame,
+  **a race that can't reach the rate runs in slow motion** (at 60: half speed in wall time).
+  Making the race reach 60 is renderer work, e.g. page write-tracking instead of rehashing every
+  texture every frame.
+
+**Menu flow, scripted** (`scripts/autopress/throttle_first_race.txt`, script clock at 30):
+- 30: reaches the race as before.
+- 60: title, profile, Quest Mode, New Game and the shop open in the same order. In the car shop one
+  Down press moves the cursor ~5 rows when the button is released (Known issues), so the script buys
+  the wrong car and loops in the shop.
+
+## Known issues (60)
+- **Race speed:** the race renders at 30 frames/s, i.e. half speed (renderer bound, above).
+- **Car shop list:** one Down moves the cursor once while held, then jumps ~5 rows on release
+  (frames 2376-2396 of the scripted run). It isn't the pad repeat: the same happens with the repeat
+  sites skipped. Not found yet. Nothing in the frame scans moves at a constant step during it, except
+  the +1.0 animation times.
+- **Start offset:** a constant +0.37 s offset at the race start (above).
+- **Menu animations:** only the animation controller's 2.0 step is scaled. Other UI timers may still
+  run 2x (not measured one by one).
+- **Not examined:** audio sync and input latency at 60.

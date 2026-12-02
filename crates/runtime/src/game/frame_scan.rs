@@ -7,8 +7,9 @@
 //! heaps) with the previous frame and keeps the words that move by the same
 //! step every frame: integers by ±1..±4 (frame counters, countdowns) and
 //! floats by a constant non-zero delta (time accumulators, per-frame
-//! speeds). The survivors go to `file` (default frame_scan.txt): address,
-//! kind, step, value, and the allocation it's in.
+//! speeds), and millisecond clocks (+33/+34 a frame). The survivors go to `file` (default frame_scan.txt): address,
+//! kind, step, value, and the allocation it's in. With count 2, every word
+//! that moved by such a step in that one frame.
 
 use std::io::Write;
 use std::sync::Mutex;
@@ -16,6 +17,9 @@ use std::sync::Mutex;
 struct Cand {
     addr: u32,
     int: bool,
+    /// A millisecond clock at 30 frames/s: +33/+34 a frame (+57/+58 when a
+    /// packed min:sec:ms time carries into the seconds); `step` unused.
+    ms: bool,
     /// The step (integer delta, or float delta bits).
     step: u32,
     last: u32,
@@ -35,7 +39,7 @@ pub fn init() -> bool {
     let Ok(spec) = std::env::var("ITC_FRAME_SCAN") else { return false };
     let mut it = spec.split(':');
     let from = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let count = it.next().and_then(|v| v.parse().ok()).unwrap_or(8u64).max(3);
+    let count = it.next().and_then(|v| v.parse().ok()).unwrap_or(8u64).max(2);
     let file = it.next().unwrap_or("frame_scan.txt").to_string();
     *SCAN.lock().unwrap() = Some(Scan { from, count, file, prev: Vec::new(), cands: None });
     true
@@ -61,6 +65,10 @@ fn float_ok(w: u32) -> bool {
     let e = (w >> 23) & 0xFF;
     // Normal floats of moderate size (or zero).
     w & 0x7FFF_FFFF == 0 || (e > 100 && e < 160)
+}
+
+fn ms_step(d: i32) -> bool {
+    matches!(d, 33 | 34 | 57 | 58)
 }
 
 pub fn frame(n: u64) {
@@ -90,11 +98,13 @@ pub fn frame(n: u64) {
                 }
                 let d = new.wrapping_sub(old) as i32;
                 if (1..=4).contains(&d.abs()) && (old as i32).abs() < 1_000_000 {
-                    c.push(Cand { addr: a, int: true, step: d as u32, last: new });
+                    c.push(Cand { addr: a, int: true, ms: false, step: d as u32, last: new });
+                } else if ms_step(d) {
+                    c.push(Cand { addr: a, int: true, ms: true, step: 0, last: new });
                 } else if float_ok(old) && float_ok(new) {
                     let df = f32::from_bits(new) - f32::from_bits(old);
                     if df != 0.0 && df.is_finite() {
-                        c.push(Cand { addr: a, int: false, step: df.to_bits(), last: new });
+                        c.push(Cand { addr: a, int: false, ms: false, step: df.to_bits(), last: new });
                     }
                 }
             }
@@ -102,15 +112,20 @@ pub fn frame(n: u64) {
         tracing::info!("[scan] frame {n}: {} candidates", c.len());
         s.prev.clear();
         s.cands = Some(c);
-        return;
+        // count 2: every word that moved by a small step in one frame.
+        if s.count > 2 {
+            return;
+        }
     }
     let Some(c) = s.cands.as_mut() else { return };
-    c.retain_mut(|x| {
+    if k >= 2 { c.retain_mut(|x| {
         if !crate::memory::readable(x.addr) {
             return false;
         }
         let new = read(x.addr);
-        let ok = if x.int {
+        let ok = if x.ms {
+            ms_step(new.wrapping_sub(x.last) as i32)
+        } else if x.int {
             new.wrapping_sub(x.last) == x.step
         } else {
             let d0 = f32::from_bits(x.step);
@@ -119,7 +134,7 @@ pub fn frame(n: u64) {
         };
         x.last = new;
         ok
-    });
+    }); }
     if k + 1 < s.count {
         return;
     }
@@ -135,7 +150,9 @@ pub fn frame(n: u64) {
     let allocs: Vec<(u32, u32)> = ranges();
     for x in c.iter() {
         let (base, size) = allocs.iter().copied().filter(|&(b, sz)| x.addr >= b && x.addr < b + sz).last().unwrap_or((0, 0));
-        let (kind, step, val) = if x.int {
+        let (kind, step, val) = if x.ms {
+            ("ms", "+33".to_string(), format!("{} ({:08X})", x.last as i32, x.last))
+        } else if x.int {
             ("int", format!("{:+}", x.step as i32), format!("{}", x.last as i32))
         } else {
             ("float", format!("{:+e}", f32::from_bits(x.step)), format!("{}", f32::from_bits(x.last)))

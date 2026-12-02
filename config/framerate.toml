@@ -3,11 +3,15 @@
 # [[insn]]: the recompiler emits abi::insn_hook(ctx, addr) after the
 # instruction; at a rate above 30 the runtime (crates/runtime/src/game/
 # framerate.rs) rescales what it set. Changing this list needs a regenerate:
-# `cargo run --release -p itc-recomp -- config/itc.toml`.
+# `target/release/itc-recomp config/itc.toml` (only touched shards rebuild).
+# ITC_FRAMERATE_SKIP=addr,... leaves [[insn]] sites alone (bisecting).
 # [[data]]: guest memory rescaled at load (no regenerate needed).
 #
 # Rules, with k = rate / 30: div (x/k), div2 (x/k^2), mul (x*k), pow (x^(1/k)),
-# lerp (1-(1-x)^(1/k)), interval (1 above 30).
+# lerp (1-(1-x)^(1/k)), interval (1 above 30), step / step_mul (the car physics
+# step: x/(k/2) and x*(k/2) above 60), frame (no rescale: the frame tick).
+# `reg = N` / `freg = N`: rescale that register after the instruction instead
+# (a function argument, hooked on the function's first plain instruction).
 
 # ---- pacing ----
 
@@ -141,3 +145,20 @@ rule = "step"
 [[data]]
 addr = 0x82601838
 rule = "step"
+
+# ---- race: per-frame steps from per-TU copies of 1/30 ----
+
+# 8261710C (.data 1/30): x 1/30 in sub_82127200/82127300/82127480/821279E8/
+# 82127B90 (angle and vector rates turned into per-frame steps, called from
+# the race-level update 82127774.., 82127E6C..), and the unused 9.8/900
+# global 826C5D58 (static initialiser 825D9888).
+[[data]]
+addr = 0x8261710C
+rule = "div"
+
+# 82617730 (.data 1/30): sub_82145CA8 (per car of the race manager
+# 826D82F4): 1/30 x 1/3.6 / length x speed, the track fraction covered per
+# frame.
+[[data]]
+addr = 0x82617730
+rule = "div"
