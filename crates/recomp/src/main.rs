@@ -33,6 +33,17 @@ fn main() -> Result<()> {
         let h: Hooks = toml::from_str(&std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?)?;
         h.hooks.into_iter().collect()
     };
+    // Frame-rate patch sites: instructions followed by abi::insn_hook.
+    let insn_hooks: BTreeSet<u32> = {
+        let p = root.join("config/framerate.toml");
+        match std::fs::read_to_string(&p) {
+            Ok(t) => {
+                let h: analyse::config::InsnHooks = toml::from_str(&t).with_context(|| format!("reading {}", p.display()))?;
+                h.insn.into_iter().map(|i| i.addr).collect()
+            }
+            Err(_) => BTreeSet::new(),
+        }
+    };
     let xex_path = opt("--xex").map(PathBuf::from).unwrap_or(root.join(&cfg.xex));
     let out_dir = opt("--out").map(PathBuf::from).unwrap_or(root.join(&cfg.out));
 
@@ -42,6 +53,14 @@ fn main() -> Result<()> {
     let t_an = t0.elapsed();
     eprintln!("analysis: {} functions ({} pdata) in {:.1?}", an.functions.len(), an.pdata_count, t_an);
     write_if_changed(&root.join("config/switch_tables.toml"), output::switch_tables_toml(&an).as_bytes())?;
+    for &a in &insn_hooks {
+        let ok = an.function_containing(a).is_some()
+            && an.insn(a).is_some_and(|i| !matches!(i.op, ppc::Op::B | ppc::Op::Bc | ppc::Op::Bclr | ppc::Op::Bcctr));
+        anyhow::ensure!(ok, "config/framerate.toml: {a:08X} is not a plain instruction inside a function");
+    }
+    if !insn_hooks.is_empty() {
+        eprintln!("{} instruction hooks (config/framerate.toml)", insn_hooks.len());
+    }
 
     let mut untranslated: BTreeMap<String, usize> = BTreeMap::new();
     let mut unresolved: Vec<(u32, u32)> = Vec::new();
@@ -61,9 +80,11 @@ fn main() -> Result<()> {
                 .map(|fs| {
                     let an = &an;
                     let hooks = &hooks;
+                    let insn_hooks = &insn_hooks;
                     sc.spawn(move || {
                         let mut e = Emitter::new(an, hooks);
                         e.trivial = trivial;
+                        e.insn_hooks = insn_hooks.clone();
                         let v: Vec<FnOut> = fs.iter().map(|f| e.function(f)).collect();
                         (v, e.untranslated, e.unresolved, e.noreturn)
                     })

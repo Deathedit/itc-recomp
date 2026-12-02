@@ -1,0 +1,46 @@
+# Frame-rate patch sites (docs/framerate.md has the evidence for each).
+#
+# [[insn]]: the recompiler emits abi::insn_hook(ctx, addr) after the
+# instruction; at a rate above 30 the runtime (crates/runtime/src/game/
+# framerate.rs) rescales what it set. Changing this list needs a regenerate:
+# `cargo run --release -p itc-recomp -- config/itc.toml`.
+# [[data]]: guest memory rescaled at load (no regenerate needed).
+#
+# Rules, with k = rate / 30: div (x/k), div2 (x/k^2), mul (x*k), pow (x^(1/k)),
+# lerp (1-(1-x)^(1/k)), interval (1 above 30).
+
+# ---- pacing ----
+
+# sub_82092358 (app init): `li r6,2`, the presentation interval passed to the
+# graphics wrapper's init 8258D568. Sets the game's own vblank wait (gfx+0x130,
+# 8258DAA8) and D3D's PresentationInterval (device+0x33B8). One vblank per frame
+# above 30, with the vblank thread at the frame rate.
+[[insn]]
+addr = 0x820923D4
+rule = "interval"
+
+# ---- the game's frame tick ----
+
+# sub_82107910 (scene manager, once per game frame on the main thread):
+# `addi r10,r10,1` on the frame counter 826C5B90. Not rescaled; the frame
+# probe (ITC_FRAME_PROBE) samples here.
+[[insn]]
+addr = 0x82107930
+rule = "frame"
+
+# ---- physics ----
+
+# .data float 1/30 read by sub_820FF050 (race step, under 82174BC0) and passed
+# as dt to the physics world step 820B92C8 (0 while paused). The world keeps
+# its own clock (826C2D80, wraps at 3600 s) and last dt (826C2D84).
+[[data]]
+addr = 0x8260327C
+rule = "div"
+
+# sub_820C3020 (per car, per frame): `li r29,2`, the number of physics steps
+# per frame. Each step reads the car's input (820BFD30), runs 820B6498 (dt
+# 1/60 from car+0x930, car+0x940 = 10 substeps of 1/600) and 820C1D78. At 60
+# one step per frame gives the same steps as at 30.
+[[insn]]
+addr = 0x820C3060
+rule = "div"

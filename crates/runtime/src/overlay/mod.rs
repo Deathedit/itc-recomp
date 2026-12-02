@@ -162,6 +162,11 @@ pub fn init(user: &Path) {
     });
 }
 
+/// The stored Frame limit (read at startup by game::framerate).
+pub fn frame_limit_setting() -> u32 {
+    with(|o| o.settings.frame_limit.rate())
+}
+
 /// The title's achievements (loader, from the XEX's XDBF).
 pub fn set_achievements(list: Vec<Achievement>) {
     with(|o| o.achievements.set_list(list));

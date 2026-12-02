@@ -95,14 +95,22 @@ pub fn port_state(port: u32) -> Option<Pad> {
     // Overlay hook: the open panel takes the pads and the keyboard.
     pad = crate::overlay::filter_pad(port, pad);
     if p == 0 {
-        pad = pad.merge(&autopress_pad(crate::gpu::frames()));
+        // Scripts and recordings count frames at the game's own 30 frames/s,
+        // whatever the frame limit (game/framerate.rs), so they line up.
+        // ITC_AUTOPRESS_RAW=1 counts presented frames instead.
+        let frame = if raw_frames() {
+            crate::gpu::frames()
+        } else {
+            crate::gpu::frames() * crate::game::framerate::BASE as u64 / crate::game::framerate::rate() as u64
+        };
+        pad = pad.merge(&autopress_pad(frame));
         let mut guard = RECORDING.lock().unwrap();
         let rec = &mut *guard;
         if let Some(r) = rec.replay.as_ref() {
-            pad = r.at(crate::gpu::frames());
+            pad = r.at(frame);
         } else if let Some(out) = rec.record.as_mut() {
             if rec.last != Some(pad) {
-                let f = crate::gpu::frames();
+                let f = frame;
                 let _ = writeln!(
                     out,
                     "{f} {:04X} {} {} {} {} {} {}",
@@ -130,6 +138,11 @@ pub fn set_vibration(port: u32, left: u16, right: u16) {
 }
 
 // ---- --autopress ----
+
+fn raw_frames() -> bool {
+    static RAW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RAW.get_or_init(|| std::env::var("ITC_AUTOPRESS_RAW").is_ok_and(|v| v != "0"))
+}
 
 pub fn set_autopress(on: bool) {
     AUTOPRESS.store(on, Ordering::Relaxed);

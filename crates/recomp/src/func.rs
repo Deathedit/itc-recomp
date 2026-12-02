@@ -26,6 +26,9 @@ pub struct Emitter<'a> {
     pub noreturn: Vec<(u32, u32)>,
     /// Spike mode: every non-branch instruction becomes a trivial statement.
     pub trivial: bool,
+    /// Instructions followed by `abi::insn_hook(ctx, addr)` (the frame-rate
+    /// patch sites of config/framerate.toml). Only non-branch instructions.
+    pub insn_hooks: BTreeSet<u32>,
 }
 
 /// What a function needs from outside its own body.
@@ -58,7 +61,15 @@ impl St<'_> {
 
 impl<'a> Emitter<'a> {
     pub fn new(an: &'a Analysis, hooks: &'a BTreeSet<u32>) -> Self {
-        Emitter { an, hooks, untranslated: BTreeMap::new(), unresolved: Vec::new(), noreturn: Vec::new(), trivial: false }
+        Emitter {
+            an,
+            hooks,
+            untranslated: BTreeMap::new(),
+            unresolved: Vec::new(),
+            noreturn: Vec::new(),
+            trivial: false,
+            insn_hooks: BTreeSet::new(),
+        }
     }
 
     pub fn function(&mut self, f: &Function) -> FnOut {
@@ -345,6 +356,9 @@ impl<'a> Emitter<'a> {
             }
             _ => {
                 self.plain(st, p, &i);
+                if self.insn_hooks.contains(&p) {
+                    st.line(&format!("abi::insn_hook(ctx, 0x{p:08X});"));
+                }
                 false
             }
         }
