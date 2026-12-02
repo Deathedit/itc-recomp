@@ -42,13 +42,31 @@ pub fn gpu_store(guest: u32, endian: u32, v: u32) {
 /// A 32 bpp surface at `base` (guest address) as linear ARGB words.
 pub fn untile_32bpp(base: u32, width: u32, height: u32, pitch: u32, tiled: bool, endian: u32) -> Vec<u32> {
     let mut out = vec![0u32; (width * height) as usize];
-    for y in 0..height {
-        for x in 0..width {
-            let block = if tiled { tiled_offset_2d(x, y, pitch, 2) } else { y * pitch + x };
-            out[(y * width + x) as usize] = gpu_load(base.wrapping_add(block * 4), endian);
-        }
+    match endian & 3 {
+        0 => untile_32bpp_with(&mut out, base, width, height, pitch, tiled, |v| v),
+        1 => untile_32bpp_with(&mut out, base, width, height, pitch, tiled, |v| gpu_swap(v, 1)),
+        2 => untile_32bpp_with(&mut out, base, width, height, pitch, tiled, u32::swap_bytes),
+        _ => untile_32bpp_with(&mut out, base, width, height, pitch, tiled, |v| v.rotate_left(16)),
     }
     out
+}
+
+/// At 32 bpp a tiled row runs in groups of 4 consecutive blocks (x 0-3, 4-7,
+/// ...): one offset per group, then a straight copy with the swap.
+#[inline(always)]
+fn untile_32bpp_with(out: &mut [u32], base: u32, width: u32, height: u32, pitch: u32, tiled: bool, swap: impl Fn(u32) -> u32) {
+    for y in 0..height {
+        let row = &mut out[(y * width) as usize..((y + 1) * width) as usize];
+        let mut x = 0u32;
+        while x < width {
+            let (block, n) = if tiled { (tiled_offset_2d(x, y, pitch, 2), 4.min(width - x)) } else { (y * pitch + x, width - x) };
+            let src = crate::memory::host(base.wrapping_add(block * 4)) as *const u32;
+            for i in 0..n as usize {
+                row[x as usize + i] = swap(unsafe { std::ptr::read_unaligned(src.add(i)) });
+            }
+            x += n;
+        }
+    }
 }
 
 /// Fills a 32 bpp surface (tiled or linear) with one value.
@@ -100,6 +118,28 @@ mod tests {
         for e in 0..4 {
             assert_eq!(gpu_swap(gpu_swap(0xDEADBEEF, e), e), 0xDEADBEEF);
         }
+    }
+
+    #[test]
+    fn untile_matches_per_texel() {
+        crate::memory::init().unwrap();
+        let (w, h, pitch) = (70u32, 37u32, 96u32);
+        let p = crate::heap::physical().alloc(pitch * 64 * 4, 0x1000);
+        for i in 0..pitch * 64 {
+            unsafe { crate::memory::st32(p + i * 4, i.wrapping_mul(0x9E37_79B9)) };
+        }
+        for tiled in [false, true] {
+            for e in 0..4 {
+                let img = untile_32bpp(p, w, h, pitch, tiled, e);
+                for y in 0..h {
+                    for x in 0..w {
+                        let block = if tiled { tiled_offset_2d(x, y, pitch, 2) } else { y * pitch + x };
+                        assert_eq!(img[(y * w + x) as usize], gpu_load(p + block * 4, e), "{x},{y} tiled {tiled} endian {e}");
+                    }
+                }
+            }
+        }
+        crate::heap::physical().free(p);
     }
 
     #[test]

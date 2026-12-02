@@ -2,7 +2,7 @@
 //! hash; `ITC_DUMP_SHADERS=dir` writes each unique one; the translation
 //! cache in front of `xenos::translate`.
 
-use std::collections::{HashMap, HashSet};
+use super::fx::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -32,6 +32,10 @@ pub struct ShaderState {
     pub vs: Option<Arc<Microcode>>,
     pub ps: Option<Arc<Microcode>>,
     known: HashMap<(u64, bool), Arc<Microcode>>,
+    /// IM_LOAD sources by (guest address, dwords, pixel): the bytes last
+    /// loaded from there and their microcode. A load whose bytes match
+    /// skips the copy and the hash.
+    by_source: HashMap<(u32, u32, bool), (Vec<u8>, Arc<Microcode>)>,
     pub loads: u64,
 }
 
@@ -72,6 +76,28 @@ impl ShaderState {
         } else {
             self.vs = Some(m);
         }
+    }
+
+    /// An IM_LOAD of `size` dwords at guest address `src` (big-endian).
+    pub fn load_from_memory(&mut self, ty: u32, src: u32, size: u32) {
+        let pixel = ty & 3 == 1;
+        let bytes = unsafe { crate::memory::slice(src, size as usize * 4) };
+        if let Some((raw, m)) = self.by_source.get(&(src, size, pixel)) {
+            if raw.as_slice() == bytes {
+                self.loads += 1;
+                let m = Arc::clone(m);
+                if pixel {
+                    self.ps = Some(m);
+                } else {
+                    self.vs = Some(m);
+                }
+                return;
+            }
+        }
+        let words = bytes.chunks_exact(4).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect();
+        self.load(ty, words);
+        let m = if pixel { self.ps.clone() } else { self.vs.clone() }.unwrap();
+        self.by_source.insert((src, size, pixel), (bytes.to_vec(), m));
     }
 
     pub fn unique(&self) -> usize {

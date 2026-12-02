@@ -319,3 +319,66 @@ pub fn test_pattern() -> Frame {
 
 #[cfg(test)]
 mod tests;
+
+/// FxHash (rustc's hasher) for the renderer's maps: their keys are small
+/// plain values looked up thousands of times a frame, where SipHash showed
+/// in profiles. Not DoS-resistant, which nothing here needs.
+pub mod fx {
+    use std::hash::{BuildHasherDefault, Hasher};
+
+    #[derive(Default, Clone, Copy)]
+    pub struct FxHasher(u64);
+
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    impl FxHasher {
+        #[inline]
+        fn add(&mut self, w: u64) {
+            self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(K);
+        }
+    }
+
+    impl Hasher for FxHasher {
+        #[inline]
+        fn write(&mut self, bytes: &[u8]) {
+            let mut c = bytes.chunks_exact(8);
+            for w in &mut c {
+                self.add(u64::from_le_bytes(w.try_into().unwrap()));
+            }
+            let r = c.remainder();
+            if !r.is_empty() {
+                let mut b = [0u8; 8];
+                b[..r.len()].copy_from_slice(r);
+                self.add(u64::from_le_bytes(b));
+            }
+        }
+        #[inline]
+        fn write_u8(&mut self, i: u8) {
+            self.add(i as u64);
+        }
+        #[inline]
+        fn write_u16(&mut self, i: u16) {
+            self.add(i as u64);
+        }
+        #[inline]
+        fn write_u32(&mut self, i: u32) {
+            self.add(i as u64);
+        }
+        #[inline]
+        fn write_u64(&mut self, i: u64) {
+            self.add(i);
+        }
+        #[inline]
+        fn write_usize(&mut self, i: usize) {
+            self.add(i as u64);
+        }
+        #[inline]
+        fn finish(&self) -> u64 {
+            self.0
+        }
+    }
+
+    pub type Build = BuildHasherDefault<FxHasher>;
+    pub type HashMap<K, V> = std::collections::HashMap<K, V, Build>;
+    pub type HashSet<K> = std::collections::HashSet<K, Build>;
+}

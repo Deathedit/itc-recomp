@@ -3,7 +3,6 @@
 //! rectangle list goes through a geometry shader).
 
 use super::regs::{self, DrawInitiator, prim, source};
-use super::tiling;
 use crate::memory::{physical, physical_to_guest};
 
 /// The indices of a DRAW_INDX / DRAW_INDX_2 packet.
@@ -44,18 +43,22 @@ pub fn read_indices(packet: &DrawPacket) -> Vec<u32> {
     match &packet.indices {
         IndexSource::Auto => (0..n).collect(),
         IndexSource::Dma { base, count, endian } => {
-            let count = (*count).min(n);
+            let count = (*count).min(n) as usize;
             let g = physical_to_guest(physical(*base));
+            // Whole dwords as the GPU reads them (the endian swap per dword).
+            let words = if packet.initiator.index_32bit { count } else { count.div_ceil(2) };
+            let src = unsafe { std::slice::from_raw_parts(crate::memory::host(g) as *const u8, words * 4) };
+            let mut out = Vec::with_capacity(words * 2);
             if packet.initiator.index_32bit {
-                (0..count).map(|i| tiling::gpu_load(g + i * 4, *endian)).collect()
+                for_dwords(src, *endian, |w| out.push(w));
             } else {
-                (0..count)
-                    .map(|i| {
-                        let w = tiling::gpu_load(g + (i & !1) * 2, *endian);
-                        if i & 1 == 0 { w & 0xFFFF } else { w >> 16 }
-                    })
-                    .collect()
+                for_dwords(src, *endian, |w| {
+                    out.push(w & 0xFFFF);
+                    out.push(w >> 16);
+                });
+                out.truncate(count);
             }
+            out
         }
         IndexSource::Immediate(words) => {
             if packet.initiator.index_32bit {
@@ -67,11 +70,66 @@ pub fn read_indices(packet: &DrawPacket) -> Vec<u32> {
     }
 }
 
+/// Calls `f` with each little-endian dword of `src` after the GPU's endian
+/// swap (one loop per mode, so each vectorises).
+#[inline]
+fn for_dwords(src: &[u8], endian: u32, mut f: impl FnMut(u32)) {
+    let words = src.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+    match endian & 3 {
+        0 => words.for_each(&mut f),
+        1 => words.for_each(|v| f(((v & 0x00FF_00FF) << 8) | ((v >> 8) & 0x00FF_00FF))),
+        2 => words.for_each(|v| f(v.swap_bytes())),
+        _ => words.for_each(|v| f(v.rotate_left(16))),
+    }
+}
+
 /// Indices ready for the host: offset applied, restarts mapped to RESTART.
 pub fn prepare_indices(raw: &[u32], offset: u32, reset: Option<u32>) -> Vec<u32> {
-    raw.iter()
-        .map(|&i| if Some(i) == reset { RESTART } else { i.wrapping_add(offset) & 0x00FF_FFFF })
-        .collect()
+    let mut v = raw.to_vec();
+    prepare_in_place(&mut v, offset, reset);
+    v
+}
+
+/// `prepare_indices` in place; whether any restart was found.
+pub fn prepare_in_place(v: &mut [u32], offset: u32, reset: Option<u32>) -> bool {
+    match reset {
+        None => {
+            for i in v.iter_mut() {
+                *i = i.wrapping_add(offset) & 0x00FF_FFFF;
+            }
+            false
+        }
+        Some(r) => {
+            let mut any = false;
+            for i in v.iter_mut() {
+                let hit = *i == r;
+                any |= hit;
+                *i = if hit { RESTART } else { i.wrapping_add(offset) & 0x00FF_FFFF };
+            }
+            any
+        }
+    }
+}
+
+/// `expand` taking the indices by value: lists and strips without restarts
+/// keep their vector (the common case: no copy).
+pub fn expand_owned(prim_type: u32, mut indices: Vec<u32>, restarts: bool) -> Option<(Topology, Vec<u32>)> {
+    if !restarts {
+        let t = match prim_type {
+            prim::POINT_LIST => Some((Topology::PointList, indices.len())),
+            prim::LINE_LIST => Some((Topology::LineList, indices.len() & !1)),
+            prim::LINE_STRIP => Some((Topology::LineStrip, indices.len())),
+            prim::TRIANGLE_LIST | prim::TRIANGLE_WITH_W_FLAGS => Some((Topology::TriangleList, indices.len() / 3 * 3)),
+            prim::TRIANGLE_STRIP => Some((Topology::TriangleStrip, indices.len())),
+            prim::RECTANGLE_LIST => Some((Topology::RectList, indices.len() / 3 * 3)),
+            _ => None,
+        };
+        if let Some((t, n)) = t {
+            indices.truncate(n);
+            return Some((t, indices));
+        }
+    }
+    expand(prim_type, &indices)
 }
 
 /// Splits on RESTART.

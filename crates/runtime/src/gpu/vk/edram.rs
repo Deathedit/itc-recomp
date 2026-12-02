@@ -115,7 +115,7 @@ impl Transfer {
                 load_pool,
                 load_set,
                 load_module,
-                load: HashMap::new(),
+                load: HashMap::default(),
             })
         }
     }

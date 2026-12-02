@@ -625,6 +625,8 @@ pub struct GpuTimer {
     mask: u64,
     pending: VecDeque<u64>,
     last_end: u64,
+    /// GPU busy time so far (the renderer's frame line).
+    pub busy_ns: u64,
 }
 
 const SLOTS: u64 = 128;
@@ -646,6 +648,7 @@ impl GpuTimer {
                 mask: if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 },
                 pending: VecDeque::new(),
                 last_end: 0,
+                busy_ns: 0,
             })
         }
     }
@@ -685,7 +688,9 @@ impl GpuTimer {
             // Batches run in order on the queue: count overlap once.
             let start = a.max(self.last_end);
             if b > start {
-                super::stats::add_gpu_busy(((b - start) as f64 * self.period_ns) as u64);
+                let ns = ((b - start) as f64 * self.period_ns) as u64;
+                super::stats::add_gpu_busy(ns);
+                self.busy_ns += ns;
             }
             self.last_end = self.last_end.max(b);
         }
