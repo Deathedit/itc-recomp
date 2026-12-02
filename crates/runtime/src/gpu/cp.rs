@@ -157,6 +157,13 @@ pub struct Cp {
     pub wait_limit: Option<Duration>,
     /// Fence writes recorded into the GPU's command stream.
     pub gpu_fences: u64,
+    /// Per-frame CP timing: the running ring segment's start, busy time
+    /// (executing packets) and time spent in WAIT_REG_MEM this frame.
+    seg_start: Option<Instant>,
+    busy: Duration,
+    waited: Duration,
+    /// The last frame's busy time (ms).
+    pub last_busy_ms: f64,
 }
 
 impl Default for Cp {
@@ -222,6 +229,10 @@ impl Cp {
             unknown_logged: [false; 128],
             wait_limit: None,
             gpu_fences: 0,
+            seg_start: None,
+            busy: Duration::ZERO,
+            waited: Duration::ZERO,
+            last_busy_ms: 0.0,
         }
     }
 
@@ -298,7 +309,22 @@ impl Cp {
     /// Executes the ring from `read` to `write` (dwords); returns `write`.
     pub fn execute_ring(&mut self, host: &mut dyn Host, ring: u32, dwords: u32, read: u32, write: u32) -> u32 {
         let mut r = Reader { base: physical_to_guest(physical(ring)), size: dwords, pos: read, end: write };
+        let t0 = Instant::now();
+        self.seg_start = Some(t0);
+        let (draws0, frame0) = (self.draws, self.frames);
         self.execute_buffer(host, &mut r);
+        if let Some(s) = self.seg_start.take() {
+            self.busy += s.elapsed();
+        }
+        if timeline_frames().is_some_and(|r| r.contains(&self.frames)) {
+            tracing::info!(
+                "[gpu] timeline: segment {} dwords, {} draws, {:.2} ms{}",
+                (write + dwords - read) % dwords,
+                self.draws - draws0,
+                t0.elapsed().as_secs_f64() * 1000.0,
+                if self.frames != frame0 { " (swap)" } else { "" }
+            );
+        }
         write
     }
 
@@ -366,7 +392,17 @@ impl Cp {
                     r.skip(count);
                     return;
                 }
-                self.execute_type3(host, r, opcode, count);
+                match slow_packet_ms() {
+                    Some(ms) => {
+                        let t0 = Instant::now();
+                        self.execute_type3(host, r, opcode, count);
+                        let e = t0.elapsed();
+                        if e.as_secs_f64() * 1000.0 >= ms {
+                            tracing::info!("[gpu] slow packet: opcode {opcode:#x} ({count} dwords) took {:.2} ms in frame {}", e.as_secs_f64() * 1000.0, self.frames + 1);
+                        }
+                    }
+                    None => self.execute_type3(host, r, opcode, count),
+                }
             }
         }
     }
@@ -414,6 +450,7 @@ impl Cp {
                         std::thread::sleep(Duration::from_micros(100));
                     }
                 }
+                self.waited += start.elapsed();
             }
             op::REG_RMW => {
                 let (info, and, or) = (r.read(), r.read(), r.read());
@@ -526,8 +563,7 @@ impl Cp {
                 r.skip(count - 2);
                 let src = physical_to_guest(physical(addr_type & !3));
                 let size = start_size & 0xFFFF;
-                let words = (0..size).map(|i| unsafe { crate::memory::ld32(src + i * 4) }).collect();
-                self.shaders.load(addr_type & 3, words);
+                self.shaders.load_from_memory(addr_type & 3, src, size);
             }
             op::IM_LOAD_IMMEDIATE => {
                 let (ty, start_size) = (r.read(), r.read());
@@ -747,9 +783,14 @@ impl Cp {
 
     fn swap(&mut self, host: &mut dyn Host, front: u32, width: u32, height: u32) {
         self.frames += 1;
+        let t0 = Instant::now();
         if let Some(b) = self.backend.as_mut() {
             b.flush();
+            let t1 = Instant::now();
             b.end_frame(self.frames);
+            if slow_packet_ms().is_some_and(|ms| t0.elapsed().as_secs_f64() * 1000.0 >= ms) {
+                tracing::info!("[gpu] slow swap: flush {:.2} ms, end_frame {:.2} ms", (t1 - t0).as_secs_f64() * 1000.0, t1.elapsed().as_secs_f64() * 1000.0);
+            }
         }
         let f = &self.regs[reg::TEXTURE_FETCH0 as usize..reg::TEXTURE_FETCH0 as usize + 6];
         let base = (f[1] >> 12) << 12;
@@ -766,16 +807,49 @@ impl Cp {
             tracing::warn!("[gpu] front buffer format {format} (expected k_8_8_8_8): shown as 32 bpp");
         }
         let argb = tiling::untile_32bpp(physical_to_guest(physical(base)), w, h, pitch, tiled, endian);
+        let now = Instant::now();
+        if let Some(s) = self.seg_start.replace(now) {
+            self.busy += now - s;
+        }
+        let busy = self.busy.saturating_sub(self.waited);
+        self.last_busy_ms = busy.as_secs_f64() * 1000.0;
         tracing::debug!(
-            "[gpu] frame {}: {w}x{h} at {base:08X}, draws skipped: {}, predicated packets skipped: {}",
+            "[gpu] frame {}: {w}x{h} at {base:08X}, draws skipped: {}, predicated packets skipped: {}; cp ms: busy {:.1} wait_reg_mem {:.1}",
             self.frames,
             self.draws_this_frame,
-            self.predicated_skips
+            self.predicated_skips,
+            busy.as_secs_f64() * 1000.0,
+            self.waited.as_secs_f64() * 1000.0
         );
+        self.busy = Duration::ZERO;
+        self.waited = Duration::ZERO;
         self.draws_this_frame = 0;
         self.predicated_skips = 0;
+        let t2 = Instant::now();
         host.swap(Frame { width: w, height: h, argb });
+        if slow_packet_ms().is_some_and(|ms| t2.elapsed().as_secs_f64() * 1000.0 >= ms) {
+            tracing::info!("[gpu] slow swap: present {:.2} ms", t2.elapsed().as_secs_f64() * 1000.0);
+        }
     }
+}
+
+/// ITC_CP_SLOW=ms: logs type-3 packets that take at least that long.
+fn slow_packet_ms() -> Option<f64> {
+    static F: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("ITC_CP_SLOW").ok().and_then(|v| v.parse().ok()))
+}
+
+/// ITC_CP_TIMELINE=first[-last]: every ring segment of those frames (three
+/// from `first` without a last), with its draws and time.
+fn timeline_frames() -> Option<std::ops::RangeInclusive<u64>> {
+    static F: std::sync::OnceLock<Option<std::ops::RangeInclusive<u64>>> = std::sync::OnceLock::new();
+    F.get_or_init(|| {
+        let v = std::env::var("ITC_CP_TIMELINE").ok()?;
+        let (a, b) = v.split_once('-').unwrap_or((&v, ""));
+        let a: u64 = a.parse().ok()?;
+        Some(a..=b.parse().unwrap_or(a + 2))
+    })
+    .clone()
 }
 
 fn constant_base(offset_type: u32) -> u32 {

@@ -115,7 +115,7 @@ impl Transfer {
                 load_pool,
                 load_set,
                 load_module,
-                load: HashMap::new(),
+                load: HashMap::default(),
             })
         }
     }
@@ -329,7 +329,9 @@ impl Renderer {
         }
         let t0 = std::time::Instant::now();
         let r = self.rt_sync_inner(key, rows);
-        self.sync_ns += t0.elapsed().as_nanos() as u64;
+        let ns = t0.elapsed().as_nanos() as u64;
+        self.sync_ns += ns;
+        self.frame_stats.ns_sync += ns;
         self.sync_calls += 1;
         r
     }
