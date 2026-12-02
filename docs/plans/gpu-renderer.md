@@ -113,8 +113,11 @@ draws are counted and skipped and resolves fill their destination with the last 
   front's when enabled and not culled, else the back's. The race uses it (scale −128, offset −0.0001).
 - **Textures**: keyed by base/mip address/format/size/pitch/tiling/endian/dimension/sign, with every
   level (`texture::layout`: power-of-two mip sizes, packed mip tails, 4 KiB slices) and 2D, stacked,
-  cube (6 layers, `CUBE_COMPATIBLE`) and tiled 3D images. Rehashed once per frame or after a resolve
-  wrote their range. Resolved this frame → untiled on the GPU from the shadow (32/64/128-bit blocks and
+  cube (6 layers, `CUBE_COMPATIBLE`) and tiled 3D images. Checked once per frame or after a resolve
+  wrote their range: `watch.rs` write-protects a texture's pages after it's read, and a guest store
+  faults once and marks the page; a texture with no page written since is skipped without hashing
+  (GPU writes, i.e. resolves and memory-write fences, mark pages without a fault). A texture the CPU
+  rewrites at 3 checks in a row goes back to hashing for 300 frames. Resolved this frame → untiled on the GPU from the shadow (32/64/128-bit blocks and
   24-bit depth → R32F); otherwise untiled and converted on the CPU and uploaded through the ring.
   Formats: 8, 8_8, 8_8_8_8, 5_6_5, 1_5_5_5, 6_5_5, 4_4_4_4, 2_10_10_10, 10_11_11, 11_11_10 (and the
   _AS_16 variants), 16(_16(_16_16)) (+float), 32 floats, DXT1/2_3/4_5 → BC1-3, DXN → BC5, DXT3A
@@ -155,6 +158,11 @@ draws are counted and skipped and resolves fill their destination with the last 
   (clamped). Each dump waits for the GPU.
 - `ITC_TRACE_PREDICATION=frame`: every predicated PM4 packet of that frame with the bin mask/select. The
   CP's per-frame debug line counts predicated packets skipped.
+- `ITC_TEXTURE_WATCH=0`: no write protection; every texture is rehashed once per frame (the old path).
+- `ITC_RENDER_TIMERS=1`: the `[vk]` frame line splits draw time into sync, indices, constants, set 1 and
+  recording (off by default: the clock reads cost ~0.5 ms a race frame).
+- `ITC_CP_TIMELINE=a[-b]`: every ring segment of frames a-b (dwords, draws, ms, swap) in `itc.log`.
+  `ITC_CP_SLOW=ms`: type-3 packets (and XE_SWAP's parts) that take at least that long.
 
 ## Performance (attract race, RTX 5080, headless)
 | | before (ff5d119) | after |
@@ -168,6 +176,16 @@ draws are counted and skipped and resolves fill their destination with the last 
 
 Steps: GPU fences + non-blocking submits alone left the race at 4.4 (the waits were GPU time in
 resolves writing host memory); the device-local shadow brought 20; GPU untile of resolved textures 30.
+
+At `ITC_FRAMERATE=60` (2026-12-03, notes.md "Renderer performance"), attract race per frame:
+
+| | before (3b4c1b3) | after (6b95eb8+) |
+|---|---|---|
+| race frames/s at 60 | 30 | 60.0 (p99 interval 16.9 ms) |
+| CP busy | 17.3 ms | 6.4 ms |
+| texture checks | 4.2 ms (281 hashed) | 0.06 ms (~285 skipped clean, ~1 hashed) |
+| draw recording | ~8.4 ms | 3.8 ms |
+| GPU | 11.4 ms | 7.5 ms (fences deferred to the batch end) |
 
 ## Left
 - 1D textures as 2D; mixed per-component signs (signed X picks SNORM for all components; logged);
@@ -184,5 +202,6 @@ resolves writing host memory); the device-local shadow brought 20; GPU untile of
 - Point sprites are untested on screen (the game draws none visible; unit tests cover the index
   expansion, register decode and the translated shaders); alpha-to-mask, user clip planes, flat
   interpolation, memexport.
-- One set 1 write of 96 descriptors per distinct texture binding; texture hashing on the CP thread
-  (~5 ms per race frame); pipeline creation on the CP thread with no `VkPipelineCache`.
+- Texture upload bursts (a new area's textures, up to ~13 ms of CP time in one frame) still drop a
+  frame at 60 now and then; pipeline creation on the CP thread with no `VkPipelineCache`; EDRAM
+  transfers cost ~3 ms of GPU time a race frame (`ITC_NO_EDRAM_SYNC=1` measures it).

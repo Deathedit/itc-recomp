@@ -10,7 +10,7 @@ the evidence, and the measurements, so someone else can pick the work up from he
 | rate | how to get it | state |
 |---|---|---|
 | 30 | default | unchanged: no site is patched and no hook is installed |
-| 60 | overlay Frame limit "60 (exp.)", `frame_limit = "60"`, `ITC_FRAMERATE=60` | experimental: physics right, menus mostly; see Known issues |
+| 60 | overlay Frame limit "60 (exp.)", `frame_limit = "60"`, `ITC_FRAMERATE=60` | experimental: physics right, races render at 60, menus mostly; see Known issues |
 | 120, 240 | `frame_limit = "120"`/`"240"` in settings.toml or `ITC_FRAMERATE` only (hidden in the overlay) | physics right in the attract race (8 s measured); the renderer can't keep up |
 
 The rate is read once at startup. The overlay shows a RESTART chip on the row when the saved setting
@@ -198,21 +198,25 @@ The offsets are constant after the first seconds: B launches slightly slower (sp
 **Frame rate actually reached** (headless, this machine):
 - Menus/title: 60.0 frames/s at 60.
 - Boot logos: ~31 frames/s at 60 (the movie paces).
-- **The race: 30 frames/s at 60 and at 120**, because the renderer takes longer than a frame. The
-  per-frame `[vk]` log in the attract race shows draws 12.5-18.7 ms, of which 3.8-6.4 ms is texture
-  hashing (281 textures hashed per frame, re-checked every frame). Because the game steps per frame,
-  **a race that can't reach the rate runs in slow motion** (at 60: half speed in wall time).
-  Making the race reach 60 is renderer work, e.g. page write-tracking instead of rehashing every
-  texture every frame.
+- **The race: 60 frames/s at 60** since the renderer work of 2026-12-03 (notes.md, "Renderer
+  performance"; before it 30, with draws 12.5-18.7 ms of CP time, 3.8-6.4 ms of it texture hashing).
+  Attract race: 1501 frames at 16.7 ms (p99 16.9, none over 22 ms), CP busy 6.4 ms and GPU 7.5 ms a
+  frame. First story race (`scripts/autopress/throttle_first_race_60.txt`): 1070 frames, mean 16.70 ms,
+  2 dropped; `ITC_FRAME_PROBE` game time over wall time 0.999 over 1000 race frames (16.67 game s in
+  16.68 wall s), so **the race runs at normal speed**. Because the game steps per frame, a race that
+  can't reach the rate still runs in slow motion. At 120 the race doesn't reach 120 (not measured
+  again).
 
 **Menu flow, scripted** (`scripts/autopress/throttle_first_race.txt`, script clock at 30):
 - 30: reaches the race as before.
 - 60: title, profile, Quest Mode, New Game and the shop open in the same order. In the car shop one
   Down press moves the cursor ~5 rows when the button is released (Known issues), so the script buys
-  the wrong car and loops in the shop.
+  the wrong car and loops in the shop. `scripts/autopress/throttle_first_race_60.txt` holds Down for
+  the whole step (`D!`): it buys another car than the RX-8, but reaches the first race and finishes it.
 
 ## Known issues (60)
-- **Race speed:** the race renders at 30 frames/s, i.e. half speed (renderer bound, above).
+- **Race speed:** fixed: the race renders at 60 (above). A frame that misses its vblank still
+  costs a whole one (33 ms): ~2 per 1000 race frames in the story race, from texture upload bursts.
 - **Car shop list:** one Down moves the cursor once while held, then jumps ~5 rows on release
   (frames 2376-2396 of the scripted run). It isn't the pad repeat: the same happens with the repeat
   sites skipped. Not found yet. Nothing in the frame scans moves at a constant step during it, except

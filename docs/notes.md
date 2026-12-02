@@ -701,3 +701,60 @@ than real time, so the frame limit stays at 30.** Evidence:
   switchable, so nothing beyond the debug knob is implemented; Settings › Frame limit shows only
   "30 (game)" (older stored values load as 30). `ITC_VBLANK_HZ=N` stays as a fast-forward for
   testing (frame-based autopress scripts still line up), with a warning in the log.
+
+## Renderer performance (2026-12-03)
+Goal: races at a steady 60 at `ITC_FRAMERATE=60`. The guest render thread calls D3D BlockUntilIdle
+(8229F1B0 → fence wait 8229E908, spin 8229D8A0) every frame, so a frame costs guest build time + CP
+time + GPU time in series, and missing the vblank deadline costs a whole vblank (33 ms). Measured on
+the attract race (`--headless --seconds 60`) at 60, means over race frames (≥1000 draws), from the
+`[vk]` and `[gpu] frame` debug lines (`cp ms: busy` is the CP thread's time minus its idle waits):
+
+| step (commit) | CP busy | textures | draws | GPU | race frames/s |
+|---|---|---|---|---|---|
+| before (3b4c1b3) | 17.3 ms | 4.2 ms (281 hashed) | ~12 ms | 11.4 ms | 30 |
+| write tracking (1c74d29) | 13.4 ms | 0.15 ms | 8.4 ms | 11.4 ms | 30-40 |
+| cheaper draws, deferred fences (61a33da) | 6.9 ms | 0.06 ms | 4.2 ms | 7.5 ms | 59.7 (p99 17.0 ms) |
+| buffered logging, timers off (6b95eb8) | 6.4 ms | 0.06 ms | 3.8 ms | 7.5 ms | 60.0 (p99 16.9, max 17.1) |
+
+**Write tracking (`gpu/watch.rs`).** Physical memory is one memfd mapped at A0/C0/E0000000, so a
+texture's pages are mprotect'ed read-only in all three windows once its bytes have been read
+(snapshot generation → protect → read, so a store during the read is never lost). A guest store
+faults; the SIGSEGV handler (chained to the previous one, SA_ONSTACK) opens the page in all windows
+under a spinlock, records the global generation for it and returns, so the store runs again. Per
+frame a texture whose pages weren't written since its check is skipped. GPU writes (resolves,
+memory-write fences) mark pages without protection changes. Textures straddling pages check every
+page; a fault on a page another thread just opened is retried (bounded); a fault we don't own goes
+to the previous handler. Kernel file reads into guest memory go through a host buffer (a read()
+into a protected page fails with EFAULT instead of faulting). A texture the CPU rewrites at 3 checks
+in a row (streamed/animated ones) goes back to hashing for 300 frames, so it doesn't fault every
+frame. `ITC_TEXTURE_WATCH=0` restores rehashing. Tests: `cpu_writes_mark_pages_until_protected_again`
+(straddling ranges, the E window alias, an unaligned store across pages) and
+`other_threads_and_gpu_marks` (8 writer threads).
+
+**Cheaper draws (61a33da).** Per race frame (~2300 draws): indices DMA'd as whole dwords and
+expanded in place (1.06 ms); constants hashed from borrowed register blocks with the last 4 blocks
+remembered per batch (0.55 ms); set 1 keyed by the bound textures only, with a last-key fast path
+(0.48 ms); FxHash instead of SipHash in the renderer maps; IM_LOAD reuses the parsed microcode when
+the guest bytes match; the front buffer untile copies runs of 4 texels. **D3D fences** (memory-write
+packets, ~450-570 a frame) used to break the render pass and add two barriers each; now the newest
+value per dword is written at the end of the batch with one barrier and one `cmd_update_buffer` per
+run: GPU 11.4 → 7.5 ms. The words still land before the batch's timeline signal, which is what
+the CPU side waits on.
+
+**Logging.** Every ~30 s a frame took 22 ms in one XE_SWAP: the CP's debug line write() blocked on
+a page under writeback (`ITC_CP_SLOW`). Log lines now go to a buffer written by a `log` thread
+every 50 ms (and by `log::flush` at once, as before on crashes/exit). The fine draw timers cost ~0.5
+ms of clock reads a frame; they're behind `ITC_RENDER_TIMERS=1`.
+
+**First story race** (`scripts/autopress/throttle_first_race_60.txt`; at 60 the shop's Down bug picks
+another car): 1070 race frames, mean interval 16.70 ms, 2 over 22 ms (texture upload bursts, CP
+13 ms); CP busy 6.9 ms, GPU 7.2 ms. `ITC_FRAME_PROBE` game time / wall time over presented frames
+5100-6100: 16.67 / 16.68 s (0.999): the race runs at normal speed. At 30 (default,
+`throttle_first_race.txt`): every interval 33.3 ms (p99 33.6), CP busy 7.4 ms, GPU 7.1 ms.
+
+**Correctness.** Road flicker check (first race at 30, frames 3450-3650, every frame dumped): no
+odd-frame spike score over 12 (max 7.8 at 3454-3463, a gradual brightness change from mean 45 to 33
+over ten frames, not single dark-road frames; frame 3600 looks right). Car shop at 30 (frames 1400-2400 every 25th): no black band
+over rows 256-512. `ITC_VK_VALIDATION=1`: no messages in the attract race at 60 (110 s) or through
+the first race at 30. `cargo test -p itc-runtime`: 104 passed (101 + the two watch tests + the
+untile test).
