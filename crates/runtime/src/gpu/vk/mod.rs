@@ -30,6 +30,49 @@ use ash::vk;
 use device::Gpu;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The overlay's Settings > MSAA: true = the game's sample counts (2X/4X),
+/// false = every target 1x. The renderer applies a change at the next frame
+/// boundary (`Renderer::switch_msaa`).
+static MSAA_SETTING: AtomicBool = AtomicBool::new(true);
+
+pub fn set_msaa_setting(game: bool) {
+    MSAA_SETTING.store(game, Ordering::Relaxed);
+}
+
+/// `ITC_MSAA` in the environment: "0" forces 1x, anything else the game's
+/// sample counts; either way the setting is ignored.
+fn msaa_env() -> Option<bool> {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("ITC_MSAA").ok().map(|v| v.trim() != "0"))
+}
+
+/// Whether targets should have their EDRAM sample counts now.
+fn msaa_wanted() -> bool {
+    msaa_env().unwrap_or_else(|| MSAA_SETTING.load(Ordering::Relaxed))
+}
+
+/// `ITC_MSAA_SWITCH=frame:0|1,...`: sets the MSAA setting at those presented
+/// frames, as the overlay would (a test hook for the live switch).
+fn msaa_switch_schedule(frame: u64) {
+    static PLAN: std::sync::OnceLock<Vec<(u64, bool)>> = std::sync::OnceLock::new();
+    let plan = PLAN.get_or_init(|| {
+        let v = std::env::var("ITC_MSAA_SWITCH").unwrap_or_default();
+        v.split(',')
+            .filter_map(|e| {
+                let (f, m) = e.trim().split_once(':')?;
+                Some((f.parse().ok()?, !matches!(m.trim(), "0" | "off")))
+            })
+            .collect()
+    });
+    for &(f, on) in plan {
+        if f == frame {
+            tracing::info!("[vk] ITC_MSAA_SWITCH: frame {frame}: setting MSAA {}", if on { "game" } else { "off" });
+            set_msaa_setting(on);
+        }
+    }
+}
 
 const RING_SIZE: u64 = 256 << 20;
 const READBACK_SIZE: u64 = 64 << 20;
@@ -403,9 +446,11 @@ pub struct Renderer {
     overlap_pairs: HashMap<(RtKey, RtKey), u64>,
     /// Draws by primitive type (all, drawn).
     prims: [[u64; 2]; 32],
-    /// Render targets with their EDRAM sample count (`ITC_MSAA`, on by
-    /// default with the compute resolve); off: every target is 1x.
+    /// Render targets with their EDRAM sample count (the MSAA setting or
+    /// `ITC_MSAA`, on by default); off: every target is 1x.
     msaa: bool,
+    /// The device and the compute resolve can do multisampled targets.
+    msaa_capable: bool,
     /// EDRAM transfers across formats and sample counts (None: overlaps
     /// of different formats are only counted).
     transfer: Option<edram::Transfer>,
@@ -434,12 +479,12 @@ fn color_vk_format(f: u32) -> vk::Format {
     }
 }
 
-/// Whether render targets get their EDRAM sample counts: `ITC_MSAA` (default
-/// 1), the compute resolve (it reads multisampled images; the CPU readback
-/// path can't), per-sample shading (EDRAM transfers) and 2/4 samples in
-/// every render target format.
+/// Whether render targets can get their EDRAM sample counts: the compute
+/// resolve (it reads multisampled images; the CPU readback path can't),
+/// per-sample shading (EDRAM transfers) and 2/4 samples in every render
+/// target format. Whether they do is the setting (`msaa_wanted`).
 fn msaa_supported(gpu: &Gpu, compute_resolve: bool) -> bool {
-    if std::env::var("ITC_MSAA").is_ok_and(|v| v == "0") || !compute_resolve || !gpu.sample_rate_shading() {
+    if !compute_resolve || !gpu.sample_rate_shading() {
         return false;
     }
     let attach = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED;
@@ -832,7 +877,8 @@ impl Renderer {
             } else {
                 None
             };
-            let msaa = msaa_supported(&gpu, resolve_cs.is_some());
+            let msaa_capable = msaa_supported(&gpu, resolve_cs.is_some());
+            let msaa = msaa_capable && msaa_wanted();
             let transfer = if gpu.sample_rate_shading() && std::env::var("ITC_NO_EDRAM_TRANSFER").is_err() {
                 edram::Transfer::new(&gpu).map_err(|e| tracing::warn!("[vk] EDRAM transfers unavailable: {e:#}")).ok()
             } else {
@@ -843,7 +889,11 @@ impl Renderer {
                 gpu.name,
                 if resolve_cs.is_some() { "by compute shader into guest memory" } else { "read back and converted on the CPU" },
                 if imported { "imported with VK_EXT_external_memory_host (zero copy)" } else { "mirrored in a host-visible buffer (ranges copied per draw)" },
-                if msaa { "2x/4x targets multisampled" } else { "off (2x/4x targets drawn at 1x)" }
+                match (msaa, msaa_capable) {
+                    (true, _) => "2x/4x targets multisampled",
+                    (false, true) => "off (2x/4x targets drawn at 1x; the setting or ITC_MSAA)",
+                    (false, false) => "unavailable (2x/4x targets drawn at 1x)",
+                }
             );
             Ok(Renderer {
                 resolve_cs,
@@ -910,6 +960,7 @@ impl Renderer {
                 overlap_pairs: HashMap::new(),
                 prims: [[0; 2]; 32],
                 msaa,
+                msaa_capable,
                 transfer,
                 overlaps_converted: 0,
                 overlay_timer: crate::overlay::vk::GpuTimer::new(&gpu.instance, gpu._physical, gpu.family, &gpu.device),
@@ -1197,6 +1248,61 @@ impl Renderer {
         let tiles_per_row = ((key.pitch * samples_x).div_ceil(80) * if wide { 2 } else { 1 }).max(1);
         let rows = (2048u32.saturating_sub(key.base) / tiles_per_row) * (16 / samples_y);
         (key.pitch.clamp(1, 8192), rows.clamp(16, 4096))
+    }
+
+    /// Settings > MSAA changed: every target with an EDRAM MSAA mode gets a new
+    /// image with the new host sample count, and its contents move over as
+    /// raw EDRAM words (the transfer path: going to 1x keeps guest sample 0,
+    /// going up replicates the one sample), so EDRAM keeps what the game left
+    /// in it. Pipelines are keyed by sample count and stay cached. Runs at a
+    /// frame boundary; waits once for the GPU before freeing the old images.
+    fn switch_msaa(&mut self, on: bool) -> Result<()> {
+        let t0 = std::time::Instant::now();
+        self.begin()?;
+        self.end_pass();
+        self.flush_tracked_pass();
+        let mut keys: Vec<RtKey> = self.rts.keys().filter(|k| k.msaa > 0).copied().collect();
+        keys.sort_by_key(|k| (k.base, k.pitch, k.format, k.msaa));
+        self.msaa = on;
+        let mut old = Vec::new();
+        let mut moved = 0;
+        for key in keys {
+            let o = self.rts.remove(&key).unwrap();
+            self.render_target(key)?;
+            if o.edram.rows > 0 && self.transfer.is_some() {
+                let (lo, hi) = edram::tile_range(&key, o.edram.rows);
+                let to = self.rts[&key].side();
+                if self.edram_transfer_sides(key, o.side(), key, to, lo, hi)? {
+                    moved += 1;
+                }
+            }
+            if let Some(n) = self.rts.get_mut(&key) {
+                n.edram = o.edram;
+            }
+            old.push(o);
+        }
+        // The old images may still be in use by batches in flight.
+        self.submit(true)?;
+        unsafe {
+            let d = &self.gpu.device;
+            for rt in &old {
+                for v in [rt.view, rt.srgb_view, rt.depth_view, rt.stencil_view] {
+                    if v != vk::ImageView::null() {
+                        d.destroy_image_view(v, None);
+                    }
+                }
+                d.destroy_image(rt.image, None);
+                d.free_memory(rt.memory, None);
+            }
+        }
+        tracing::info!(
+            "[vk] MSAA {} at frame {}: {} targets recreated ({moved} with contents moved) in {:.1} ms",
+            if on { "on (the game's 2X/4X)" } else { "off (1x)" },
+            self.frame,
+            old.len(),
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok(())
     }
 
     fn render_target(&mut self, key: RtKey) -> Result<&RenderTarget> {
@@ -2573,6 +2679,14 @@ impl Backend for Renderer {
         // Every texture is checked again next frame anyway.
         self.resolved.clear();
         self.shadow_valid.clear();
+        // Overlay hook: Settings > MSAA, applied between frames.
+        msaa_switch_schedule(frame);
+        let want = self.msaa_capable && msaa_wanted();
+        if want != self.msaa {
+            if let Err(e) = self.switch_msaa(want) {
+                self.log_once(format!("MSAA switch failed: {e:#}"));
+            }
+        }
     }
 
     fn summary(&self) -> String {
@@ -2927,6 +3041,22 @@ mod tests {
                     let (gc, wc) = ((g >> (8 * c)) & 0xFF, (want >> (8 * c)) & 0xFF);
                     assert!(gc.abs_diff(wc) <= (select == 4) as u32, "2x select {select} at ({x}, {y}): {g:08x} vs {want:08x}");
                 }
+            }
+        }
+
+        // Settings > MSAA switched live: the 2x target's EDRAM survives as
+        // guest sample 0 at 1x, and back at 2x both samples hold it.
+        if r.msaa {
+            let upper: Vec<u32> = (0..80 * 16).map(|i| src_word_at(&k, i % 80, i / 80, 0, 0)).collect();
+            r.switch_msaa(false).unwrap();
+            r.msaa_capable = false; // end_frame mustn't switch back (the setting says on)
+            assert_eq!(r.rts[&k].samples, 1);
+            assert_eq!(resolve(&mut r, &mut regs, k, fmt::K_8_8_8_8, 0, 16, false), upper, "1x after the switch");
+            r.msaa_capable = true;
+            r.switch_msaa(true).unwrap();
+            assert_eq!(r.rts[&k].samples, 2);
+            for select in [0, 1] {
+                assert_eq!(resolve(&mut r, &mut regs, k, fmt::K_8_8_8_8, select, 16, false), upper, "2x again, select {select}");
             }
         }
 

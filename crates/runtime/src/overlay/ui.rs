@@ -83,8 +83,8 @@ pub struct RowDef {
 pub const ROWS: [RowDef; 12] = [
     RowDef { section: "DISPLAY", label: "Resolution scale", kind: Kind::Slider, soon: true },
     RowDef { section: "DISPLAY", label: "VSync", kind: Kind::Toggle, soon: false },
-    RowDef { section: "DISPLAY", label: "Frame limit", kind: Kind::Seg(&["30", "60", "120", "Off"]), soon: true },
-    RowDef { section: "DISPLAY", label: "MSAA", kind: Kind::Seg(&["Off", "2×", "4×"]), soon: true },
+    RowDef { section: "DISPLAY", label: "Frame limit", kind: Kind::Seg(&["30 (game)"]), soon: false },
+    RowDef { section: "DISPLAY", label: "MSAA", kind: Kind::Seg(&["Off (1x)", "Game (2X/4X)"]), soon: false },
     RowDef { section: "OVERLAY", label: "UI scale", kind: Kind::Seg(&["Auto", "75%", "100%", "125%", "150%"]), soon: false },
     RowDef { section: "OVERLAY", label: "Show stats", kind: Kind::Seg(&["Off", "Compact", "Full"]), soon: false },
     RowDef { section: "OVERLAY", label: "Stats corner", kind: Kind::Corner, soon: false },
@@ -99,8 +99,8 @@ pub const ROWS: [RowDef; 12] = [
 pub fn seg_index(s: &Settings, row: usize) -> usize {
     use super::settings::*;
     match row {
-        2 => [FrameLimit::F30, FrameLimit::F60, FrameLimit::F120, FrameLimit::Off].iter().position(|v| *v == s.frame_limit).unwrap_or(0),
-        3 => [Msaa::Off, Msaa::X2, Msaa::X4].iter().position(|v| *v == s.msaa).unwrap_or(0),
+        2 => 0,
+        3 => [Msaa::Off, Msaa::Game].iter().position(|v| *v == s.msaa).unwrap_or(1),
         4 => [UiScale::Auto, UiScale::P75, UiScale::P100, UiScale::P125, UiScale::P150].iter().position(|v| *v == s.ui_scale).unwrap_or(0),
         5 => [StatsMode::Off, StatsMode::Compact, StatsMode::Full].iter().position(|v| *v == s.show_stats).unwrap_or(0),
         6 => [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight].iter().position(|v| *v == s.stats_corner).unwrap_or(0),
@@ -119,8 +119,8 @@ pub fn seg_count(row: usize) -> usize {
 pub fn set_seg(s: &mut Settings, row: usize, i: usize) {
     use super::settings::*;
     match row {
-        2 => s.frame_limit = [FrameLimit::F30, FrameLimit::F60, FrameLimit::F120, FrameLimit::Off][i.min(3)],
-        3 => s.msaa = [Msaa::Off, Msaa::X2, Msaa::X4][i.min(2)],
+        2 => s.frame_limit = FrameLimit::F30,
+        3 => s.msaa = [Msaa::Off, Msaa::Game][i.min(1)],
         4 => s.ui_scale = [UiScale::Auto, UiScale::P75, UiScale::P100, UiScale::P125, UiScale::P150][i.min(4)],
         5 => s.show_stats = [StatsMode::Off, StatsMode::Compact, StatsMode::Full][i.min(2)],
         6 => s.stats_corner = [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight][i.min(3)],

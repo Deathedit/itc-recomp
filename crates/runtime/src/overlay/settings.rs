@@ -1,10 +1,10 @@
 //! The F1 panel's settings, persisted to `<user>/settings.toml`.
 //!
-//! Wired: VSync (the window's present mode), UI scale, show stats, stats
-//! corner, master / music / effects volume (the audio mixer's master gain
-//! and XAudio's two voice categories). Shown as "SOON" and only stored:
-//! resolution scale, frame limit, MSAA (no runtime switch yet), controller
-//! mapping, keyboard bindings.
+//! Wired: VSync (the window's present mode), MSAA (the renderer, live), UI
+//! scale, show stats, stats corner, master / music / effects volume (the
+//! audio mixer's master gain and XAudio's two voice categories). Frame limit
+//! is fixed at 30 (the game's step is per frame). Shown as "SOON" and only
+//! stored: resolution scale, controller mapping, keyboard bindings.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -43,28 +43,27 @@ pub enum Corner {
     BottomRight,
 }
 
+/// The game steps a fixed 1/30 s per frame (notes, "Frame rate"): presenting
+/// faster runs the game faster, so only 30 is offered. Other stored values
+/// (older files) load as 30.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum FrameLimit {
-    #[serde(rename = "30")]
-    F30,
     #[default]
-    #[serde(rename = "60")]
-    F60,
-    #[serde(rename = "120")]
-    F120,
-    Off,
+    #[serde(rename = "30", alias = "60", alias = "120", alias = "off")]
+    F30,
 }
 
+/// MSAA of the game's EDRAM render targets: 1x everywhere, or the sample
+/// counts the game asks for (2X/4X). Applied live by the renderer at the next
+/// frame boundary; `ITC_MSAA` in the environment overrides it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Msaa {
     Off,
     #[default]
-    #[serde(rename = "2x")]
-    X2,
-    #[serde(rename = "4x")]
-    X4,
+    #[serde(alias = "2x", alias = "4x")]
+    Game,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -149,6 +148,12 @@ impl Settings {
             crate::apu::set_category_volume(1, self.music_volume as f32 / 100.0);
         }
     }
+
+    /// Hands the MSAA choice to the renderer (it applies it at a frame
+    /// boundary; `ITC_MSAA` set in the environment wins).
+    pub fn apply_msaa(&self) {
+        crate::gpu::vk::set_msaa_setting(self.msaa == Msaa::Game);
+    }
 }
 
 #[cfg(test)]
@@ -171,6 +176,15 @@ mod tests {
         let l = Settings::load(&dir);
         assert!(!l.vsync);
         assert_eq!(l.master_volume, 100);
+        // Values from before MSAA and the frame limit were wired.
+        std::fs::write(path(&dir), "msaa = \"4x\"\nframe_limit = \"60\"\n").unwrap();
+        let l = Settings::load(&dir);
+        assert_eq!((l.msaa, l.frame_limit), (Msaa::Game, FrameLimit::F30));
+        std::fs::write(path(&dir), "msaa = \"off\"\n").unwrap();
+        assert_eq!(Settings::load(&dir).msaa, Msaa::Off);
+        let s = Settings { msaa: Msaa::Off, ..Default::default() };
+        s.save(&dir);
+        assert!(std::fs::read_to_string(path(&dir)).unwrap().contains("msaa = \"off\""));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
