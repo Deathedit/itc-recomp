@@ -1,6 +1,11 @@
 //! Logging: `tracing` to itc.log (everything), files.log (target "files")
 //! and stderr (info and up, not files). Each line: seconds since start and
 //! the guest thread id (or the host thread's name).
+//!
+//! File lines go to a memory buffer that a background thread writes out
+//! every 50 ms (and `flush` at once): a write() into a page under writeback
+//! blocked the logging thread ~22 ms every 30 s (the command processor's
+//! per-frame lines: a dropped frame at 60).
 
 use std::fmt;
 use std::fs::File;
@@ -16,7 +21,30 @@ use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{Layer, filter};
 
 static START: OnceLock<Instant> = OnceLock::new();
-static FILES: Mutex<Vec<Arc<Mutex<File>>>> = Mutex::new(Vec::new());
+static FILES: Mutex<Vec<Arc<Sink>>> = Mutex::new(Vec::new());
+
+/// A log file and the lines not written to it yet.
+struct Sink {
+    pending: Mutex<Vec<u8>>,
+    file: Mutex<File>,
+}
+
+impl Sink {
+    /// Writes out what's pending (`block`: wait for the file; else skip if
+    /// another thread is writing it).
+    fn drain(&self, block: bool) {
+        let file = if block { self.file.lock().ok() } else { self.file.try_lock().ok() };
+        let Some(mut f) = file else { return };
+        let data = match self.pending.lock() {
+            Ok(mut p) => std::mem::take(&mut *p),
+            Err(_) => return,
+        };
+        if !data.is_empty() {
+            let _ = f.write_all(&data);
+        }
+        let _ = f.flush();
+    }
+}
 
 pub fn start_time() -> Instant {
     *START.get_or_init(Instant::now)
@@ -49,23 +77,36 @@ where
 }
 
 #[derive(Clone)]
-struct FileWriter(Arc<Mutex<File>>);
+struct FileWriter(Arc<Sink>);
 
 impl Write for FileWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().write(buf)
+        self.0.pending.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        self.0.lock().unwrap().flush()
+        Ok(())
     }
 }
 
 /// Opens itc.log and files.log in `dir` and installs the subscriber.
 pub fn init(dir: &Path, quiet: bool) -> anyhow::Result<()> {
     start_time();
-    let main = Arc::new(Mutex::new(File::create(dir.join("itc.log"))?));
-    let files = Arc::new(Mutex::new(File::create(dir.join("files.log"))?));
+    let sink = |name: &str| -> anyhow::Result<Arc<Sink>> {
+        Ok(Arc::new(Sink { pending: Mutex::new(Vec::new()), file: Mutex::new(File::create(dir.join(name))?) }))
+    };
+    let main = sink("itc.log")?;
+    let files = sink("files.log")?;
     FILES.lock().unwrap().extend([main.clone(), files.clone()]);
+    let sinks = [main.clone(), files.clone()];
+    std::thread::Builder::new().name("log".into()).spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            for s in &sinks {
+                s.drain(true);
+            }
+        }
+    })?;
     let mw = FileWriter(main);
     let fw = FileWriter(files);
     let main_layer = tracing_subscriber::fmt::layer()
@@ -92,9 +133,7 @@ pub fn init(dir: &Path, quiet: bool) -> anyhow::Result<()> {
 pub fn flush() {
     if let Ok(files) = FILES.try_lock() {
         for f in files.iter() {
-            if let Ok(mut f) = f.try_lock() {
-                let _ = f.flush();
-            }
+            f.drain(true);
         }
     }
 }

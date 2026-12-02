@@ -2204,7 +2204,7 @@ impl Renderer {
         }
 
         // Indices.
-        let ti = std::time::Instant::now();
+        let ti = fine_timers().then(std::time::Instant::now);
         let mut indices = draw::read_indices(packet);
         // ITC_TEST_SHADERS: the clear's vertex stride from the largest index.
         let raw_max = if self.test_modules.is_some() { indices.iter().copied().max().unwrap_or(0) } else { 0 };
@@ -2224,7 +2224,9 @@ impl Renderer {
             self.frame_stats.skipped_other += 1;
             return Ok(false);
         }
-        self.frame_stats.ns_index += ti.elapsed().as_nanos() as u64;
+        if let Some(t) = ti {
+            self.frame_stats.ns_index += t.elapsed().as_nanos() as u64;
+        }
 
         self.begin()?;
 
@@ -2286,7 +2288,7 @@ impl Renderer {
         // transform) is one size for every pass, not the attachment's: a
         // depth-only pass sized by its depth target and the colour pass that
         // tests EQUAL/GEQUAL against it then rasterise bit-identical depths.
-        let tc = std::time::Instant::now();
+        let tc = fine_timers().then(std::time::Instant::now);
         let (vw, vh) = self.viewport_size(tw, th);
         let (ndc_scale, ndc_offset) = regs::ndc_transform(regs, vw, vh);
         let cc = ColorControl::decode(regs[regs::RB_COLORCONTROL as usize]);
@@ -2345,10 +2347,12 @@ impl Renderer {
         }
         self.begin()?;
         // Set 1 after the last possible submit (its pool belongs to the batch).
-        let t1 = std::time::Instant::now();
+        let t1 = tc.map(|_| std::time::Instant::now());
         let set1 = self.set1(&tex_bindings)?;
-        let t1_end = std::time::Instant::now();
-        self.frame_stats.ns_set1 += (t1_end - t1).as_nanos() as u64;
+        let t1_end = tc.map(|_| std::time::Instant::now());
+        if let (Some(a), Some(b)) = (t1, t1_end) {
+            self.frame_stats.ns_set1 += (b - a).as_nanos() as u64;
+        }
         let mut offsets = [0u32; 4];
         for (i, b) in blocks.into_iter().enumerate() {
             // The same constants as the previous draw in this batch: reuse them.
@@ -2367,7 +2371,9 @@ impl Renderer {
         }
         let index_offset = self.ring.alloc(index_bytes.len() as u64, 4).unwrap();
         self.ring.write(index_offset, index_bytes);
-        self.frame_stats.ns_consts += ((t1 - tc) + t1_end.elapsed()).as_nanos() as u64;
+        if let (Some(c), Some(a), Some(b)) = (tc, t1, t1_end) {
+            self.frame_stats.ns_consts += ((a - c) + b.elapsed()).as_nanos() as u64;
+        }
 
         // Record.
         let sc = ScModeCntl::decode(regs[regs::PA_SU_SC_MODE_CNTL as usize]);
@@ -2413,7 +2419,7 @@ impl Renderer {
         }
         self.tracked_rows = self.tracked_rows.max(y1 as u32);
         self.begin_pass(pass)?;
-        let tr = std::time::Instant::now();
+        let tr = fine_timers().then(std::time::Instant::now);
         let (sref, smask, swmask) = regs::stencil_ref_mask(regs[regs::RB_STENCILREFMASK as usize]);
         let (bref, bmask, bwmask) = regs::stencil_ref_mask(regs[regs::RB_STENCILREFMASK_BF as usize]);
         let cull = if topology == Topology::RectList || sprites || sc.poly_mode != 0 {
@@ -2465,7 +2471,9 @@ impl Renderer {
             d.cmd_set_depth_bias(self.cmd, bias_offset * 16_777_216.0, 0.0, bias_scale / 16.0);
             d.cmd_draw_indexed(self.cmd, indices.len() as u32, 1, 0, 0, 0);
         }
-        self.frame_stats.ns_record += tr.elapsed().as_nanos() as u64;
+        if let Some(t) = tr {
+            self.frame_stats.ns_record += t.elapsed().as_nanos() as u64;
+        }
         if self.tracing() {
             let uses: Vec<xenos::TextureUse> =
                 ps_info.as_ref().map(|(v, p)| v.info.textures.iter().chain(p.info.textures.iter()).copied().collect()).unwrap_or_default();
@@ -2990,6 +2998,14 @@ impl Drop for Renderer {
             d.destroy_command_pool(self.cmd_pool, None);
         }
     }
+}
+
+/// ITC_RENDER_TIMERS=1: the frame line splits draw time into indices,
+/// constants, set 1 and recording (off by default: ~0.5 ms of clock reads a
+/// race frame).
+fn fine_timers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ITC_RENDER_TIMERS").is_ok_and(|v| v != "0"))
 }
 
 /// Registers `range` as bytes (host order, little-endian).

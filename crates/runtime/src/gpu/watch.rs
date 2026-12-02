@@ -168,6 +168,12 @@ fn on_write_fault(p: usize) -> bool {
     ours
 }
 
+/// Whether the fault handler opened page `p` within the last few writes.
+fn recently_opened(p: usize) -> bool {
+    let w = CPU_WRITTEN[p].load(Ordering::Acquire);
+    w != 0 && GEN.load(Ordering::Acquire).wrapping_sub(w) < 256
+}
+
 /// Opens the closed pages of [start, end) (tests).
 #[cfg(test)]
 pub fn unprotect(start: u32, end: u32) {
@@ -240,15 +246,16 @@ mod sys {
                     RETRY.with(|r| r.set((0, 0)));
                     return;
                 }
-                // Not closed by us: another thread opened it between this
-                // fault and our lock. Retry the store a bounded number of times.
+                // Not closed by us now. If we opened it moments ago (another
+                // thread's fault won the lock), retry the store; otherwise
+                // it's someone else's fault (ITC_WATCH_WRITE, a real bug).
                 let n = RETRY.with(|r| {
                     let (a, n) = r.get();
                     let n = if a == addr { n + 1 } else { 1 };
                     r.set((addr, n));
                     n
                 });
-                if n < 1000 {
+                if recently_opened(p) && n < 1000 {
                     return;
                 }
             }

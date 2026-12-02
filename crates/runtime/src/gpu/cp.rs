@@ -392,7 +392,17 @@ impl Cp {
                     r.skip(count);
                     return;
                 }
-                self.execute_type3(host, r, opcode, count);
+                match slow_packet_ms() {
+                    Some(ms) => {
+                        let t0 = Instant::now();
+                        self.execute_type3(host, r, opcode, count);
+                        let e = t0.elapsed();
+                        if e.as_secs_f64() * 1000.0 >= ms {
+                            tracing::info!("[gpu] slow packet: opcode {opcode:#x} ({count} dwords) took {:.2} ms in frame {}", e.as_secs_f64() * 1000.0, self.frames + 1);
+                        }
+                    }
+                    None => self.execute_type3(host, r, opcode, count),
+                }
             }
         }
     }
@@ -773,9 +783,14 @@ impl Cp {
 
     fn swap(&mut self, host: &mut dyn Host, front: u32, width: u32, height: u32) {
         self.frames += 1;
+        let t0 = Instant::now();
         if let Some(b) = self.backend.as_mut() {
             b.flush();
+            let t1 = Instant::now();
             b.end_frame(self.frames);
+            if slow_packet_ms().is_some_and(|ms| t0.elapsed().as_secs_f64() * 1000.0 >= ms) {
+                tracing::info!("[gpu] slow swap: flush {:.2} ms, end_frame {:.2} ms", (t1 - t0).as_secs_f64() * 1000.0, t1.elapsed().as_secs_f64() * 1000.0);
+            }
         }
         let f = &self.regs[reg::TEXTURE_FETCH0 as usize..reg::TEXTURE_FETCH0 as usize + 6];
         let base = (f[1] >> 12) << 12;
@@ -810,8 +825,18 @@ impl Cp {
         self.waited = Duration::ZERO;
         self.draws_this_frame = 0;
         self.predicated_skips = 0;
+        let t2 = Instant::now();
         host.swap(Frame { width: w, height: h, argb });
+        if slow_packet_ms().is_some_and(|ms| t2.elapsed().as_secs_f64() * 1000.0 >= ms) {
+            tracing::info!("[gpu] slow swap: present {:.2} ms", t2.elapsed().as_secs_f64() * 1000.0);
+        }
     }
+}
+
+/// ITC_CP_SLOW=ms: logs type-3 packets that take at least that long.
+fn slow_packet_ms() -> Option<f64> {
+    static F: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("ITC_CP_SLOW").ok().and_then(|v| v.parse().ok()))
 }
 
 /// ITC_CP_TIMELINE=first[-last]: every ring segment of those frames (three
