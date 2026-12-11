@@ -863,7 +863,7 @@ impl Cp {
         let busy = self.busy.saturating_sub(self.waited);
         self.last_busy_ms = busy.as_secs_f64() * 1000.0;
         tracing::debug!(
-            "[gpu] frame {}: {w}x{h} at {base:08X}, draws skipped: {}, predicated packets skipped: {}; cp ms: busy {:.1} wait_reg_mem {:.1}",
+            "[gpu] frame {}: {w}x{h} at {base:08X}, draws: {}, packets for other tiles: {}; cp ms: busy {:.1} wait_reg_mem {:.1}",
             self.frames,
             self.draws_this_frame,
             self.predicated_skips,

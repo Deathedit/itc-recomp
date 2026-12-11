@@ -55,6 +55,11 @@ recent draws read, and compares the contents of vertex ranges whose pages were w
 the host's speed and most runs dump the same frames. Not all: one of two mirror-off attract runs
 drifted from frame 2100 on. Compare against two mirror-off runs before blaming a change.
 `ITC_FRAME_CLOCK=N` starts the clock N - 1 frames behind.
+Loading still runs in real time, so a cutscene can start a frame earlier or later. Story
+playthrough, frames 3170-3420: the mirror (short idle) started one a frame later than mirror off, but
+matched a mirror-off run limited to 4 cores (`taskset -c 0-3`) byte for byte on all 251 frames. To
+tell a rendering change from a timing one, look for the same image at a small frame offset, or perturb
+the reference run.
 
 ## Results (attract race)
 | | before | after step 5 |
