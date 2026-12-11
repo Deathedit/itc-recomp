@@ -81,7 +81,7 @@ pub struct RowDef {
 }
 
 pub const ROWS: [RowDef; 13] = [
-    RowDef { section: "DISPLAY", label: "Resolution scale", kind: Kind::Slider, soon: true },
+    RowDef { section: "DISPLAY", label: "Resolution", kind: Kind::Seg(&["1x", "2x", "3x", "4x"]), soon: false },
     RowDef { section: "DISPLAY", label: "VSync", kind: Kind::Toggle, soon: false },
     RowDef { section: "DISPLAY", label: "Frame limit", kind: Kind::Seg(&["30", "60", "120", "240"]), soon: false },
     RowDef { section: "DISPLAY", label: "Menu limit", kind: Kind::Seg(&["30", "60"]), soon: false },
@@ -100,6 +100,7 @@ pub const ROWS: [RowDef; 13] = [
 pub fn seg_index(s: &Settings, row: usize) -> usize {
     use super::settings::*;
     match row {
+        0 => [Resolution::X1, Resolution::X2, Resolution::X3, Resolution::X4].iter().position(|v| *v == s.resolution).unwrap_or(0),
         2 => [FrameLimit::F30, FrameLimit::F60, FrameLimit::F120, FrameLimit::F240].iter().position(|v| *v == s.frame_limit).unwrap_or(0),
         3 => [MenuLimit::F30, MenuLimit::F60].iter().position(|v| *v == s.menu_limit).unwrap_or(0),
         4 => [Msaa::Off, Msaa::Game].iter().position(|v| *v == s.msaa).unwrap_or(1),
@@ -121,6 +122,7 @@ pub fn seg_count(row: usize) -> usize {
 pub fn set_seg(s: &mut Settings, row: usize, i: usize) {
     use super::settings::*;
     match row {
+        0 => s.resolution = [Resolution::X1, Resolution::X2, Resolution::X3, Resolution::X4][i.min(3)],
         2 => s.frame_limit = [FrameLimit::F30, FrameLimit::F60, FrameLimit::F120, FrameLimit::F240][i.min(3)],
         3 => s.menu_limit = [MenuLimit::F30, MenuLimit::F60][i.min(1)],
         4 => s.msaa = [Msaa::Off, Msaa::Game][i.min(1)],
@@ -134,7 +136,6 @@ pub fn set_seg(s: &mut Settings, row: usize, i: usize) {
 /// A slider row's value: (fraction of the track, label, value, min, max, step).
 pub fn slider(s: &Settings, row: usize) -> (f32, u32, u32, u32, u32) {
     match row {
-        0 => ((s.resolution_scale as f32 - 50.0) / 150.0, s.resolution_scale, 50, 200, 10),
         8 => (s.master_volume as f32 / 100.0, s.master_volume, 0, 100, 5),
         9 => (s.music_volume as f32 / 100.0, s.music_volume, 0, 100, 5),
         _ => (s.effects_volume as f32 / 100.0, s.effects_volume, 0, 100, 5),
@@ -143,7 +144,6 @@ pub fn slider(s: &Settings, row: usize) -> (f32, u32, u32, u32, u32) {
 
 pub fn set_slider(s: &mut Settings, row: usize, v: u32) {
     match row {
-        0 => s.resolution_scale = v.clamp(50, 200),
         8 => s.master_volume = v.min(100),
         9 => s.music_volume = v.min(100),
         10 => s.effects_volume = v.min(100),

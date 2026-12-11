@@ -24,7 +24,9 @@ struct Params {
     log_bpp: u32,
     // Multisampled sources: the host samples to average (bit i = sample i).
     samples: u32,
-    _pad: u32,
+    // Source pixels per destination texel, per axis (the resolution scale;
+    // 0 or 1: one).
+    res: u32,
 }
 @group(0) @binding(0) var<storage, read_write> mem: array<u32>;
 @group(0) @binding(1) var src_image: texture_2d<f32>;
@@ -95,8 +97,21 @@ fn pack_hi(c: vec4<f32>) -> u32 {
     }
 }
 
-fn load_src(at: vec2<i32>) -> vec4<f32> {
+fn load1(at: vec2<i32>) -> vec4<f32> {
     return textureLoad(src_image, at, 0);
+}
+
+// The res x res block of a scaled target, averaged (at = 1x coordinates).
+fn load_src(at: vec2<i32>) -> vec4<f32> {
+    let r = i32(max(p.res, 1u));
+    if (r == 1) { return load1(at); }
+    var sum = vec4<f32>(0.0);
+    for (var dy = 0; dy < r; dy++) {
+        for (var dx = 0; dx < r; dx++) {
+            sum += load1(at * r + vec2<i32>(dx, dy));
+        }
+    }
+    return sum / f32(r * r);
 }
 
 fn texel(at: vec2<i32>) -> vec4<f32> {
@@ -166,7 +181,9 @@ struct Params {
     log_bpp: u32,
     // Multisampled sources: the host samples to average (bit i = sample i).
     samples: u32,
-    _pad: u32,
+    // Source pixels per destination texel, per axis (the resolution scale;
+    // 0 or 1: one).
+    res: u32,
 }
 @group(0) @binding(0) var<storage, read_write> mem: array<u32>;
 @group(0) @binding(1) var depth_image: texture_depth_2d;
@@ -203,7 +220,8 @@ UNORM24
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= p.size.x || id.y >= p.size.y) { return; }
-    let at = p.src + vec2<i32>(id.xy);
+    // A scaled target: the block's first pixel (depth isn't averaged).
+    let at = (p.src + vec2<i32>(id.xy)) * i32(max(p.res, 1u));
     let d = textureLoad(depth_image, at, 0);
     let s = textureLoad(stencil_image, at, 0).x & 0xFFu;
 

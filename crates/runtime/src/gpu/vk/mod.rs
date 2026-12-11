@@ -19,6 +19,7 @@ mod edram;
 pub mod hazards;
 pub mod index_cache;
 pub mod lazy;
+mod scaled;
 pub mod present;
 pub mod host_shaders;
 pub mod spirv;
@@ -80,6 +81,55 @@ fn msaa_switch_schedule(frame: u64) {
     }
 }
 
+/// The overlay's Settings > Resolution: render targets (and resolved
+/// textures, and the presented frame) at this multiple of the game's size.
+/// Applied at the next frame boundary (`Renderer::switch_scale`).
+static RES_SETTING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+pub const MAX_SCALE: u32 = 4;
+
+pub fn set_resolution_setting(scale: u32) {
+    RES_SETTING.store(scale.clamp(1, MAX_SCALE), Ordering::Relaxed);
+}
+
+/// `ITC_RES_SCALE=1..4` in the environment wins over the setting.
+fn res_env() -> Option<u32> {
+    static ENV: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("ITC_RES_SCALE").ok().and_then(|v| v.trim().parse().ok()).map(|v: u32| v.clamp(1, MAX_SCALE)))
+}
+
+/// The scale wanted now. Above 1 only with the D3D mirror: surfaces are
+/// then independent images, with no EDRAM overlaps to emulate.
+fn res_wanted() -> u32 {
+    let s = res_env().unwrap_or_else(|| RES_SETTING.load(Ordering::Relaxed));
+    if s > 1 && !crate::d3d::mirror() {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| tracing::warn!("[vk] resolution {s}x needs the D3D mirror (ITC_D3D_MIRROR=0): staying at 1x"));
+        return 1;
+    }
+    s
+}
+
+/// `ITC_RES_SWITCH=frame:scale,...`: sets the Resolution setting at those
+/// presented frames, as the overlay would (a test hook for the live switch).
+fn res_switch_schedule(frame: u64) {
+    static PLAN: std::sync::OnceLock<Vec<(u64, u32)>> = std::sync::OnceLock::new();
+    let plan = PLAN.get_or_init(|| {
+        let v = std::env::var("ITC_RES_SWITCH").unwrap_or_default();
+        v.split(',')
+            .filter_map(|e| {
+                let (f, m) = e.trim().split_once(':')?;
+                Some((f.parse().ok()?, m.trim().parse().ok()?))
+            })
+            .collect()
+    });
+    for &(f, scale) in plan {
+        if f == frame {
+            tracing::info!("[vk] ITC_RES_SWITCH: frame {frame}: resolution {scale}x");
+            set_resolution_setting(scale);
+        }
+    }
+}
+
 const RING_SIZE: u64 = 256 << 20;
 const READBACK_SIZE: u64 = 64 << 20;
 /// Sets per descriptor pool (pools are recycled per batch).
@@ -118,6 +168,9 @@ struct RenderTarget {
     /// Host samples per pixel (1, 2, 4: the EDRAM MSAA mode, or 1 with
     /// MSAA off).
     samples: u32,
+    /// The image is `scale` times `width` x `height` (the resolution
+    /// scale); everything else counts in the game's pixels.
+    scale: u32,
     edram: edram::Use,
 }
 
@@ -154,6 +207,8 @@ struct Texture {
     /// every frame (no page protection) until frame `hash_until`.
     cpu_streak: u8,
     hash_until: u64,
+    /// Loaded from a scaled surface: the surface's version then.
+    scaled_version: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -171,6 +226,8 @@ struct TexKey {
     packed: bool,
     levels: u32,
     signed: bool,
+    /// 1, or the resolution scale of a texture loaded from a scaled surface.
+    scale: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -242,6 +299,9 @@ struct Readback {
     width: u32,
     height: u32,
     format: vk::Format,
+    /// Copied from a scaled target: `scale` x the size; each texel takes
+    /// its block's first pixel.
+    scale: u32,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -273,6 +333,8 @@ struct Stats {
     textures_hashed: u64,
     /// Textures untiled on the GPU from resolve output.
     textures_gpu: u64,
+    /// Loaded from scaled surfaces (resolution scale).
+    textures_scaled: u64,
     /// Textures found unwritten since their last check (`watch`).
     textures_clean: u64,
     /// Set 1 descriptor sets written.
@@ -406,7 +468,8 @@ struct ResolveParams {
     log_bpp: u32,
     /// Multisampled sources: host samples averaged (bit i = sample i).
     samples: u32,
-    _pad: u32,
+    /// Source pixels per destination texel per axis (the resolution scale).
+    res: u32,
 }
 
 pub struct Renderer {
@@ -484,6 +547,13 @@ pub struct Renderer {
     present: present::PresentRing,
     /// Index lists kept on the GPU (None: ITC_INDEX_CACHE=0 or no memory).
     index_cache: Option<index_cache::IndexCache>,
+    /// Resolve destinations at the resolution scale, by 1x base (`scaled.rs`).
+    scaled: HashMap<u32, scaled::ScaledSurface>,
+    /// Freed surfaces waiting for the GPU: (timeline value, buffer, memory).
+    scaled_dead: Vec<(u64, vk::Buffer, vk::DeviceMemory)>,
+    scaled_version: u64,
+    /// The current draw's texture fetch slots bound from scaled surfaces.
+    scaled_slots: u32,
     hazards: hazards::Hazards,
     frame: u64,
     stats: Stats,
@@ -514,6 +584,8 @@ pub struct Renderer {
     msaa: bool,
     /// The device and the compute resolve can do multisampled targets.
     msaa_capable: bool,
+    /// The resolution scale render targets have now (`res_wanted`).
+    scale: u32,
     /// EDRAM transfers across formats and sample counts (None: overlaps
     /// of different formats are only counted).
     transfer: Option<edram::Transfer>,
@@ -1014,6 +1086,10 @@ impl Renderer {
                 shadow_valid: Vec::new(),
                 lazy: Default::default(),
                 present: Default::default(),
+                scaled: HashMap::default(),
+                scaled_dead: Vec::new(),
+                scaled_version: 0,
+                scaled_slots: 0,
                 index_cache: if index_cache::enabled() {
                     index_cache::IndexCache::new(&gpu).map_err(|e| tracing::warn!("[vk] no index cache: {e:#}")).ok()
                 } else {
@@ -1042,6 +1118,7 @@ impl Renderer {
                 prims: [[0; 2]; 32],
                 msaa,
                 msaa_capable,
+                scale: res_wanted(),
                 transfer,
                 overlaps_converted: 0,
                 overlay_timer: crate::overlay::vk::GpuTimer::new(&gpu.instance, gpu._physical, gpu.family, &gpu.device),
@@ -1349,7 +1426,8 @@ impl Renderer {
         for rb in std::mem::take(&mut self.readbacks) {
             let bpp = format_bytes(rb.format) as usize;
             let base = unsafe { self.readback.ptr.add(rb.offset as usize) };
-            let data = unsafe { std::slice::from_raw_parts(base, rb.width as usize * rb.height as usize * bpp) };
+            let q = rb.scale.max(1) as i64;
+            let data = unsafe { std::slice::from_raw_parts(base, (rb.width as usize * rb.height as usize) * (q * q) as usize * bpp) };
             let (x0, y0, _, _) = rb.resolve.rect;
             let (w, h) = (rb.width as i64, rb.height as i64);
             resolve::write_rect(&rb.resolve, |x, y| {
@@ -1357,7 +1435,7 @@ impl Renderer {
                 if sx < 0 || sy < 0 || sx >= w || sy >= h {
                     return [0.0; 4];
                 }
-                let i = (sy * w + sx) as usize * bpp;
+                let i = (sy * q * w * q + sx * q) as usize * bpp;
                 decode_texel(rb.format, &data[i..i + bpp])
             });
         }
@@ -1393,7 +1471,7 @@ impl Renderer {
         for key in keys {
             let o = self.rts.remove(&key).unwrap();
             self.render_target(key)?;
-            if o.edram.rows > 0 && self.transfer.is_some() {
+            if o.edram.rows > 0 && self.transfer.is_some() && self.scale == 1 {
                 let (lo, hi) = edram::tile_range(&key, o.edram.rows);
                 let to = self.rts[&key].side();
                 if self.edram_transfer_sides(key, o.side(), key, to, lo, hi)? {
@@ -1429,9 +1507,52 @@ impl Renderer {
         Ok(())
     }
 
+    /// Settings > Resolution changed: every render target gets a new image
+    /// at the new scale, created on its next use. Contents aren't carried
+    /// over (one frame may show it). Runs at a frame boundary; waits once
+    /// for the GPU before freeing the old images.
+    fn switch_scale(&mut self, scale: u32) -> Result<()> {
+        let t0 = std::time::Instant::now();
+        self.begin()?;
+        self.end_pass();
+        self.flush_tracked_pass();
+        let old: Vec<RenderTarget> = self.rts.drain().map(|(_, rt)| rt).collect();
+        let from = self.scale;
+        self.scale = scale;
+        self.last_draw_state = None;
+        // The old images may still be in use by batches in flight.
+        self.submit(true)?;
+        self.drop_scaled();
+        self.drop_free_present_slots();
+        unsafe {
+            let d = &self.gpu.device;
+            for rt in &old {
+                for v in [rt.view, rt.srgb_view, rt.depth_view, rt.stencil_view] {
+                    if v != vk::ImageView::null() {
+                        d.destroy_image_view(v, None);
+                    }
+                }
+                d.destroy_image(rt.image, None);
+                d.free_memory(rt.memory, None);
+            }
+        }
+        tracing::info!(
+            "[vk] resolution {from}x -> {scale}x at frame {}: {} targets dropped in {:.1} ms",
+            self.frame,
+            old.len(),
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok(())
+    }
+
     fn render_target(&mut self, key: RtKey) -> Result<&RenderTarget> {
         if !self.rts.contains_key(&key) {
             let (w, h) = Self::rt_size(&key);
+            let scale = self.scale;
+            let max = self.gpu.limits.max_image_dimension2_d;
+            if w * scale > max || h * scale > max {
+                return Err(anyhow!("render target {key:X?} at {scale}x ({}x{}) is over the device's {max}", w * scale, h * scale));
+            }
             let (format, usage, aspect) = if key.is_depth() {
                 (
                     if key.format & 1 == 0 { self.gpu.d24s8 } else { vk::Format::D32_SFLOAT_S8_UINT },
@@ -1445,7 +1566,7 @@ impl Renderer {
             let mutable = format == vk::Format::R8G8B8A8_UNORM;
             let flags = if mutable { vk::ImageCreateFlags::MUTABLE_FORMAT } else { vk::ImageCreateFlags::empty() };
             let samples = if self.msaa { 1 << key.msaa.min(2) } else { 1 };
-            let (image, memory, view) = self.gpu.image_aspect(format, w, h, samples, usage, aspect, flags)?;
+            let (image, memory, view) = self.gpu.image_aspect(format, w * scale, h * scale, samples, usage, aspect, flags)?;
             let sub_view = |format: vk::Format, aspect: vk::ImageAspectFlags| unsafe {
                 self.gpu.device.create_image_view(
                     &vk::ImageViewCreateInfo::default()
@@ -1480,7 +1601,7 @@ impl Renderer {
                 }
             }
             self.barrier();
-            tracing::info!("[vk] render target {key:X?}: {format:?} {w}x{h}, {samples} sample(s)");
+            tracing::info!("[vk] render target {key:X?}: {format:?} {w}x{h}, {samples} sample(s){}", if scale > 1 { format!(", at {scale}x") } else { String::new() });
             self.rts.insert(
                 key,
                 RenderTarget {
@@ -1494,6 +1615,7 @@ impl Renderer {
                     depth_view,
                     stencil_view,
                     samples,
+                    scale,
                     edram: Default::default(),
                 },
             );
@@ -1610,7 +1732,7 @@ impl Renderer {
             if let Some(k) = c {
                 let rt = &self.rts[k];
                 a = a.image_view(if key.gamma[i] && rt.srgb_view != vk::ImageView::null() { rt.srgb_view } else { rt.view });
-                (w, h) = (w.min(rt.width), h.min(rt.height));
+                (w, h) = (w.min(rt.width * rt.scale), h.min(rt.height * rt.scale));
             }
             colors.push(a);
         }
@@ -1622,7 +1744,7 @@ impl Renderer {
                 .image_layout(vk::ImageLayout::GENERAL)
                 .load_op(vk::AttachmentLoadOp::LOAD)
                 .store_op(vk::AttachmentStoreOp::STORE);
-            (w, h) = (w.min(rt.width), h.min(rt.height));
+            (w, h) = (w.min(rt.width * rt.scale), h.min(rt.height * rt.scale));
         }
         let mut info = vk::RenderingInfo::default()
             .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: w, height: h } })
@@ -1762,7 +1884,14 @@ impl Renderer {
             packed: t.packed_mips,
             levels: layout.level_count(),
             signed,
+            scale: 1,
         };
+        if self.scale > 1
+            && let Some(skey) = self.scaled_texture(&t, layout, key, signed)?
+        {
+            self.scaled_slots |= 1 << slot;
+            return self.texture_view(skey, &t);
+        }
         let ranges: &[(u32, u32)] = &memo.1;
         let frame = self.frame;
         if hazards::on() {
@@ -1867,7 +1996,12 @@ impl Renderer {
                 tex.checked_gen = self.resolve_gen;
             }
         }
-        let sampler = self.sampler(&t)?;
+        self.texture_view(key, &t)
+    }
+
+    /// The view of texture `key` with `t`'s swizzle, and `t`'s sampler.
+    fn texture_view(&mut self, key: TexKey, t: &TextureFetch) -> Result<Option<(vk::ImageView, vk::Sampler)>> {
+        let sampler = self.sampler(t)?;
         let Some(tex) = self.textures.get_mut(&key) else {
             return Ok(None);
         };
@@ -1969,6 +2103,7 @@ impl Renderer {
                 watch_gen: 0,
                 cpu_streak: 0,
                 hash_until: 0,
+                scaled_version: 0,
             },
         );
         Ok(())
@@ -2029,9 +2164,15 @@ impl Renderer {
 
     /// One dispatch of the bound untile pipeline (ring space ensured).
     fn dispatch_untile(&mut self, params: &UntileParams) -> Result<()> {
-        let (shadow, scratch, set_layout, playout) = {
+        let shadow = self.resolve_cs.as_ref().unwrap().shadow;
+        self.dispatch_untile_from(params, shadow)
+    }
+
+    /// The same, reading `src` (the shadow, or a scaled surface).
+    fn dispatch_untile_from(&mut self, params: &UntileParams, shadow: vk::Buffer) -> Result<()> {
+        let (scratch, set_layout, playout) = {
             let c = self.resolve_cs.as_ref().unwrap();
-            (c.shadow, c.scratch, c.untile_set_layout, c.untile_layout)
+            (c.scratch, c.untile_set_layout, c.untile_layout)
         };
         let bytes = unsafe { std::slice::from_raw_parts(params as *const _ as *const u8, std::mem::size_of::<UntileParams>()) };
         let off = self.ring.alloc(bytes.len() as u64, self.ubo_align).unwrap();
@@ -2175,10 +2316,12 @@ impl Renderer {
     /// The viewport for a target of `tw` x `th`: 8192 square (a power of two,
     /// so pixels to NDC and back is exact up to the offset) when the device
     /// allows it, else the target size.
+    /// In the game's pixels: the Vulkan viewport is `scale` times this.
     fn viewport_size(&self, tw: u32, th: u32) -> (u32, u32) {
         const V: u32 = 8192;
         let l = &self.gpu.limits;
-        if l.max_viewport_dimensions[0] >= V && l.max_viewport_dimensions[1] >= V && l.viewport_bounds_range[1] >= V as f32 && tw <= V && th <= V {
+        let vs = V * self.scale;
+        if l.max_viewport_dimensions[0] >= vs && l.max_viewport_dimensions[1] >= vs && l.viewport_bounds_range[1] >= vs as f32 && tw <= V && th <= V {
             (V, V)
         } else {
             (tw, th)
@@ -2316,6 +2459,7 @@ impl Renderer {
         }
 
         // Vertex data (mirror path) and textures.
+        self.scaled_slots = 0;
         // Reused across draws (no allocation per draw).
         let mut tex_bindings = std::mem::take(&mut self.scratch_bindings);
         tex_bindings.clear();
@@ -2395,6 +2539,9 @@ impl Renderer {
             color_clamp: clamps,
             point_size_xy: point_xy,
             point_minmax,
+            res_scale: self.scale as f32,
+            scaled_textures: self.scaled_slots,
+            _pad2: [0.0; 2],
         };
         if self.test_modules.is_some() {
             if textured_test {
@@ -2512,6 +2659,9 @@ impl Renderer {
             regs::scissor(regs[regs::PA_SC_SCREEN_SCISSOR_TL as usize], regs[regs::PA_SC_SCREEN_SCISSOR_BR as usize]);
         let (x0, y0) = (x0.max(ax0).clamp(0, tw as i32), y0.max(ay0).clamp(0, th as i32));
         let (x1, y1) = (x1.min(ax1).clamp(x0, tw as i32), y1.min(ay1).clamp(y0, th as i32));
+        // The image's pixels from here on (the resolution scale).
+        let sc_ = self.scale;
+        let (svw, svh) = (vw * sc_, vh * sc_);
         if self.tracked_pass != Some(pass) {
             self.flush_tracked_pass();
             for k in pass.colors.into_iter().flatten().chain(pass.depth) {
@@ -2544,12 +2694,15 @@ impl Renderer {
         let back = if dc.backface_enable { sop(dc.stencil_func_bf, dc.stencil_fail_bf, dc.stencil_zpass_bf, dc.stencil_zfail_bf) } else { front };
         let has_depth = pass.depth.is_some();
         let (br, bm, bw) = if dc.backface_enable { (bref, bmask, bwmask) } else { (sref, smask, swmask) };
+        let (x0, y0, x1, y1) = (x0 * sc_ as i32, y0 * sc_ as i32, x1 * sc_ as i32, y1 * sc_ as i32);
+        // Depth slopes per (scaled) pixel are 1/scale as steep.
+        let bias_slope = bias_scale / 16.0 * sc_ as f32;
         let state = DrawState {
             pipeline,
             sets: [self.set0, set1],
             offsets,
             index_buffer,
-            viewport: [vw, vh],
+            viewport: [svw, svh],
             scissor: [x0, y0, x1, y1],
             blend: [0, 1, 2, 3].map(|i| regs::f(regs, regs::RB_BLEND_RED + i).to_bits()),
             cull,
@@ -2558,7 +2711,7 @@ impl Renderer {
             stencil: has_depth && dc.stencil_enable,
             ops: [front, back],
             masks: [(sref, smask, swmask), (br, bm, bw)],
-            bias: [(bias_offset * 16_777_216.0).to_bits(), (bias_scale / 16.0).to_bits()],
+            bias: [(bias_offset * 16_777_216.0).to_bits(), bias_slope.to_bits()],
         };
         // Only what differs from the previous draw in this command buffer
         // (Vulkan keeps bound and dynamic state across draws and passes).
@@ -2575,7 +2728,7 @@ impl Renderer {
                 d.cmd_bind_index_buffer(self.cmd, index_buffer, 0, vk::IndexType::UINT32);
             }
             if changed(&|l| l.viewport != state.viewport) {
-                d.cmd_set_viewport(self.cmd, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: vw as f32, height: vh as f32, min_depth: 0.0, max_depth: 1.0 }]);
+                d.cmd_set_viewport(self.cmd, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: svw as f32, height: svh as f32, min_depth: 0.0, max_depth: 1.0 }]);
             }
             if changed(&|l| l.scissor != state.scissor) {
                 d.cmd_set_scissor(
@@ -2614,7 +2767,7 @@ impl Renderer {
                 d.cmd_set_stencil_write_mask(self.cmd, vk::StencilFaceFlags::BACK, bw);
             }
             if changed(&|l| l.bias != state.bias) {
-                d.cmd_set_depth_bias(self.cmd, bias_offset * 16_777_216.0, 0.0, bias_scale / 16.0);
+                d.cmd_set_depth_bias(self.cmd, bias_offset * 16_777_216.0, 0.0, bias_slope);
             }
             d.cmd_draw_indexed(self.cmd, index_count, 1, first_index, 0, 0);
         }
@@ -2691,14 +2844,8 @@ impl Renderer {
                 scale: 2f32.powi(r.dest.exp_bias),
                 log_bpp,
                 samples: sample_mask,
-                _pad: 0,
+                res: self.rts[&src_key].scale,
             };
-            let bytes = unsafe { std::slice::from_raw_parts(&params as *const _ as *const u8, std::mem::size_of::<ResolveParams>()) };
-            self.ensure_ring(bytes.len() as u64 + self.ubo_align)?;
-            self.begin()?;
-            self.end_pass();
-            let off = self.ring.alloc(bytes.len() as u64, self.ubo_align).unwrap();
-            self.ring.write(off, bytes);
             // The destination span in the shadow: what the dispatch won't
             // overwrite comes from guest memory first (unless a resolve this
             // frame left it there), then the span goes back whole.
@@ -2723,43 +2870,10 @@ impl Renderer {
                 self.dirty = true;
                 self.barrier();
             }
-            let (view, stencil_view) = {
-                let rt = &self.rts[&src_key];
-                if depth { (rt.depth_view, rt.stencil_view) } else { (rt.view, vk::ImageView::null()) }
-            };
-            let (set_layout, pipeline, playout) = {
-                let c = self.resolve_cs.as_ref().unwrap();
-                match (depth, samples > 1) {
-                    (true, false) => (c.depth_set_layout, c.depth_pipeline, c.depth_layout),
-                    (true, true) => (c.depth_set_layout, c.depth_ms_pipeline, c.depth_layout),
-                    (false, false) => (c.set_layout, c.pipeline, c.layout),
-                    (false, true) => (c.set_layout, c.ms_pipeline, c.layout),
-                }
-            };
-            let set = self.alloc_set(set_layout)?;
-            let d = &self.gpu.device;
-            let buf = [vk::DescriptorBufferInfo { buffer: shadow, offset: 0, range: vk::WHOLE_SIZE }];
-            let img = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }];
-            let stencil = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: stencil_view, image_layout: vk::ImageLayout::GENERAL }];
-            let ubo = [vk::DescriptorBufferInfo { buffer: self.ring.buffer, offset: off, range: bytes.len() as u64 }];
-            let mut writes = vec![
-                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buf),
-                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&img),
-                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&ubo),
-            ];
-            if depth {
-                writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(3).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&stencil));
+            self.dispatch_resolve(&params, shadow, src_key, depth, samples)?;
+            if self.scale > 1 {
+                self.scaled_resolve(&params, start, end, height, src_key, depth, samples)?;
             }
-            unsafe {
-                d.update_descriptor_sets(&writes, &[]);
-                d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-                d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, playout, 0, &[set], &[]);
-                // 8/16 bpp: one invocation per word of 4 or 2 texels.
-                let groups_x = if log_bpp >= 2 { w.div_ceil(8) } else { ((x0 as u32 % (4 >> log_bpp)) + w).div_ceil(4 >> log_bpp).div_ceil(8) };
-                d.cmd_dispatch(self.cmd, groups_x, h.div_ceil(8), 1);
-            }
-            self.dirty = true;
-            self.barrier();
             watch::mark_written(start, end);
             if !self.keep_lazy(start, end) {
                 self.copy_to_guest(shadow, &[vk::BufferCopy { src_offset: start as u64, dst_offset: start as u64, size: (end - start) as u64 }]);
@@ -2778,8 +2892,9 @@ impl Renderer {
         } else if copy && !depth && w > 0 && h > 0 && sx >= 0 && sy >= 0 {
             let w = w.min(iw.saturating_sub(sx as u32));
             let h = h.min(ih.saturating_sub(sy as u32));
+            let q = self.rts[&src_key].scale;
             let bpp = format_bytes(format) as u64;
-            let size = w as u64 * h as u64 * bpp;
+            let size = (w * q) as u64 * (h * q) as u64 * bpp;
             let offset = match self.readback.alloc(size, 16) {
                 Some(o) => o,
                 None => {
@@ -2792,12 +2907,12 @@ impl Renderer {
             let region = vk::BufferImageCopy::default()
                 .buffer_offset(offset)
                 .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
-                .image_offset(vk::Offset3D { x: sx, y: sy, z: 0 })
-                .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+                .image_offset(vk::Offset3D { x: sx * q as i32, y: sy * q as i32, z: 0 })
+                .image_extent(vk::Extent3D { width: w * q, height: h * q, depth: 1 });
             unsafe { self.gpu.device.cmd_copy_image_to_buffer(self.cmd, image, vk::ImageLayout::GENERAL, self.readback.buffer, &[region]) };
             let mut rr = r;
             rr.rect = (x0, y0, x0 + w as i32, y0 + h as i32);
-            self.readbacks.push(Readback { resolve: rr, offset, width: w, height: h, format });
+            self.readbacks.push(Readback { resolve: rr, offset, width: w, height: h, format, scale: q });
             let start = r.dest_base & 0x1FFF_FFFF;
             let bpp = resolve::dest_bpp(r.dest.format).unwrap_or(4);
             let height = if r.dest_height != 0 { r.dest_height } else { y0 as u32 + h };
@@ -2832,6 +2947,56 @@ impl Renderer {
         Ok(true)
     }
 
+    /// Runs the resolve shader for `p` from target `src_key` into `dest`
+    /// (the shadow, or a scaled surface).
+    fn dispatch_resolve(&mut self, p: &ResolveParams, dest: vk::Buffer, src_key: RtKey, depth: bool, samples: u32) -> Result<()> {
+        let bytes = unsafe { std::slice::from_raw_parts(p as *const _ as *const u8, std::mem::size_of::<ResolveParams>()) };
+        self.ensure_ring(bytes.len() as u64 + self.ubo_align)?;
+        self.begin()?;
+        self.end_pass();
+        let off = self.ring.alloc(bytes.len() as u64, self.ubo_align).unwrap();
+        self.ring.write(off, bytes);
+        let (view, stencil_view) = {
+            let rt = &self.rts[&src_key];
+            if depth { (rt.depth_view, rt.stencil_view) } else { (rt.view, vk::ImageView::null()) }
+        };
+        let (set_layout, pipeline, playout) = {
+            let c = self.resolve_cs.as_ref().unwrap();
+            match (depth, samples > 1) {
+                (true, false) => (c.depth_set_layout, c.depth_pipeline, c.depth_layout),
+                (true, true) => (c.depth_set_layout, c.depth_ms_pipeline, c.depth_layout),
+                (false, false) => (c.set_layout, c.pipeline, c.layout),
+                (false, true) => (c.set_layout, c.ms_pipeline, c.layout),
+            }
+        };
+        let set = self.alloc_set(set_layout)?;
+        let d = &self.gpu.device;
+        let buf = [vk::DescriptorBufferInfo { buffer: dest, offset: 0, range: vk::WHOLE_SIZE }];
+        let img = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }];
+        let stencil = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: stencil_view, image_layout: vk::ImageLayout::GENERAL }];
+        let ubo = [vk::DescriptorBufferInfo { buffer: self.ring.buffer, offset: off, range: bytes.len() as u64 }];
+        let mut writes = vec![
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buf),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&img),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&ubo),
+        ];
+        if depth {
+            writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(3).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&stencil));
+        }
+        let (w, h, x0, log_bpp) = (p.size[0], p.size[1], p.dst[0], p.log_bpp);
+        unsafe {
+            d.update_descriptor_sets(&writes, &[]);
+            d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+            d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, playout, 0, &[set], &[]);
+            // 8/16 bpp: one invocation per word of 4 or 2 texels.
+            let groups_x = if log_bpp >= 2 { w.div_ceil(8) } else { ((x0 % (4 >> log_bpp)) + w).div_ceil(4 >> log_bpp).div_ceil(8) };
+            d.cmd_dispatch(self.cmd, groups_x, h.div_ceil(8), 1);
+        }
+        self.dirty = true;
+        self.barrier();
+        Ok(())
+    }
+
     /// Clears `rect` (x, y, w, h in pixels) of a target, bringing the rest
     /// of its rows up to date first (a partial write).
     fn clear_rect(&mut self, key: RtKey, rect: (i32, i32, u32, u32), value: vk::ClearValue) -> Result<()> {
@@ -2850,7 +3015,8 @@ impl Renderer {
         self.rt_sync(key, y1)?;
         self.rt_written(key, y1);
         let rt = &self.rts[&key];
-        let area = vk::Rect2D { offset: vk::Offset2D { x: x0 as i32, y: y0 as i32 }, extent: vk::Extent2D { width: x1 - x0, height: y1 - y0 } };
+        let q = rt.scale;
+        let area = vk::Rect2D { offset: vk::Offset2D { x: (x0 * q) as i32, y: (y0 * q) as i32 }, extent: vk::Extent2D { width: (x1 - x0) * q, height: (y1 - y0) * q } };
         let attachment = vk::RenderingAttachmentInfo::default()
             .image_view(rt.view)
             .image_layout(vk::ImageLayout::GENERAL)
@@ -2978,7 +3144,7 @@ impl Backend for Renderer {
         // Overlay hook: the stats panel's draw counters, VRAM, Vulkan version.
         crate::overlay::vk::renderer_frame(&self.gpu.instance, self.gpu._physical, s.drawn, s.resolves, self.pipelines.len(), self.textures.len());
         let line = format!(
-            "frame {frame}: {} drawn, {} skipped (shader {}, other {}), {} no-op, {} resolves, {} pipelines, {} textures uploaded ({} on the GPU, {} hashed); {} submits, {} GPU fences, {} waits ({} for textures); ms: draws {:.1} (textures {:.1}: hash {:.1}, untile {:.1}) resolves {:.1} submits {:.1} waits {:.1}; of draws: sync {:.1} idx {:.1} consts {:.1} set1 {:.1} record {:.1}; watch: {} clean, protect {:.2} ms, faults {}; {} set1 writes; gpu {:.1}",
+            "frame {frame}: {} drawn, {} skipped (shader {}, other {}), {} no-op, {} resolves, {} pipelines, {} textures uploaded ({} on the GPU, {} scaled, {} hashed); {} submits, {} GPU fences, {} waits ({} for textures); ms: draws {:.1} (textures {:.1}: hash {:.1}, untile {:.1}) resolves {:.1} submits {:.1} waits {:.1}; of draws: sync {:.1} idx {:.1} consts {:.1} set1 {:.1} record {:.1}; watch: {} clean, protect {:.2} ms, faults {}; {} set1 writes; gpu {:.1}",
             s.drawn,
             s.skipped_shader + s.skipped_other,
             s.skipped_shader,
@@ -2988,6 +3154,7 @@ impl Backend for Renderer {
             s.pipelines,
             s.textures_uploaded,
             s.textures_gpu,
+            s.textures_scaled,
             s.textures_hashed,
             s.submits,
             s.fences,
@@ -3021,12 +3188,20 @@ impl Backend for Renderer {
         // Every texture is checked again next frame anyway.
         self.resolved.clear();
         self.shadow_valid.clear();
+        self.reclaim_scaled();
         // Overlay hook: Settings > MSAA, applied between frames.
         msaa_switch_schedule(frame);
         let want = self.msaa_capable && msaa_wanted();
         if want != self.msaa {
             if let Err(e) = self.switch_msaa(want) {
                 self.log_once(format!("MSAA switch failed: {e:#}"));
+            }
+        }
+        res_switch_schedule(frame);
+        let want = res_wanted();
+        if want != self.scale {
+            if let Err(e) = self.switch_scale(want) {
+                self.log_once(format!("resolution switch failed: {e:#}"));
             }
         }
     }
@@ -3089,6 +3264,14 @@ impl Drop for Renderer {
                 d.destroy_shader_module(m, None);
             }
             d.destroy_shader_module(self.gs, None);
+            for (_, sf) in self.scaled.drain() {
+                d.destroy_buffer(sf.buffer, None);
+                d.free_memory(sf.memory(), None);
+            }
+            for (_, b, m) in self.scaled_dead.drain(..) {
+                d.destroy_buffer(b, None);
+                d.free_memory(m, None);
+            }
             if let Some(c) = self.index_cache.take() {
                 c.destroy(d);
             }

@@ -802,3 +802,23 @@ Single 10 s runs vary: the same "before" setup measured 95.7 to 118 frames/s at 
   waits for the CP each frame, so at 240 a frame over 4.17 ms drops to two vblanks. Remaining CP
   time is PM4 decoding, shader state loads and the driver; step 6 of the D3D mirror removes the
   decoding.
+
+## Resolution scale (2026-12-12)
+The overlay's "Resolution" row (1x, 2x, 3x, 4x; was a SOON slider in percent) renders at that
+multiple of 1280x720 and presents the larger frame; applied live at the next frame. Design in
+`docs/plans/gpu-renderer.md` (Resolution scale): scaled render targets, 1x resolves into guest memory
+as before, plus a scaled copy of each resolve destination that textures and the swap use.
+
+- **Checked:** 1x unchanged: attract race frames 2400-2520 of the new build byte-identical (at a
+  1-frame offset) to the main binary's for two of three runs; the third (a short run under load)
+  got a variant no run of either binary showed. The attract race has more than two variants (filter
+  and camera vary with load timing; five main-binary runs gave four), so compare against several
+  reference runs, with `ITC_MENU_RATE=off`. 2x/3x/4x: attract race, title, menus, car shop (its 3D
+  preview is rendered to a texture), movies, story race with HUD all correct and sharper; the 2x race
+  box-downsampled to 720p differs from 1x by 3-5 levels mean (finer geometry and texture detail).
+  Validation layer at 2x: no messages. Live switches 1x-4x-1x-2x-3x-1x mid-race: no glitched frame.
+  Tests pass (xenos adds a `SystemConstants` layout test).
+- **Cost** (attract race, 120 cap): 1x and 2x hold 120 (GPU 2.2 and 4.2 ms); 3x 86 frames/s (GPU
+  9.0 ms), 4x 61 (GPU 15.1 ms), GPU-bound; GPU memory 0.9 / 1.7 / 2.8 / 4.4 GB.
+- **Left:** see the renderer plan's Left (8/16 bpp destinations and mipmapped textures over resolved
+  memory stay at 1x).

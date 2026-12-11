@@ -8,6 +8,7 @@ use std::sync::Arc;
 /// One host-visible, CPU-cached frame buffer.
 pub(super) struct Slot {
     buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
     ptr: *const u32,
     words: usize,
 }
@@ -63,7 +64,19 @@ impl Renderer {
         if !self.lazy_covers(f.base, last) && !resolved {
             return Ok(None);
         }
-        let words = (f.width * f.height) as usize;
+        // At a resolution scale, the front buffer's scaled surface when it
+        // has one (the frame at the scaled size).
+        let scaled = (self.scale > 1)
+            .then(|| self.scaled_surface(f.base))
+            .flatten()
+            .filter(|s| s.pitch == f.pitch && s.log_bpp == 2 && s.tiled == f.tiled && f.height <= s.rows && f.width <= s.pitch)
+            .map(|s| (s.buffer, s.scale));
+        let (src, q, src_word) = match scaled {
+            Some((buffer, q)) => (Some(buffer), q, 0),
+            None => (None, 1, f.base / 4),
+        };
+        let (width, height) = (f.width * q, f.height * q);
+        let words = (width * height) as usize;
         let Some(slot) = self.present_slot(words)? else {
             return Ok(None);
         };
@@ -72,17 +85,21 @@ impl Renderer {
         self.end_pass();
         self.barrier();
         unsafe { self.gpu.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, self.resolve_cs.as_ref().unwrap().untile_pipeline) };
-        self.dispatch_untile(&UntileParams {
-            src_word: f.base / 4,
-            pitch: f.pitch,
-            width: f.width,
-            height: f.height,
+        let params = UntileParams {
+            src_word,
+            pitch: f.pitch * q,
+            width,
+            height,
             tiled: f.tiled as u32,
             endian: f.endian,
             log_bpb: 2,
-            row_blocks: f.width,
+            row_blocks: width,
             ..Default::default()
-        })?;
+        };
+        match src {
+            Some(buffer) => self.dispatch_untile_from(&params, buffer)?,
+            None => self.dispatch_untile(&params)?,
+        }
         self.barrier();
         let scratch = self.resolve_cs.as_ref().unwrap().scratch;
         let region = [vk::BufferCopy { src_offset: 0, dst_offset: 0, size: words as u64 * 4 }];
@@ -94,7 +111,7 @@ impl Renderer {
         }
         self.barrier();
         self.submit(false)?;
-        Ok(Some(GpuFrame { width: f.width, height: f.height, slot, device: self.gpu.device.clone(), timeline: self.timeline, value: self.submitted }))
+        Ok(Some(GpuFrame { width, height, slot, device: self.gpu.device.clone(), timeline: self.timeline, value: self.submitted }))
     }
 
     /// A slot nobody holds, big enough; None if they're all in use.
@@ -106,9 +123,26 @@ impl Renderer {
         if self.present.slots.len() >= SLOTS {
             return Ok(None);
         }
-        let (buffer, _memory, ptr) = self.gpu.host_buffer(words as u64 * 4, vk::BufferUsageFlags::TRANSFER_DST, true)?;
-        let slot = Arc::new(Slot { buffer, ptr: ptr as *const u32, words });
+        let (buffer, memory, ptr) = self.gpu.host_buffer(words as u64 * 4, vk::BufferUsageFlags::TRANSFER_DST, true)?;
+        let slot = Arc::new(Slot { buffer, memory, ptr: ptr as *const u32, words });
         self.present.slots.push(slot.clone());
         Ok(Some(slot))
+    }
+
+    /// Frees the slots nobody holds (a resolution change: the next frames
+    /// need bigger ones). The caller has waited for the GPU.
+    pub(super) fn drop_free_present_slots(&mut self) {
+        let d = &self.gpu.device;
+        self.present.slots.retain(|s| {
+            if Arc::strong_count(s) > 1 {
+                return true;
+            }
+            unsafe {
+                d.unmap_memory(s.memory);
+                d.destroy_buffer(s.buffer, None);
+                d.free_memory(s.memory, None);
+            }
+            false
+        });
     }
 }

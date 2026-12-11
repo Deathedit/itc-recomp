@@ -968,11 +968,14 @@ impl<'a> Gen<'a> {
             dim != 3 && (f.tf_denorm() || has_off || point || op != FetchOp::TextureFetch);
         if needs_dims {
             self.line(&format!("let td = {cty}(textureDimensions({tex}));"));
+            // In the game's texels (unnormalised coordinates, offsets,
+            // weights): a texture at the resolution scale is that many times td.
+            self.line(&format!("let tdl = td / tex_scale({slot}u);"));
             if f.tf_denorm() {
                 if dim == 0 {
-                    self.line("tc.x = tc.x / td.x;");
+                    self.line("tc.x = tc.x / tdl.x;");
                 } else {
-                    self.line("tc = tc / td;");
+                    self.line("tc = tc / tdl;");
                 }
             }
             if has_off {
@@ -991,7 +994,7 @@ impl<'a> Gen<'a> {
                     ),
                 };
                 if op == FetchOp::TextureFetch {
-                    self.line(&format!("tc = tc + {o} / td;"));
+                    self.line(&format!("tc = tc + {o} / tdl;"));
                 } else {
                     self.line(&format!("let toff = {o};"));
                 }
@@ -1004,7 +1007,7 @@ impl<'a> Gen<'a> {
                     self.line("let tv = vec4<f32>(0.0);");
                 } else {
                     let o = if has_off { " + toff" } else { "" };
-                    self.line(&format!("let tw = fract(tc * td{o} - 0.5);"));
+                    self.line(&format!("let tw = fract(tc * tdl{o} - 0.5);"));
                     let v = match dim {
                         0 => "vec4<f32>(tw.x, 0.0, 0.0, 0.0)",
                         1 => "vec4<f32>(tw, 0.0, 0.0)",
@@ -1466,7 +1469,7 @@ impl<'a> Gen<'a> {
                 };
                 let _ = writeln!(
                     l,
-                    "    {} = vec4<f32>(frag_pos.x * select(-1.0, 1.0, front_facing), frag_pos.y, {zw});",
+                    "    {} = vec4<f32>(frag_pos.x / sys.res_scale * select(-1.0, 1.0, front_facing), frag_pos.y / sys.res_scale, {zw});",
                     r((p as u32).min(63), self.reg_array)
                 );
             }
@@ -1623,6 +1626,9 @@ struct SystemConstants {
     color_clamp: array<vec4<f32>, 4>,
     point_size_xy: vec2<f32>,
     point_minmax: vec2<f32>,
+    res_scale: f32,
+    scaled_textures: u32,
+    pad2: vec2<f32>,
 }
 
 @group(0) @binding(0) var<storage, read> mem: array<u32>;
@@ -1630,6 +1636,12 @@ struct SystemConstants {
 @group(0) @binding(2) var<uniform> bl: BoolLoopConstants;
 @group(0) @binding(3) var<uniform> fk: array<vec4<u32>, 48>;
 @group(0) @binding(4) var<uniform> sys: SystemConstants;
+
+// Texture slots bound at the resolution scale: their sizes in the game's
+// texels are the image's over this.
+fn tex_scale(slot: u32) -> f32 {
+    return select(1.0, sys.res_scale, ((sys.scaled_textures >> slot) & 1u) != 0u);
+}
 "#;
 
 /// ALU and fetch helpers. Xenos multiplies (mul, mad, dp, muls*): 0 times

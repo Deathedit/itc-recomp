@@ -143,6 +143,24 @@ draws are counted and skipped and resolves fill their destination with the last 
   RB_COLOR_CLEAR in the target's format (component i in bits 8i for 32 bpp; 7e3 as its 10:10:10:2 word,
   16-bit fixed ±32), RB_DEPTH_CLEAR (24-bit unorm or 20e4 float, stencil in the low byte). The
   resolved-ranges map invalidates textures.
+- **Resolution scale** (overlay "Resolution" 1x-4x, `ITC_RES_SCALE`; needs the D3D mirror, else 1x).
+  Render targets are `scale` times their size (`RenderTarget::scale`; `width`/`height` stay in game
+  pixels). The NDC transform is computed at 1x; the Vulkan viewport, scissor, clear rectangles and
+  depth-bias slope are multiplied by the scale. A resolve still writes 1x texels to the shadow (the
+  shader averages each scale x scale block; depth takes the block's first pixel), so guest memory,
+  lazy resolves, the CPU readback path and every fallback see what they would at 1x. It also writes
+  the destination at the scale into a **scaled surface** (`vk/scaled.rs`: a device-local buffer laid
+  out at scale x pitch and rows, by destination base; 32/64/128 bpp only), valid while the CPU hasn't
+  written the range since (`watch`). A 2D single-level texture that matches a current surface (base,
+  pitch, tiling, endian, bytes per texel) is untiled from it at the scaled size (`TexKey::scale`,
+  reloaded when the surface's version changes) and its fetch slot is set in
+  `SystemConstants::scaled_textures`: the translator divides `textureDimensions` by `res_scale` for
+  it, so unnormalised coordinates, texel offsets and getWeights count game texels; vPos is divided by
+  `res_scale`. The swap untiles the front buffer from its scaled surface when there is one, so the
+  window (and `ITC_DUMP_FRAMES`) get the frame at the scaled size. A change applies at the next frame
+  boundary: the GPU is waited for and every target, scaled surface and scaled texture is dropped (the
+  game redraws them; no glitched frame seen). Surfaces another base overlaps are dropped; unused ones
+  are freed after 600 frames.
 
 ## Environment
 - `ITC_DUMP_SHADERS=dir`: `vs_/ps_<hash>.bin` (host-order u32 microcode) and the translated `.wgsl`.
@@ -163,6 +181,8 @@ draws are counted and skipped and resolves fill their destination with the last 
 - `ITC_STATE_SKIP=0`: every draw binds and sets all its state, even what the previous draw set.
 - `ITC_RENDER_TIMERS=1`: the `[vk]` frame line splits draw time into sync, indices, constants, set 1 and
   recording (off by default: the clock reads cost ~0.5 ms a race frame).
+- `ITC_RES_SCALE=1..4`: the resolution scale at startup (overrides the setting).
+  `ITC_RES_SWITCH=frame:scale,...`: switch at those frames (tests the live change).
 - `ITC_CP_TIMELINE=a[-b]`: every ring segment of frames a-b (dwords, draws, ms, swap) in `itc.log`.
   `ITC_CP_SLOW=ms`: type-3 packets (and XE_SWAP's parts) that take at least that long.
 
@@ -189,7 +209,19 @@ At `ITC_FRAMERATE=60` (2026-12-03, notes.md "Renderer performance"), attract rac
 | draw recording | ~8.4 ms | 3.8 ms |
 | GPU | 11.4 ms | 7.5 ms (fences deferred to the batch end) |
 
+Resolution scale (2026-12-12, 120 cap, frames 45-59 s; `ITC_RENDER_TIMERS=1`):
+
+| scale | frames/s | GPU ms (mean) | CP busy ms | GPU memory |
+|---|---|---|---|---|
+| 1x (1280x720) | 120 | 2.2 | 2.8 | 0.9 GB |
+| 2x (2560x1440) | 120 | 4.2 | 3.0 | 1.7 GB |
+| 3x (3840x2160) | 86 | 9.0 | 4.0 | 2.8 GB |
+| 4x (5120x2880) | 61 | 15.1 | 3.9 | 4.4 GB |
+
 ## Left
+- Resolution scale: 8/16 bpp resolve destinations have no scaled surface (sampled at 1x); textures
+  with mips, packed mips, cubes, arrays or blocks other than 1x1 over a resolved range load at 1x;
+  a texture fetched at an offset into a surface (not its base) loads at 1x.
 - 1D textures as 2D; mixed per-component signs (signed X picks SNORM for all components; logged);
   DXT3A_AS_1_1_1_1 and other rarely used formats (logged when seen).
 - MSAA: the CPU readback resolve path skips multisampled sources (only without the host import);

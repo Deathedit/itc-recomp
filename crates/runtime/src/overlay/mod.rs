@@ -160,6 +160,7 @@ pub fn init(user: &Path) {
         o.menu_limit_applied = o.settings.menu_limit;
         o.settings.apply_audio(true);
         o.settings.apply_msaa();
+        o.settings.apply_resolution();
         VSYNC.store(o.settings.vsync, Ordering::Relaxed);
         o.achievements.set_profile(user, crate::xam::XUID);
         o.user = Some(user.to_path_buf());
@@ -284,6 +285,7 @@ impl Overlay {
         }
         self.settings.apply_audio(false);
         self.settings.apply_msaa();
+        self.settings.apply_resolution();
         if VSYNC.swap(self.settings.vsync, Ordering::Relaxed) != self.settings.vsync {
             VSYNC_DIRTY.store(true, Ordering::Release);
         }

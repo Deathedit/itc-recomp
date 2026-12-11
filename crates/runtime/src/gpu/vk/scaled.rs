@@ -1,0 +1,288 @@
+//! Resolution scale above 1x: render targets are `scale` times the game's
+//! size (`RenderTarget::scale`). A resolve still writes the 1x texels into
+//! the shadow (each the average of its block), so everything that reads
+//! guest memory sees what it would at 1x. It also writes a **scaled
+//! surface**: the same destination laid out at `scale` times its pitch and
+//! rows, in its own device-local buffer. Textures that are exactly such a
+//! destination, and the swap's front buffer, are loaded from it at the
+//! scaled size while the CPU hasn't written its memory since.
+
+use super::*;
+
+/// A resolve destination at the resolution scale.
+pub(super) struct ScaledSurface {
+    /// 1x texels per row (the destination pitch) and rows (a multiple of 32).
+    pub(super) pitch: u32,
+    pub(super) rows: u32,
+    pub(super) log_bpp: u32,
+    pub(super) tiled: bool,
+    pub(super) endian: u32,
+    pub(super) scale: u32,
+    /// The 1x guest range of the whole surface (physical).
+    pub(super) start: u32,
+    pub(super) end: u32,
+    pub(super) buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    pub(super) size: u64,
+    /// `watch` generation of the last resolve: valid while the CPU hasn't
+    /// written the range since.
+    pub(super) generation: u32,
+    /// Bumped by every resolve into it (textures from it reload).
+    pub(super) version: u64,
+    pub(super) last_frame: u64,
+}
+
+impl ScaledSurface {
+    pub(super) fn memory(&self) -> vk::DeviceMemory {
+        self.memory
+    }
+}
+
+/// Surfaces unused for this many frames are freed.
+const IDLE_FRAMES: u64 = 600;
+
+impl Renderer {
+    /// The scaled surface at `base` if it's current: the CPU hasn't
+    /// written its memory since the last resolve into it.
+    pub(super) fn scaled_surface(&self, base: u32) -> Option<&ScaledSurface> {
+        let s = self.scaled.get(&base)?;
+        (s.scale == self.scale && !watch::cpu_written_since(s.start, s.end, s.generation)).then_some(s)
+    }
+
+    /// The resolve in `p` (already written to the shadow at 1x) again into
+    /// its destination's scaled surface. `start..end` is the 1x span it
+    /// wrote, `height` the destination's rows.
+    pub(super) fn scaled_resolve(&mut self, p: &ResolveParams, start: u32, end: u32, height: u32, src_key: RtKey, depth: bool, samples: u32) -> Result<()> {
+        // The untile shader loads 32, 64 and 128-bit texels only.
+        if p.log_bpp < 2 || !watch::enabled() {
+            return Ok(());
+        }
+        let q = self.scale;
+        let base = p.dest_word * 4;
+        let rows = height.next_multiple_of(32).max(32);
+        let tiled = p.tiled != 0;
+        let fits = self.scaled.get(&base).is_some_and(|s| s.pitch == p.pitch && s.tiled == tiled && s.log_bpp == p.log_bpp && s.scale == q && s.rows >= rows);
+        if !fits {
+            self.new_scaled_surface(base, p.pitch, rows, p.log_bpp, tiled, p.endian)?;
+        }
+        let buffer = self.scaled[&base].buffer;
+        let mut sp = *p;
+        sp.src = [p.src[0] * q as i32, p.src[1] * q as i32];
+        sp.dst = [p.dst[0] * q, p.dst[1] * q];
+        sp.size = [p.size[0] * q, p.size[1] * q];
+        sp.pitch = p.pitch * q;
+        sp.dest_word = 0;
+        sp.res = 1;
+        self.dispatch_resolve(&sp, buffer, src_key, depth, samples)?;
+        // CPU writes from now on make it stale.
+        let g = watch::snapshot();
+        watch::protect(start, end);
+        self.scaled_version += 1;
+        let (version, frame) = (self.scaled_version, self.frame);
+        let s = self.scaled.get_mut(&base).unwrap();
+        s.generation = g;
+        s.endian = p.endian;
+        s.version = version;
+        s.last_frame = frame;
+        Ok(())
+    }
+
+    /// Creates (or grows, keeping the rows written so far: the same pitch
+    /// keeps every texel's offset) the scaled surface at `base`, and drops
+    /// the surfaces another base overlaps.
+    fn new_scaled_surface(&mut self, base: u32, pitch: u32, rows: u32, log_bpp: u32, tiled: bool, endian: u32) -> Result<()> {
+        let q = self.scale;
+        let (start, end, _) = resolve::dest_span(base, pitch, rows, tiled, 1 << log_bpp, (0, 0, pitch, rows));
+        let overlapping: Vec<u32> = self.scaled.iter().filter(|(b, s)| **b != base && s.start < end && start < s.end).map(|(b, _)| *b).collect();
+        let size = (pitch * q).next_multiple_of(32) as u64 * (rows * q) as u64 * (1u64 << log_bpp);
+        let (buffer, memory) = self.gpu.device_buffer(size, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)?;
+        self.begin()?;
+        self.end_pass();
+        let old = self.scaled.remove(&base);
+        if let Some(o) = &old
+            && o.pitch == pitch
+            && o.tiled == tiled
+            && o.log_bpp == log_bpp
+            && o.scale == q
+        {
+            let region = [vk::BufferCopy { src_offset: 0, dst_offset: 0, size: o.size.min(size) }];
+            unsafe { self.gpu.device.cmd_copy_buffer(self.cmd, o.buffer, buffer, &region) };
+            self.barrier();
+        }
+        let mut dead: Vec<ScaledSurface> = old.into_iter().collect();
+        for b in overlapping {
+            dead.extend(self.scaled.remove(&b));
+        }
+        self.retire_scaled(dead);
+        self.scaled.insert(
+            base,
+            ScaledSurface { pitch, rows, log_bpp, tiled, endian, scale: q, start, end, buffer, memory, size, generation: 0, version: 0, last_frame: self.frame },
+        );
+        if !self.logged.contains("scaled surfaces") {
+            self.log_once("scaled surfaces".into());
+        }
+        tracing::debug!("[vk] scaled surface {base:08X}: {pitch}x{rows} at {q}x, {} bpp, {} KiB", 8 << log_bpp, size >> 10);
+        Ok(())
+    }
+
+    /// Frees surfaces once the GPU is done with the batches that may use
+    /// them (the next full wait, or the frame boundary's reclaim).
+    fn retire_scaled(&mut self, dead: Vec<ScaledSurface>) {
+        let value = self.submitted + 1;
+        self.scaled_dead.extend(dead.into_iter().map(|s| (value, s.buffer, s.memory)));
+    }
+
+    /// At a frame boundary: frees retired surfaces the GPU has finished
+    /// with, and surfaces nobody resolved into for a while.
+    pub(super) fn reclaim_scaled(&mut self) {
+        let frame = self.frame;
+        let idle: Vec<u32> = self.scaled.iter().filter(|(_, s)| frame.saturating_sub(s.last_frame) > IDLE_FRAMES).map(|(b, _)| *b).collect();
+        let dead: Vec<ScaledSurface> = idle.into_iter().filter_map(|b| self.scaled.remove(&b)).collect();
+        self.retire_scaled(dead);
+        let done = self.completed();
+        let d = &self.gpu.device;
+        self.scaled_dead.retain(|&(value, buffer, memory)| {
+            if value > done {
+                return true;
+            }
+            unsafe {
+                d.destroy_buffer(buffer, None);
+                d.free_memory(memory, None);
+            }
+            false
+        });
+    }
+
+    /// Every scaled surface and scaled texture, freed (a scale change;
+    /// the caller has waited for the GPU).
+    pub(super) fn drop_scaled(&mut self) {
+        let d = &self.gpu.device;
+        for (_, s) in self.scaled.drain() {
+            unsafe {
+                d.destroy_buffer(s.buffer, None);
+                d.free_memory(s.memory, None);
+            }
+        }
+        for (_, buffer, memory) in self.scaled_dead.drain(..) {
+            unsafe {
+                d.destroy_buffer(buffer, None);
+                d.free_memory(memory, None);
+            }
+        }
+        let keys: Vec<TexKey> = self.textures.keys().filter(|k| k.scale > 1).copied().collect();
+        for k in keys {
+            let t = self.textures.remove(&k).unwrap();
+            unsafe {
+                for v in t.views.values() {
+                    d.destroy_image_view(*v, None);
+                }
+                d.destroy_image(t.image, None);
+                d.free_memory(t.memory, None);
+            }
+        }
+        self.set1_cache.clear();
+        self.last_set1 = None;
+    }
+
+    /// A texture that is exactly a current scaled surface: its key at the
+    /// scale, loaded (again, after a resolve) from the surface. None: the
+    /// 1x path.
+    pub(super) fn scaled_texture(&mut self, t: &TextureFetch, layout: &texture::Layout, key: TexKey, signed: bool) -> Result<Option<TexKey>> {
+        let i = layout.info;
+        if t.dimension != 1 || t.packed_mips || layout.level_count() != 1 || layout.slices != 1 || layout.cube || layout.volume || i.block_w != 1 || i.block_h != 1 {
+            return Ok(None);
+        }
+        let q = self.scale;
+        let Some(s) = self.scaled_surface(t.base) else { return Ok(None) };
+        if s.pitch != t.pitch || s.tiled != t.tiled || s.endian != t.endian || (1u32 << s.log_bpp) != i.bpb || t.width > s.pitch || t.height > s.rows {
+            return Ok(None);
+        }
+        let (buffer, version) = (s.buffer, s.version);
+        let mut st = *t;
+        st.base = 0;
+        st.width *= q;
+        st.height *= q;
+        st.pitch *= q;
+        let Ok(sl) = texture::layout(&st) else { return Ok(None) };
+        if !self.gpu_untile_ok_scaled(&sl) {
+            return Ok(None);
+        }
+        let skey = TexKey { scale: q, ..key };
+        if self.textures.get(&skey).is_some_and(|tx| tx.scaled_version == version) {
+            return Ok(Some(skey));
+        }
+        self.ensure_texture(skey, &st, &sl, signed)?;
+        self.untile_scaled(skey, &st, &sl, buffer)?;
+        if let Some(tx) = self.textures.get_mut(&skey) {
+            tx.scaled_version = version;
+        }
+        self.frame_stats.textures_scaled += 1;
+        Ok(Some(skey))
+    }
+
+    fn gpu_untile_ok_scaled(&self, layout: &texture::Layout) -> bool {
+        let i = &layout.info;
+        let convert_ok = i.convert == texture::Convert::Copy || matches!(i.convert, texture::Convert::Depth24Unorm | texture::Convert::Depth24Float);
+        self.resolve_cs.is_some() && convert_ok && matches!(i.bpb, 4 | 8 | 16)
+    }
+
+    /// Untiles a single-level 2D texture from a scaled surface into its
+    /// image, in bands of rows that fit the scratch buffer.
+    fn untile_scaled(&mut self, key: TexKey, t: &TextureFetch, layout: &texture::Layout, src: vk::Buffer) -> Result<()> {
+        let i = layout.info;
+        let level = &layout.levels[0];
+        let row_bytes = (level.width_blocks as u64 * i.bpb as u64).next_multiple_of(256);
+        let band = ((UNTILE_SCRATCH / row_bytes) as u32 / 32 * 32).max(32).min(level.height_blocks.next_multiple_of(32));
+        let bands = level.height_blocks.div_ceil(band);
+        self.ensure_ring(bands as u64 * (self.ubo_align + 64))?;
+        self.begin()?;
+        self.end_pass();
+        self.barrier();
+        let (scratch, pipeline) = {
+            let c = self.resolve_cs.as_ref().unwrap();
+            (c.scratch, c.untile_pipeline)
+        };
+        let image = self.textures[&key].image;
+        let convert = match i.convert {
+            texture::Convert::Depth24Unorm => 1,
+            texture::Convert::Depth24Float => 2,
+            _ => 0,
+        };
+        for b in 0..bands {
+            let y0 = b * band;
+            let h = band.min(level.height_blocks - y0);
+            unsafe { self.gpu.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline) };
+            self.dispatch_untile_from(
+                &UntileParams {
+                    src_word: level.address / 4,
+                    pitch: level.pitch_blocks,
+                    width: level.width_blocks,
+                    height: h,
+                    off_x: level.offset_x,
+                    off_y: level.offset_y + y0,
+                    tiled: t.tiled as u32,
+                    endian: t.endian,
+                    log_bpb: i.bpb.trailing_zeros(),
+                    dst_word: 0,
+                    row_blocks: level.width_blocks,
+                    convert,
+                },
+                src,
+            )?;
+            self.barrier();
+            let region = vk::BufferImageCopy::default()
+                .buffer_offset(0)
+                .buffer_row_length(level.width_blocks)
+                .buffer_image_height(h)
+                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+                .image_offset(vk::Offset3D { x: 0, y: y0 as i32, z: 0 })
+                .image_extent(vk::Extent3D { width: t.width, height: h.min(t.height.saturating_sub(y0)), depth: 1 });
+            unsafe { self.gpu.device.cmd_copy_buffer_to_image(self.cmd, scratch, image, vk::ImageLayout::GENERAL, &[region]) };
+            self.barrier();
+        }
+        self.stats.textures_uploaded += 1;
+        self.frame_stats.textures_uploaded += 1;
+        self.frame_stats.textures_gpu += 1;
+        Ok(())
+    }
+}

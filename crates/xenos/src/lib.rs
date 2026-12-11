@@ -179,6 +179,13 @@ pub struct SystemConstants {
     pub point_size_xy: [f32; 2],
     /// ...which is clamped to (min, max) diameter (PA_SU_POINT_MINMAX).
     pub point_minmax: [f32; 2],
+    /// The renderer's resolution scale (render targets at this multiple of
+    /// the game's size): pixel positions (vPos) are divided by it.
+    pub res_scale: f32,
+    /// Bit i: texture fetch slot i is bound at `res_scale` times its size
+    /// (unnormalised coordinates, offsets and weights count game texels).
+    pub scaled_textures: u32,
+    pub _pad2: [f32; 2],
 }
 
 /// Zero everywhere except the output transform: no exponent bias, no clamp.
@@ -197,6 +204,9 @@ impl Default for SystemConstants {
             color_clamp: [[-f32::MAX, f32::MAX, -f32::MAX, f32::MAX]; 4],
             point_size_xy: [1.0; 2],
             point_minmax: [0.0, f32::MAX],
+            res_scale: 1.0,
+            scaled_textures: 0,
+            _pad2: [0.0; 2],
         }
     }
 }

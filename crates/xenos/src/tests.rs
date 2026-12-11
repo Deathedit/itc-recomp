@@ -869,7 +869,7 @@ fn texture_fetches() {
         // unnormalised, offset (-1, 2)/2 texels
         (
             tfetch(1, 4, 0, ((-1i32 as u32) & 31) << 16 | 2 << 21),
-            "tc = tc + vec2<f32>(-0.5, 1.0) / td;",
+            "tc = tc + vec2<f32>(-0.5, 1.0) / tdl;",
             TextureDim::D2,
         ),
         // no computed LOD, register LOD, bias 8/16
@@ -905,7 +905,7 @@ fn texture_fetches() {
         assert_eq!(t.info.textures.len(), 1);
         assert_eq!(t.info.textures[0].dim, *dim);
         if i == 4 {
-            assert!(t.wgsl.contains("tc = tc / td;"), "{}", t.wgsl);
+            assert!(t.wgsl.contains("tc = tc / tdl;"), "{}", t.wgsl);
         }
         // Vertex shaders sample at an explicit level.
         let t = compiles(&p, Stage::Vertex);
@@ -936,7 +936,7 @@ fn texture_fetches() {
     let t = compiles(&p, Stage::Pixel);
     for e in [
         "tc = (floor(tc * td) + 0.5) / td;",
-        "let tw = fract(tc * td - 0.5);",
+        "let tw = fract(tc * tdl - 0.5);",
         "let tv = vec4<f32>(dpdx(tc), dpdy(tc));",
         "tex_lod = r0.x;",
         "grad_h = vec4<f32>(r0.xyz, 0.0);",
@@ -997,7 +997,7 @@ fn param_gen_and_inputs() {
     let t = translate(&p, Stage::Pixel, &opts).unwrap();
     assert!(t.wgsl.contains("@location(2) i2: vec4<f32>"), "{}", t.wgsl);
     assert!(t.wgsl.contains(
-        "r5 = vec4<f32>(frag_pos.x * select(-1.0, 1.0, front_facing), frag_pos.y, vec2<f32>(0.0));"
+        "r5 = vec4<f32>(frag_pos.x / sys.res_scale * select(-1.0, 1.0, front_facing), frag_pos.y / sys.res_scale, vec2<f32>(0.0));"
     ));
     assert_eq!(t.info.interpolators, 3);
     spirv_val(&t.spirv, &t.wgsl);
@@ -1008,7 +1008,7 @@ fn param_gen_and_inputs() {
     };
     let t = translate(&p, Stage::Pixel, &opts).unwrap();
     assert!(t.wgsl.contains("@location(17) point_coord: vec2<f32>"), "{}", t.wgsl);
-    assert!(t.wgsl.contains("frag_pos.y, point_coord);"), "{}", t.wgsl);
+    assert!(t.wgsl.contains("frag_pos.y / sys.res_scale, point_coord);"), "{}", t.wgsl);
     spirv_val(&t.spirv, &t.wgsl);
 }
 
@@ -1176,4 +1176,15 @@ fn structured_fuzz_always_valid() {
         failures[0]
     );
     assert!(ops_seen.len() > 100, "{}", ops_seen.len());
+}
+
+/// The shaders' `SystemConstants` and the Rust struct agree: 176 bytes,
+/// the resolution scale fields last.
+#[test]
+fn system_constants_layout() {
+    assert_eq!(std::mem::size_of::<crate::SystemConstants>(), 176);
+    assert_eq!(std::mem::offset_of!(crate::SystemConstants, res_scale), 160);
+    assert_eq!(std::mem::offset_of!(crate::SystemConstants, scaled_textures), 164);
+    let d = crate::SystemConstants::default();
+    assert_eq!((d.res_scale, d.scaled_textures), (1.0, 0));
 }
