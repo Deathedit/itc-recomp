@@ -10,7 +10,7 @@ use super::icons::Icon;
 use super::layout::Layout;
 use super::paint::Painter;
 use super::settings::{Corner, Settings, StatsMode};
-use super::stats::{self, TARGET_FPS, View};
+use super::stats::{self, View};
 use super::text::Font;
 
 // Colour tokens.
@@ -83,7 +83,7 @@ pub struct RowDef {
 pub const ROWS: [RowDef; 12] = [
     RowDef { section: "DISPLAY", label: "Resolution scale", kind: Kind::Slider, soon: true },
     RowDef { section: "DISPLAY", label: "VSync", kind: Kind::Toggle, soon: false },
-    RowDef { section: "DISPLAY", label: "Frame limit", kind: Kind::Seg(&["30 (game)", "60 (exp.)"]), soon: false },
+    RowDef { section: "DISPLAY", label: "Frame limit", kind: Kind::Seg(&["30", "60", "120", "240"]), soon: false },
     RowDef { section: "DISPLAY", label: "MSAA", kind: Kind::Seg(&["Off (1x)", "Game (2X/4X)"]), soon: false },
     RowDef { section: "OVERLAY", label: "UI scale", kind: Kind::Seg(&["Auto", "75%", "100%", "125%", "150%"]), soon: false },
     RowDef { section: "OVERLAY", label: "Show stats", kind: Kind::Seg(&["Off", "Compact", "Full"]), soon: false },
@@ -99,8 +99,7 @@ pub const ROWS: [RowDef; 12] = [
 pub fn seg_index(s: &Settings, row: usize) -> usize {
     use super::settings::*;
     match row {
-        // 120 and 240 (settings.toml or ITC_FRAMERATE only) show as 60.
-        2 => (s.frame_limit != FrameLimit::F30) as usize,
+        2 => [FrameLimit::F30, FrameLimit::F60, FrameLimit::F120, FrameLimit::F240].iter().position(|v| *v == s.frame_limit).unwrap_or(0),
         3 => [Msaa::Off, Msaa::Game].iter().position(|v| *v == s.msaa).unwrap_or(1),
         4 => [UiScale::Auto, UiScale::P75, UiScale::P100, UiScale::P125, UiScale::P150].iter().position(|v| *v == s.ui_scale).unwrap_or(0),
         5 => [StatsMode::Off, StatsMode::Compact, StatsMode::Full].iter().position(|v| *v == s.show_stats).unwrap_or(0),
@@ -120,7 +119,7 @@ pub fn seg_count(row: usize) -> usize {
 pub fn set_seg(s: &mut Settings, row: usize, i: usize) {
     use super::settings::*;
     match row {
-        2 => s.frame_limit = [FrameLimit::F30, FrameLimit::F60][i.min(1)],
+        2 => s.frame_limit = [FrameLimit::F30, FrameLimit::F60, FrameLimit::F120, FrameLimit::F240][i.min(3)],
         3 => s.msaa = [Msaa::Off, Msaa::Game][i.min(1)],
         4 => s.ui_scale = [UiScale::Auto, UiScale::P75, UiScale::P100, UiScale::P125, UiScale::P150][i.min(4)],
         5 => s.show_stats = [StatsMode::Off, StatsMode::Compact, StatsMode::Full][i.min(2)],
@@ -162,9 +161,10 @@ fn level(p: f32) -> Color {
 }
 
 fn fps_color(fps: f32) -> Color {
-    if fps >= TARGET_FPS * 0.95 {
+    let target = stats::target_fps();
+    if fps >= target * 0.95 {
         TEXT
-    } else if fps >= TARGET_FPS * 0.5 {
+    } else if fps >= target * 0.5 {
         WARN
     } else {
         BAD
@@ -211,7 +211,7 @@ pub fn draw_stats(p: &mut Painter, l: &Layout, mode: StatsMode, corner: Corner, 
     let fb = super::text::baseline(Font::Mono600, l.f(26.0), y(4.0), l.px(26.0));
     let w = p.text(x0, fb, Font::Mono600, l.f(26.0), 0.0, fps_color(v.fps), &fps);
     p.text(x0 + w + l.px(6.0), fb, Font::Sans600, l.f(11.0), label_spacing(l, 11.0, 0.08), TEXT2, "FPS");
-    let target_ms = 1000.0 / TARGET_FPS;
+    let target_ms = 1000.0 / stats::target_fps();
     let b = super::text::baseline(Font::Mono500, l.f(13.0), y(0.0), l.px(15.0));
     p.text_right(x1, b, Font::Mono500, l.f(13.0), 0.0, TEXT, &format!("{ms} ms"));
     let b = super::text::baseline(Font::Sans400, l.f(11.0), y(17.0), l.px(13.0));
@@ -219,21 +219,28 @@ pub fn draw_stats(p: &mut Painter, l: &Layout, mode: StatsMode, corner: Corner, 
     // The frame graph: 55 bars, 0 to twice the target, a target line.
     let g = Rect::new(x0, y(40.0), inner, l.px(36.0));
     p.fill(g, Color::white(0.03));
-    let mut pitch = l.px(4.0);
-    if pitch * stats::GRAPH_BARS as f32 - 1.0 > inner {
-        pitch = ((inner + 1.0) / stats::GRAPH_BARS as f32).floor();
-    }
-    let times = stats::graph(stats::GRAPH_BARS);
-    let offset = stats::GRAPH_BARS - times.len();
+    // The bars span the graph's whole width at any scale: bar i covers
+    // [edge(i), edge(i + 1)) less a 1 px gap.
+    let n = stats::GRAPH_BARS;
+    let edge = |i: usize| (g.x + (g.w + 1.0) * i as f32 / n as f32).round();
+    let times = stats::graph(n);
+    let offset = n - times.len();
     for (i, &t) in times.iter().enumerate() {
         let h = (t / (2.0 * target_ms) * g.h).clamp(2.0, g.h).round();
         let c = if t > target_ms * 1.2 { WARN } else { ACCENT.alpha(0.75) };
-        p.fill(Rect::new(g.x + (offset + i) as f32 * pitch, g.bottom() - h, pitch - 1.0, h), c);
+        let (a, b) = (edge(offset + i), edge(offset + i + 1));
+        p.fill(Rect::new(a, g.bottom() - h, (b - a - 1.0).max(1.0), h), c);
     }
     let line_y = g.bottom() - l.px(18.0) - 1.0;
     p.fill(Rect::new(g.x, line_y, g.w, 1.0), ACCENT.alpha(0.5));
-    let lb = super::text::baseline(Font::Mono400, l.f(9.0), g.bottom() - l.px(19.0) - l.px(10.0), l.px(10.0));
-    p.text_right(g.right() - l.px(2.0), lb, Font::Mono400, l.f(9.0), 0.0, ACCENT.alpha(0.8), &format!("{target_ms:.1}"));
+    // The target label on a backing, readable over full-height bars.
+    let label = format!("{target_ms:.1}");
+    let (lt, lh) = (g.bottom() - l.px(19.0) - l.px(10.0), l.px(10.0));
+    let lw = p.measure(Font::Mono400, l.f(9.0), 0.0, &label);
+    let lx = g.right() - l.px(2.0);
+    p.fill(Rect::new(lx - lw - l.px(2.0), lt, lw + l.px(4.0), lh), PANEL);
+    let lb = super::text::baseline(Font::Mono400, l.f(9.0), lt, lh);
+    p.text_right(lx, lb, Font::Mono400, l.f(9.0), 0.0, ACCENT.alpha(0.8), &label);
     // Meters.
     p.fill(Rect::new(x0, y(86.0), inner, 1.0), Color::white(0.08));
     let pct = |a: u64, b: u64| if b > 0 { a as f32 / b as f32 * 100.0 } else { 0.0 };
@@ -451,9 +458,7 @@ fn draw_settings(p: &mut Painter, l: &Layout, st: &PanelState, out: &mut PanelOu
         }
         let lx = row.x + l.px(8.0);
         let w = p.text_box(lx, row.y, row.h, Font::Sans500, l.f(14.0), 0.0, TEXT, def.label);
-        // The frame limit is read at startup: a changed one shows RESTART.
-        let restart = i == 2 && s.frame_limit.rate() != crate::game::framerate::rate();
-        let chip_label = if def.soon { Some("SOON") } else if restart { Some("RESTART") } else { None };
+        let chip_label = if def.soon { Some("SOON") } else { None };
         if let Some(label) = chip_label {
             let tw = p.measure(Font::Sans600, l.f(10.0), l.f(10.0) * 0.08, label);
             let chip = Rect::new(lx + w + l.px(6.0), (row.y + (row.h - l.px(14.0)) / 2.0).round(), tw + 2.0 * l.px(5.0), l.px(14.0));

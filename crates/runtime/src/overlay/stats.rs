@@ -18,8 +18,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
-/// The game's frame rate (it swaps every second vblank).
-pub const TARGET_FPS: f32 = 30.0;
+/// The frame rate the game runs at (30, or the Frame limit it started with).
+pub fn target_fps() -> f32 {
+    crate::game::framerate::rate() as f32
+}
 pub const GRAPH_BARS: usize = 55;
 const HISTORY: usize = 300;
 

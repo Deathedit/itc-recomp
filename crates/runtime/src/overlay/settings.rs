@@ -45,8 +45,8 @@ pub enum Corner {
 
 /// The game's simulation rate. The game steps a fixed amount per frame, so
 /// rates above 30 rescale its per-frame constants (game/framerate.rs,
-/// docs/framerate.md). Chosen at startup: a change applies on restart.
-/// `ITC_FRAMERATE` overrides it.
+/// docs/framerate.md). A change applies at the game's next frame;
+/// `ITC_FRAMERATE` overrides the saved one at startup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum FrameLimit {

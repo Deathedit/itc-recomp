@@ -1,5 +1,6 @@
 use super::*;
 use ash::vk;
+use settings::FrameLimit;
 
 fn forced(o: &mut Overlay, stats: Option<StatsMode>, panel: Option<Tab>, toast: bool) {
     o.forced = Forced { stats: Some(stats), panel, toast };
@@ -89,6 +90,14 @@ fn panel_navigation_changes_settings() {
     let (r, _) = *o.hits.iter().find(|(_, h)| *h == Hit::Seg(5, 1)).expect("Show stats segment drawn");
     o.click(r.x + 2.0, r.y + 2.0);
     assert_eq!(o.settings.show_stats, StatsMode::Compact);
+    // Frame limit (row 2): all four rates, and no further.
+    o.focus = [2, 0];
+    for want in [FrameLimit::F60, FrameLimit::F120, FrameLimit::F240, FrameLimit::F240] {
+        o.change(1);
+        assert_eq!(o.settings.frame_limit, want);
+    }
+    o.change(-1);
+    assert_eq!(o.settings.frame_limit, FrameLimit::F120);
     // Tabs, then close: the pad keeps nothing held from before.
     o.switch_tab(1);
     assert_eq!(o.tab, Tab::Achievements);

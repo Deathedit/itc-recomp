@@ -90,6 +90,8 @@ struct Gamepad {
 pub struct Overlay {
     user: Option<PathBuf>,
     settings: Settings,
+    /// The Frame limit last applied (or loaded).
+    frame_limit_applied: settings::FrameLimit,
     panel_open: bool,
     tab: Tab,
     focus: [usize; 2],
@@ -120,6 +122,7 @@ impl Default for Overlay {
         Overlay {
             user: None,
             settings: Settings::default(),
+            frame_limit_applied: Default::default(),
             panel_open: false,
             tab: forced.panel.unwrap_or(Tab::Settings),
             focus: [1, 0],
@@ -151,6 +154,7 @@ fn with<R>(f: impl FnOnce(&mut Overlay) -> R) -> R {
 pub fn init(user: &Path) {
     with(|o| {
         o.settings = Settings::load(user);
+        o.frame_limit_applied = o.settings.frame_limit;
         o.settings.apply_audio(true);
         o.settings.apply_msaa();
         VSYNC.store(o.settings.vsync, Ordering::Relaxed);
@@ -260,6 +264,12 @@ impl Overlay {
     }
 
     fn settings_changed(&mut self) {
+        // The Frame limit applies at the game's next frame tick; only when it
+        // changed, so another setting doesn't undo an ITC_FRAMERATE override.
+        if self.frame_limit_applied != self.settings.frame_limit {
+            self.frame_limit_applied = self.settings.frame_limit;
+            crate::game::framerate::set_rate(self.settings.frame_limit.rate());
+        }
         self.settings.apply_audio(false);
         self.settings.apply_msaa();
         if VSYNC.swap(self.settings.vsync, Ordering::Relaxed) != self.settings.vsync {

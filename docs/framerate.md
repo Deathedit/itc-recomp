@@ -9,12 +9,27 @@ the evidence, and the measurements, so someone else can pick the work up from he
 
 | rate | how to get it | state |
 |---|---|---|
-| 30 | default | unchanged: no site is patched and no hook is installed |
-| 60 | overlay Frame limit "60 (exp.)", `frame_limit = "60"`, `ITC_FRAMERATE=60` | experimental: physics right, races render at 60, menus mostly; see Known issues |
-| 120, 240 | `frame_limit = "120"`/`"240"` in settings.toml or `ITC_FRAMERATE` only (hidden in the overlay) | physics right in the attract race (8 s measured); the renderer can't keep up |
+| 30 | default | unchanged: no site is patched; the hook returns at once for every site but the frame tick |
+| 60 | overlay Frame limit "60", `frame_limit = "60"`, `ITC_FRAMERATE=60` | experimental: physics right, races render at 60, menus mostly; see Known issues |
+| 120, 240 | overlay Frame limit "120"/"240", `frame_limit = "120"`/`"240"`, `ITC_FRAMERATE` | physics right in the attract race (8 s measured). With the D3D mirror the attract race runs at about 111 fps at 120 and 116 at 240, so below the rate it runs in slow motion |
 
-The rate is read once at startup. The overlay shows a RESTART chip on the row when the saved setting
-differs from the running rate. 120/240 saved in settings.toml show as "60 (exp.)" in the overlay.
+The rate can change while the game runs. A new Frame limit, from the overlay or
+`ITC_FRAMERATE_SWITCH`, takes effect at the game's next frame tick (82107930, main thread):
+- the `[[data]]` words are rewritten from their original values for the new rate;
+- the game's vblank wait (gfx+0x130) is set to 2 at 30 and 1 above;
+- the vblank thread picks up the new rate at its next tick.
+
+The `[[insn]]` sites read the rate each time they run. D3D's PresentationInterval (device+0x33B8)
+is immediate (0x80000000) at every rate and isn't touched. Measured with the race clock (826C2D80)
+in the attract race, switched mid-race:
+- 30: 1.00x;
+- 30 -> 60: 1.00x;
+- 60 -> 120: 0.90-0.97x, at 108-120 frames/s;
+- 30 -> 240: 0.42-0.50x, at 100-120 frames/s (the renderer can't keep up);
+- 240 -> 30 and 30 -> 60: 1.00x again.
+
+State the game computed before a switch keeps the old scale until it is recomputed (a countdown in
+frames, for example), so expect a short glitch at the switch.
 
 ## Mechanism (how sites are patched)
 
@@ -74,6 +89,8 @@ differs from the running rate. 120/240 saved in settings.toml show as "60 (exp.)
     - millisecond clocks (+33/34).
   - With count 2, it lists every word that moved by such a step in that one frame.
 - **`ITC_FRAMERATE_SKIP=addr,...`:** leaves those `[[insn]]` sites alone (bisecting).
+- **`ITC_FRAMERATE_SWITCH=rate@frame,...`:** changes the rate once that many frames have been
+  presented, as the overlay does (testing live changes).
 - **`build/fr/*` (scratch, not committed):**
   - `dis.txt`: disassembly from the generated comments.
   - `xrefs.py`: lis/addi constant-address references.

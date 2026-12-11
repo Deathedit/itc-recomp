@@ -281,14 +281,16 @@ fn command_processor(ctx: &mut PpcContext) {
 /// `ITC_VBLANK_HZ=120` (a debug knob) gives 60 frames/s *and* runs the game
 /// twice as fast (notes, "Frame rate").
 fn vblank(ctx: &mut PpcContext) {
-    let base = crate::game::framerate::vblank_hz();
-    let hz: u64 = std::env::var("ITC_VBLANK_HZ").ok().and_then(|v| v.parse().ok()).filter(|&h| h > 0).unwrap_or(base);
-    if hz != base {
+    let fixed: Option<u64> = std::env::var("ITC_VBLANK_HZ").ok().and_then(|v| v.parse().ok()).filter(|&h| h > 0);
+    if let Some(hz) = fixed {
+        let base = crate::game::framerate::vblank_hz();
         tracing::warn!("[gpu] ITC_VBLANK_HZ={hz}: vblanks at {hz} Hz; the game steps per frame, so it runs {:.2}x speed", hz as f64 / base as f64);
     }
-    let period = Duration::from_nanos(1_000_000_000 / hz);
-    let mut next = Instant::now() + period;
+    // The rate can change while the game runs (the overlay's Frame limit).
+    let period = || Duration::from_nanos(1_000_000_000 / fixed.unwrap_or_else(crate::game::framerate::vblank_hz));
+    let mut next = Instant::now() + period();
     loop {
+        let period = period();
         let now = Instant::now();
         if next > now {
             std::thread::sleep(next - now);

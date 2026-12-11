@@ -5,7 +5,8 @@
 # framerate.rs) rescales what it set. Changing this list needs a regenerate:
 # `target/release/itc-recomp config/itc.toml` (only touched shards rebuild).
 # ITC_FRAMERATE_SKIP=addr,... leaves [[insn]] sites alone (bisecting).
-# [[data]]: guest memory rescaled at load (no regenerate needed).
+# [[data]]: guest memory rescaled at load and at a rate change (no regenerate
+# needed).
 #
 # Rules, with k = rate / 30: div (x/k), div2 (x/k^2), mul (x*k), pow (x^(1/k)),
 # lerp (1-(1-x)^(1/k)), interval (1 above 30), step / step_mul (the car physics
@@ -16,9 +17,11 @@
 # ---- pacing ----
 
 # sub_82092358 (app init): `li r6,2`, the presentation interval passed to the
-# graphics wrapper's init 8258D568. Sets the game's own vblank wait (gfx+0x130,
-# 8258DAA8) and D3D's PresentationInterval (device+0x33B8). One vblank per frame
-# above 30, with the vblank thread at the frame rate.
+# graphics wrapper's init 8258D568 (gfx = r27). Sets the game's own vblank wait
+# (gfx+0x130: 2, or 1 above 30; read by 8258DAA8). D3D's PresentationInterval
+# (device+0x33B8) is 0x80000000 (immediate) at every rate. One vblank per frame
+# above 30, with the vblank thread at the frame rate. A rate changed while the
+# game runs rewrites gfx+0x130 (framerate.rs, apply_pending).
 [[insn]]
 addr = 0x820923D4
 rule = "interval"

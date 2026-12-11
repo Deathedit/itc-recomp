@@ -22,9 +22,11 @@
 //!   and x * (k/2) above 60 (at 60 one step per frame already fits);
 //! - integers round to nearest (and a non-zero count stays at least 1).
 //!
-//! The rate is chosen once at startup (`ITC_FRAMERATE` or the overlay's
-//! Frame limit in `<user>/settings.toml`); at 30 nothing is patched and the
-//! hook returns at once.
+//! The rate starts as `ITC_FRAMERATE` or the overlay's Frame limit
+//! (`<user>/settings.toml`) and can change while the game runs (`set_rate`):
+//! the change waits for the game's frame tick, then the data words are
+//! rewritten from their original values and the pacing interval is set again.
+//! At 30 the hook returns at once for every site but the tick.
 
 use abi::PpcContext;
 use serde::Deserialize;
@@ -69,6 +71,13 @@ fn tick_script_clock() {
     SCRIPT_CLOCK.fetch_add(step, Ordering::Relaxed);
 }
 static SITES: OnceLock<HashMap<u32, Site>> = OnceLock::new();
+/// The data sites with their original contents, for rewriting at another rate.
+static DATA: std::sync::Mutex<Vec<(u32, String, Rule, u64)>> = std::sync::Mutex::new(Vec::new());
+/// A rate asked for (`set_rate`), applied at the next frame tick; 0: none.
+static PENDING: AtomicU32 = AtomicU32::new(0);
+/// The game's graphics wrapper (r27 at the interval site); +0x130 is its
+/// vblank wait (2 or 1).
+static GFX: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Deserialize, Default)]
 struct Table {
@@ -181,6 +190,8 @@ impl Rule {
 struct Site {
     rule: Rule,
     word: u32,
+    /// Below this rate the site is left alone.
+    min_rate: u32,
     /// `Some(r)`: rescale gpr r (r < 32) or fpr r - 32 instead.
     reg: Option<u8>,
 }
@@ -229,36 +240,35 @@ pub fn init(setting: u32) {
         tracing::warn!("[framerate] ITC_NO_GAME_FIXES also leaves out the frame-rate patches");
         RATE.store(BASE, Ordering::Relaxed);
     }
-    let rate = self::rate();
-    if rate == BASE {
-        tracing::info!("[framerate] {BASE} frames/s (the game's own rate)");
+    if std::env::var_os("ITC_NO_GAME_FIXES").is_some() {
         if probing {
             let sites = table
                 .insn
                 .iter()
                 .filter(|i| i.rule == "frame")
-                .map(|i| (i.addr, Site { rule: Rule::Frame, word: unsafe { crate::memory::ld32(i.addr) }, reg: None }))
+                .map(|i| (i.addr, Site { rule: Rule::Frame, word: unsafe { crate::memory::ld32(i.addr) }, min_rate: 0, reg: None }))
                 .collect();
             let _ = SITES.set(sites);
             abi::set_insn_hook(insn_hook);
         }
         return;
     }
-    let k = k();
-    let mut patched = 0;
-    for d in &table.data {
-        let Some(rule) = Rule::parse(&d.rule) else {
-            tracing::warn!("[framerate] data {:08X}: unknown rule {}", d.addr, d.rule);
-            continue;
-        };
-        for n in 0..d.count {
-            let a = d.addr + n * d.stride;
-            if !crate::memory::readable(a) {
-                tracing::warn!("[framerate] data {a:08X}: not mapped");
+    {
+        let mut data = DATA.lock().unwrap();
+        for d in &table.data {
+            let Some(rule) = Rule::parse(&d.rule) else {
+                tracing::warn!("[framerate] data {:08X}: unknown rule {}", d.addr, d.rule);
                 continue;
+            };
+            for n in 0..d.count {
+                let a = d.addr + n * d.stride;
+                if !crate::memory::readable(a) {
+                    tracing::warn!("[framerate] data {a:08X}: not mapped");
+                    continue;
+                }
+                let orig = unsafe { if d.r#type == "f64" { crate::memory::ld64(a) } else { read_data(a, &d.r#type) } };
+                data.push((a, d.r#type.clone(), rule, orig));
             }
-            unsafe { patch_data(a, &d.r#type, rule, k) };
-            patched += 1;
         }
     }
     // ITC_FRAMERATE_SKIP=addr,...: leave these sites alone (bisecting).
@@ -277,10 +287,8 @@ pub fn init(setting: u32) {
             tracing::warn!("[framerate] insn {:08X}: unknown rule {}", i.addr, i.rule);
             continue;
         };
-        if i.min_rate.is_some_and(|m| rate < m) {
-            continue;
-        }
         let word = unsafe { crate::memory::ld32(i.addr) };
+        let min_rate = i.min_rate.unwrap_or(0);
         let reg = match (i.reg, i.freg) {
             (Some(r), _) if r < 32 => Some(r),
             (None, Some(f)) if f < 32 => Some(32 + f),
@@ -290,22 +298,110 @@ pub fn init(setting: u32) {
                 continue;
             }
         };
-        if reg.is_some() {
-            sites.insert(i.addr, Site { rule, word, reg });
-            continue;
-        }
-        if kind(word).is_none() {
+        if reg.is_none() && kind(word).is_none() {
             tracing::warn!("[framerate] insn {:08X}: {word:08X} isn't an instruction the hook can rescale", i.addr);
             continue;
         }
-        sites.insert(i.addr, Site { rule, word, reg: None });
+        sites.insert(i.addr, Site { rule, word, min_rate, reg });
     }
-    tracing::info!(
-        "[framerate] {rate} frames/s (k = {k}): {patched} data words rescaled, {} instruction sites",
-        sites.len()
-    );
+    let n = sites.len();
     let _ = SITES.set(sites);
     abi::set_insn_hook(insn_hook);
+    let rate = self::rate();
+    let patched = apply_data(rate);
+    if rate == BASE {
+        tracing::info!("[framerate] {BASE} frames/s (the game's own rate); {n} sites ready for another");
+    } else {
+        tracing::info!("[framerate] {rate} frames/s (k = {}): {patched} data words rescaled, {n} instruction sites", k());
+    }
+}
+
+/// Asks for another rate (the overlay's Frame limit); it takes effect at the
+/// game's next frame tick. False if the rate can't change (ITC_NO_GAME_FIXES,
+/// or not one of RATES).
+pub fn set_rate(rate: u32) -> bool {
+    if !RATES.contains(&rate) || SITES.get().is_none_or(|s| !s.values().any(|s| s.rule == Rule::Interval)) {
+        return false;
+    }
+    PENDING.store(rate, Ordering::Release);
+    true
+}
+
+/// `ITC_FRAMERATE_SWITCH=rate@frame,...` (tests): `set_rate(rate)` once
+/// `frame` frames have been presented, as the overlay would.
+fn scheduled_switches() {
+    static PLAN: std::sync::Mutex<Option<Vec<(u64, u32)>>> = std::sync::Mutex::new(None);
+    let mut plan = PLAN.lock().unwrap();
+    let plan = plan.get_or_insert_with(|| {
+        let mut v: Vec<(u64, u32)> = std::env::var("ITC_FRAMERATE_SWITCH")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|e| {
+                let (r, f) = e.split_once('@')?;
+                Some((f.trim().parse().ok()?, parse_rate(r)?))
+            })
+            .collect();
+        v.sort();
+        v.reverse();
+        v
+    });
+    while plan.last().is_some_and(|&(f, _)| crate::gpu::frames() >= f) {
+        let (_, r) = plan.pop().unwrap();
+        set_rate(r);
+    }
+}
+
+/// Main thread, at the frame tick: a pending rate takes effect.
+fn apply_pending() {
+    scheduled_switches();
+    let rate = PENDING.swap(0, Ordering::AcqRel);
+    if rate == 0 || rate == self::rate() {
+        return;
+    }
+    let old = self::rate();
+    RATE.store(rate, Ordering::Release);
+    apply_data(rate);
+    let gfx = GFX.load(Ordering::Acquire);
+    if gfx != 0 {
+        // The game's vblank wait: 2 at 30, 1 above (what its init stores for
+        // the interval the site sets). D3D's own PresentationInterval is
+        // immediate (0x80000000) at every rate, so it stays.
+        unsafe { crate::memory::st32(gfx + 0x130, Rule::Interval.apply_i(2, k()) as u32) };
+    }
+    tracing::info!("[framerate] {old} -> {rate} frames/s (k = {})", k());
+}
+
+/// Writes every data site for `rate` from its original value; how many.
+fn apply_data(rate: u32) -> usize {
+    let k = rate as f64 / BASE as f64;
+    let data = DATA.lock().unwrap();
+    for (a, ty, rule, orig) in data.iter() {
+        unsafe {
+            if ty == "f64" {
+                crate::memory::st64(*a, *orig);
+            } else {
+                write_data(*a, ty, *orig as u32);
+            }
+            if rate != BASE {
+                patch_data(*a, ty, *rule, k);
+            }
+        }
+    }
+    data.len()
+}
+
+unsafe fn read_data(a: u32, ty: &str) -> u64 {
+    unsafe { if ty.ends_with("16") { crate::memory::ld16(a) as u64 } else { crate::memory::ld32(a) as u64 } }
+}
+
+unsafe fn write_data(a: u32, ty: &str, v: u32) {
+    unsafe {
+        if ty.ends_with("16") {
+            crate::memory::st16(a, v as u16)
+        } else {
+            crate::memory::st32(a, v)
+        }
+    }
 }
 
 unsafe fn patch_data(a: u32, ty: &str, rule: Rule, k: f64) {
@@ -373,11 +469,19 @@ fn kind(w: u32) -> Option<Kind> {
 unsafe extern "C-unwind" fn insn_hook(ctx: &mut PpcContext, addr: u32) {
     let Some(site) = SITES.get().and_then(|s| s.get(&addr)) else { return };
     if site.rule == Rule::Frame {
+        apply_pending();
         let n = GAME_FRAMES.fetch_add(1, Ordering::Relaxed);
         tick_script_clock();
         super::watch_write::frame(n);
         super::frame_scan::frame(n);
         return probe::frame();
+    }
+    if site.rule == Rule::Interval {
+        GFX.store(ctx.r[27] as u32, Ordering::Release);
+    }
+    let rate = rate();
+    if rate == BASE || rate < site.min_rate {
+        return;
     }
     let k = k();
     if let Some(r) = site.reg {
