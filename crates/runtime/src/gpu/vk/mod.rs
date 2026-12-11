@@ -16,6 +16,7 @@
 mod debug;
 mod device;
 mod edram;
+pub mod hazards;
 pub mod lazy;
 pub mod present;
 pub mod host_shaders;
@@ -449,6 +450,7 @@ pub struct Renderer {
     /// Resolved ranges only the shadow holds (the D3D mirror).
     lazy: lazy::LazyRanges,
     present: present::PresentRing,
+    hazards: hazards::Hazards,
     frame: u64,
     stats: Stats,
     frame_stats: Stats,
@@ -975,6 +977,7 @@ impl Renderer {
                 shadow_valid: Vec::new(),
                 lazy: Default::default(),
                 present: Default::default(),
+                hazards: Default::default(),
                 frame: 0,
                 stats: Stats::default(),
                 frame_stats: Stats::default(),
@@ -1049,6 +1052,9 @@ impl Renderer {
             self.ring.tail = b.ring_end;
         }
         self.pending.retain(|p| p.2 > done);
+        if hazards::on() {
+            self.hazard_check(done);
+        }
         if let Some(t) = self.overlay_timer.as_mut() {
             t.collect(&self.gpu.device, done); // overlay hook
         }
@@ -1702,6 +1708,11 @@ impl Renderer {
         };
         let ranges = layout.ranges();
         let frame = self.frame;
+        if hazards::on() {
+            for &(a, b) in &ranges {
+                self.hazard_range(a, b - a);
+            }
+        }
         let overlaps = |s: u32, e: u32| ranges.iter().any(|&(a, b)| s < b && a < e);
         let watching = watch::enabled();
         let needs_check = match self.textures.get_mut(&key) {
@@ -2247,6 +2258,11 @@ impl Renderer {
         }
 
         self.begin()?;
+        if hazards::on()
+            && let draw::IndexSource::Dma { base, count, .. } = packet.indices
+        {
+            self.hazard_range(base, count * if packet.initiator.index_32bit { 4 } else { 2 });
+        }
 
         // Vertex data (mirror path) and textures.
         let mut tex_bindings = Vec::new();
@@ -2258,6 +2274,9 @@ impl Renderer {
                 for &v in &vs_c.info.vertex_fetch_constants {
                     let (a, _, s) = regs::vertex_fetch(regs, v as u32);
                     self.mirror_range(a, s);
+                    if hazards::on() {
+                        self.hazard_range(a, s);
+                    }
                 }
                 let uses: Vec<xenos::TextureUse> = vs_c.info.textures.iter().chain(ps_c.info.textures.iter()).copied().collect();
                 for u in uses {
@@ -2836,6 +2855,9 @@ impl Backend for Renderer {
     }
 
     fn end_frame(&mut self, frame: u64) {
+        if hazards::on() {
+            self.hazard_frame(frame - 1);
+        }
         self.frame = frame;
         let s = std::mem::take(&mut self.frame_stats);
         // Overlay hook: the stats panel's draw counters, VRAM, Vulkan version.

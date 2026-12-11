@@ -19,6 +19,9 @@ macro_rules! hooks {
     };
 }
 
+/// CDevice::KickOff(this): hands the commands so far to the GPU.
+const KICK_OFF: u32 = 0x8229_EF48;
+
 fn arg(ctx: &PpcContext, i: usize) -> u32 {
     ctx.r[3 + i] as u32
 }
@@ -65,11 +68,26 @@ hooks! {
     }
     orig_sub_8229F1B0 => fn sub_8229F1B0(ctx) {
         // D3DDevice_BlockUntilIdle(device)
-        if super::skip_idle() {
-            if trace::on() {
-                trace::line(format_args!("BlockUntilIdle skipped, {}", caller(ctx)));
+        if crate::gpu::vk::hazards::on() {
+            crate::gpu::vk::hazards::idle(trace::frame());
+        }
+        if super::short_idle() {
+            // Everything the CPU side reads has been read once the command
+            // processor caught up; the GPU only still reads vertex buffers,
+            // which the game doesn't rewrite without a lock (checked with
+            // ITC_D3D_HAZARDS). So D3D's own buffer is kicked off and the
+            // wait ends there.
+            let t0 = std::time::Instant::now();
+            let saved = (ctx.r[3], ctx.lr);
+            abi::call_indirect(ctx, KICK_OFF);
+            (ctx.r[3], ctx.lr) = saved;
+            if crate::gpu::wait_consumed(std::time::Duration::from_secs(1)) {
+                if trace::on() {
+                    trace::line(format_args!("BlockUntilIdle (commands read): {:.2} ms, {}", t0.elapsed().as_secs_f64() * 1e3, caller(ctx)));
+                }
+                return;
             }
-            return;
+            tracing::warn!("[d3d] the command processor didn't catch up in 1 s: waiting for the GPU");
         }
         if trace::on() {
             let (t0, from) = (std::time::Instant::now(), caller(ctx));

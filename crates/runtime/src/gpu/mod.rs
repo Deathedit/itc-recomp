@@ -123,6 +123,34 @@ pub fn take_frame(seen: u64) -> Option<(u64, Frame)> {
     newest.map(|(n, p)| (n, p.into_frame()))
 }
 
+/// The ring position the command processor has executed and submitted up to.
+static CONSUMED: AtomicU32 = AtomicU32::new(0);
+
+/// Waits until the command processor has read everything in the ring (the
+/// commands and what they read on the CPU: textures, indices, shaders) and
+/// submitted it; the GPU may still be drawing. False after `limit`.
+pub fn wait_consumed(limit: Duration) -> bool {
+    let dwords = RING_DWORDS.load(Ordering::Acquire);
+    if dwords == 0 {
+        return true;
+    }
+    let target = mmio_read(reg::CP_RB_WPTR) % dwords;
+    let start = Instant::now();
+    let mut spins = 0u32;
+    while CONSUMED.load(Ordering::Acquire) != target {
+        spins += 1;
+        if spins < 2000 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+            if start.elapsed() > limit {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub fn frames() -> u64 {
     FRAMES.load(Ordering::Acquire)
 }
@@ -192,6 +220,7 @@ fn command_processor(ctx: &mut PpcContext) {
             // batch is submitted without waiting.
             cp.write_rptr_writeback(RPTR_WRITEBACK.load(Ordering::Acquire), read);
             cp.kick();
+            CONSUMED.store(read, Ordering::Release);
             DRAWS.store(cp.draws, Ordering::Relaxed);
             PACKETS.store(cp.packets, Ordering::Relaxed);
         }

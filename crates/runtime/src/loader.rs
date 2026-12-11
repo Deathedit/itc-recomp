@@ -96,7 +96,8 @@ fn start_timestamp_bundle(addr: u32) {
 
 /// `ITC_FRAME_CLOCK=1` (tests): the guest's tick count and system time advance
 /// with the frames it swaps, so random seeds and timeouts don't depend on the
-/// host's speed and two runs can be compared image by image.
+/// host's speed and two runs can be compared image by image. `N` > 1 starts the
+/// clock N - 1 frames behind (runs whose frame counts differ by that much).
 pub fn frame_clock() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("ITC_FRAME_CLOCK").is_ok_and(|v| v != "0"))
@@ -113,7 +114,10 @@ pub fn tick_frame_clock(frame: u64) {
     if addr == 0 {
         return;
     }
-    let ms = 1000 + frame * 1000 / 60;
+    static BEHIND: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let behind = *BEHIND.get_or_init(|| std::env::var("ITC_FRAME_CLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(1u64).clamp(1, 60) - 1);
+    let frame = frame + 60 - behind;
+    let ms = frame * 1000 / 60;
     unsafe {
         memory::st64(addr, ms * 10_000);
         memory::st64(addr + 8, frame_clock_time(frame));
