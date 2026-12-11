@@ -24,10 +24,45 @@ another surface left there; the overlaps only matter to a renderer that emulates
 
 ## Steps
 1. [x] Hooks and the call trace.
-2. [ ] Surfaces are independent images: no EDRAM overlap copies or format transfers.
-3. [ ] Resolve copies image to image; the destination texture samples that image. Guest memory is
-       written only when the CPU locks the texture.
-4. [ ] Swap presents the host image; no untile on the CPU.
-5. [ ] BlockUntilIdle doesn't wait for the GPU.
+2. [x] Surfaces are independent images: no EDRAM overlap copies or format transfers (`edram.rs`
+       `rt_sync` does nothing with the mirror on).
+3. [x] Resolves stay on the GPU (`vk/lazy.rs`). Guest memory is written only when the CPU needs it:
+       LockSurface, a swap the GPU can't present, or a texture the GPU path can't load. Pages the CPU
+       wrote since the resolve are never overwritten.
+4. [x] Swap untiles on the GPU (`vk/present.rs`); the CP doesn't wait, the presenter does.
+5. [x] BlockUntilIdle returns once the CP has read the commands (`gpu::wait_consumed`), not when the
+       GPU has drawn them. `ITC_D3D_FULL_IDLE=1` waits as D3D does.
 6. [ ] Draws from the device state instead of PM4 (SetPending_*, ring, CP decoding).
 7. [ ] BeginTiling/EndTiling as one full-size pass (the story races).
+
+## What the short idle relies on
+After the CP has caught up, the GPU still reads vertex buffers straight from guest memory. (Indices,
+textures and constants were copied when the CP ran the draw.) `ITC_D3D_HAZARDS=1` checks the rest,
+from each BlockUntilIdle until the frame's GPU work is known to be done: it write-protects what the
+recent draws read, and compares the contents of vertex ranges whose pages were written.
+- D3D's own 1 MB ring (0x1A000-0x11A000, allocated by CreateDevice) is left out: D3D recycles it behind
+  fences, and our fences are written by the GPU.
+- Story playthrough up to the garage (5400 frames): pages were written in flight in 1781 frames. They
+  are a few textures (already copied) and two 120-byte vertex ranges, 023EB000 and 02920000, whose
+  contents never changed in about 1300 comparisons. The first frame or two of a range aren't
+  compared, and only this route through the game has been checked.
+- The wait is for the ring position *at or past* the write pointer. Waiting for it to be equal froze
+  the story for 1 s at a time (28 times in a run): another thread's commands can follow in the same
+  batch. The attract race never showed it, so check the story too.
+
+## Checking a change
+`ITC_FRAME_CLOCK=1` makes guest time advance 1/60 s per Swap, so the random state depends far less on
+the host's speed and most runs dump the same frames. Not all: one of two mirror-off attract runs
+drifted from frame 2100 on. Compare against two mirror-off runs before blaming a change.
+`ITC_FRAME_CLOCK=N` starts the clock N - 1 frames behind.
+
+## Results (attract race)
+| | before | after step 5 |
+|---|---|---|
+| GPU per frame | 8.0 ms | 3.2 ms |
+| command processor per frame | 6.9 ms | 5.8 ms |
+| frame rate, 120 asked | 60 | 110 |
+| frame rate, 240 asked | not measured | 116 |
+
+Every 100th frame from 300 to 3100 (29 dumps): the mirror with the full and the short idle and one
+mirror-off run are byte-identical; the other mirror-off run matches up to frame 2000.

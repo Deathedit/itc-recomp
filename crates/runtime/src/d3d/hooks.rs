@@ -73,10 +73,9 @@ hooks! {
         }
         if super::short_idle() {
             // Everything the CPU side reads has been read once the command
-            // processor caught up; the GPU only still reads vertex buffers,
-            // which the game doesn't rewrite without a lock (checked with
-            // ITC_D3D_HAZARDS). So D3D's own buffer is kicked off and the
-            // wait ends there.
+            // processor caught up; the GPU only still reads vertex buffers
+            // (ITC_D3D_HAZARDS checks whether the game changes those). So
+            // D3D's own buffer is kicked off and the wait ends there.
             let t0 = std::time::Instant::now();
             let saved = (ctx.r[3], ctx.lr);
             abi::call_indirect(ctx, KICK_OFF);

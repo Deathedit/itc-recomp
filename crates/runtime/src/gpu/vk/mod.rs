@@ -1710,7 +1710,7 @@ impl Renderer {
         let frame = self.frame;
         if hazards::on() {
             for &(a, b) in &ranges {
-                self.hazard_range(a, b - a);
+                self.hazard_range(a, b - a, hazards::Kind::Texture);
             }
         }
         let overlaps = |s: u32, e: u32| ranges.iter().any(|&(a, b)| s < b && a < e);
@@ -2261,7 +2261,7 @@ impl Renderer {
         if hazards::on()
             && let draw::IndexSource::Dma { base, count, .. } = packet.indices
         {
-            self.hazard_range(base, count * if packet.initiator.index_32bit { 4 } else { 2 });
+            self.hazard_range(base, count * if packet.initiator.index_32bit { 4 } else { 2 }, hazards::Kind::Index);
         }
 
         // Vertex data (mirror path) and textures.
@@ -2275,7 +2275,7 @@ impl Renderer {
                     let (a, _, s) = regs::vertex_fetch(regs, v as u32);
                     self.mirror_range(a, s);
                     if hazards::on() {
-                        self.hazard_range(a, s);
+                        self.hazard_range(a, s, hazards::Kind::Vertex);
                     }
                 }
                 let uses: Vec<xenos::TextureUse> = vs_c.info.textures.iter().chain(ps_c.info.textures.iter()).copied().collect();

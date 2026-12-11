@@ -123,8 +123,18 @@ pub fn take_frame(seen: u64) -> Option<(u64, Frame)> {
     newest.map(|(n, p)| (n, p.into_frame()))
 }
 
-/// The ring position the command processor has executed and submitted up to.
-static CONSUMED: AtomicU32 = AtomicU32::new(0);
+/// Ring dwords the command processor has executed and submitted since the start
+/// (the ring position is this modulo the ring size).
+static CONSUMED: AtomicU64 = AtomicU64::new(0);
+
+/// What the command processor thread is doing (for the log).
+static CP_STATE: AtomicU32 = AtomicU32::new(0);
+
+/// The consumed count once the CP, at `consumed` now, reaches ring position `pos`.
+fn consumed_at(consumed: u64, pos: u32, dwords: u32) -> u64 {
+    let now = (consumed % dwords as u64) as u32;
+    consumed + ((pos + dwords - now) % dwords) as u64
+}
 
 /// Waits until the command processor has read everything in the ring (the
 /// commands and what they read on the CPU: textures, indices, shaders) and
@@ -134,16 +144,24 @@ pub fn wait_consumed(limit: Duration) -> bool {
     if dwords == 0 {
         return true;
     }
-    let target = mmio_read(reg::CP_RB_WPTR) % dwords;
+    // At or past the write pointer as it is now: other threads' commands may
+    // follow, and the CP reads them in the same batch.
+    let target = consumed_at(CONSUMED.load(Ordering::Acquire), mmio_read(reg::CP_RB_WPTR) % dwords, dwords);
     let start = Instant::now();
     let mut spins = 0u32;
-    while CONSUMED.load(Ordering::Acquire) != target {
+    while CONSUMED.load(Ordering::Acquire) < target {
         spins += 1;
         if spins < 2000 {
             std::hint::spin_loop();
         } else {
             std::thread::yield_now();
             if start.elapsed() > limit {
+                tracing::warn!(
+                    "[gpu] not read in {limit:?}: waiting for {target:#x}, read {:#x}, write pointer now {:#x} of {dwords:#x}, CP {}",
+                    CONSUMED.load(Ordering::Acquire),
+                    mmio_read(reg::CP_RB_WPTR),
+                    ["idle", "serving requests", "executing", "submitting"][CP_STATE.load(Ordering::Relaxed) as usize],
+                );
                 return false;
             }
         }
@@ -204,7 +222,9 @@ fn command_processor(ctx: &mut PpcContext) {
     let (mut last_frames, mut last_draws) = (0u64, 0u64);
     loop {
         if let Some(b) = cp.backend.as_mut() {
+            CP_STATE.store(1, Ordering::Relaxed);
             b.serve_requests();
+            CP_STATE.store(0, Ordering::Relaxed);
         }
         let ring = RING.load(Ordering::Acquire);
         let dwords = RING_DWORDS.load(Ordering::Acquire);
@@ -213,14 +233,18 @@ fn command_processor(ctx: &mut PpcContext) {
             std::thread::sleep(Duration::from_micros(100));
         } else {
             let mut host = GuestHost { ctx: &mut *ctx };
+            CP_STATE.store(2, Ordering::Relaxed);
+            let from = read;
             read = cp.execute_ring(&mut host, ring, dwords, read, write);
             cp.write_register(&mut host, reg::CP_RB_RPTR, read);
             // The write-back reaches memory once the GPU has done the work
             // read so far (D3D may then reuse what it referenced); then the
             // batch is submitted without waiting.
             cp.write_rptr_writeback(RPTR_WRITEBACK.load(Ordering::Acquire), read);
+            CP_STATE.store(3, Ordering::Relaxed);
             cp.kick();
-            CONSUMED.store(read, Ordering::Release);
+            CONSUMED.fetch_add(((read + dwords - from) % dwords) as u64, Ordering::Release);
+            CP_STATE.store(0, Ordering::Relaxed);
             DRAWS.store(cp.draws, Ordering::Relaxed);
             PACKETS.store(cp.packets, Ordering::Relaxed);
         }
@@ -427,4 +451,20 @@ pub mod fx {
     pub type Build = BuildHasherDefault<FxHasher>;
     pub type HashMap<K, V> = std::collections::HashMap<K, V, Build>;
     pub type HashSet<K> = std::collections::HashSet<K, Build>;
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::consumed_at;
+
+    #[test]
+    fn consumed_target_is_at_or_past_the_write_pointer() {
+        // Nothing pending.
+        assert_eq!(consumed_at(0x13de1, 0x3de1, 0x4000), 0x13de1);
+        // Pending commands, without and with a wrap.
+        assert_eq!(consumed_at(0x13000, 0x3de1, 0x4000), 0x13de1);
+        assert_eq!(consumed_at(0x13f00, 0x0100, 0x4000), 0x14100);
+        // The CP read on into another thread's commands: past the target is done.
+        assert!(0x13e4c >= consumed_at(0x13000, 0x3de1, 0x4000));
+    }
 }
