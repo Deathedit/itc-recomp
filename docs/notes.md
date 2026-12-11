@@ -758,3 +758,47 @@ over ten frames, not single dark-road frames; frame 3600 looks right). Car shop 
 over rows 256-512. `ITC_VK_VALIDATION=1`: no messages in the attract race at 60 (110 s) or through
 the first race at 30. `cargo test -p itc-runtime`: 104 passed (101 + the two watch tests + the
 untile test).
+
+## Renderer performance, round 2 (2026-12-11)
+Audit at 120/240 with the D3D mirror (attract race, `ITC_NO_AUDIO=1`, 10 s windows; per-thread CPU
+from /proc, `perf record -t` on the CP and render threads). The game waits for a vblank per frame,
+so a frame over the period costs a whole one: at 240 a race frame took 6.5 ms (render thread 2.4 ms,
+then 4.1 ms in BlockUntilIdle waiting for the CP), so two vblanks, so 120 frames/s at half speed.
+The CP's ~6 ms: NVIDIA driver 27% (~25 state calls a draw), `read_indices` 12%, allocation 12%, memory
+copies 7%, PM4 decoding 9%. The render thread spent ~30% in D3D's fence/ring spins (CBlocker::Check
+8229D8A0 under BlockOnFence/BlockOnSecondaryPosition) and ~16% in our wait for the CP.
+
+| | CP per race frame | GPU | frames/s at 120 | at 240 |
+|---|---|---|---|---|
+| before | 5.65 ms | 3.2 ms | 118 | 118 (0.49x) |
+| index cache | 4.9 ms | 3.0 ms | 119.5 | 126 |
+| + state skipping | 3.7 ms | 2.8 ms | 120.1 (1.00x) | 163 |
+| + layout memo, reused lists | 3.3 ms | 2.8 ms | 120.1 (1.00x) | 160-238, mean 204 (0.67-0.99x) |
+
+Single 10 s runs vary: the same "before" setup measured 95.7 to 118 frames/s at 120 on different runs.
+
+- **Index cache (`vk/index_cache.rs`).** The final index list (endian swap, VGT_INDX_OFFSET, restart,
+  strips and rectangles expanded, sprites) lives in a 64 MB host-visible buffer (device-local if
+  possible), keyed by everything those steps read, until the game writes a page of the guest range
+  (`watch`). D3D's ring (below 0x11A000) and packet indices go through the upload ring; a list whose
+  range was written stays uncached for 300 frames; a full cache is dropped after the GPU is done with
+  it. Attract run at 60: 2.17 M hits, 1214 lists built. The index buffer is bound once per command
+  buffer and each draw passes its first index. `ITC_INDEX_CACHE=0` turns it off.
+- **State skipping.** A draw binds and sets only what differs from the previous draw in the same
+  command buffer (`DrawState`); forgotten at a new command buffer and after the EDRAM load pass (the
+  only other graphics recording in those buffers). `ITC_STATE_SKIP=0` sets everything every draw.
+- **Layout memo.** A texture's layout and guest ranges are kept per fetch constant (6 words) instead
+  of being rebuilt per draw; the per-draw texture use and binding lists are reused.
+- **Checked:** attract race frames 2400-2520 (every frame) byte-identical to runs with both switches
+  off, for both of the race's colour filters (warm and greyscale, picked per run); title and menus,
+  every 100th frame 300-2000, identical. Story playthrough to the garage (every 75th frame): 57 of 75
+  identical, the rest after a cutscene that started a frame apart; every frame 3260-3420 of a second
+  pair of runs identical. 105 tests pass.
+- **Comparing runs:** the attract race starts a frame earlier or later from run to run (loading runs
+  in real time) and picks one of two colour filters, so compare consecutive frames with an offset
+  search, against a reference run with the same filter.
+- **Left:** the attract demo ends after about the same number of frames at 120 and 240, so it is
+  shorter in game time at 240 (a frame-count site not rescaled; demo only). The render thread still
+  waits for the CP each frame, so at 240 a frame over 4.17 ms drops to two vblanks. Remaining CP
+  time is PM4 decoding, shader state loads and the driver; step 6 of the D3D mirror removes the
+  decoding.

@@ -551,6 +551,8 @@ impl Renderer {
             }
             d.cmd_end_rendering(self.cmd);
         }
+        // Its pipeline, sets and dynamic state replaced the draws'.
+        self.last_draw_state = None;
         self.dirty = true;
         self.barrier();
         if !self.logged.contains("edram transfer") {

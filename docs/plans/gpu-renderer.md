@@ -159,6 +159,8 @@ draws are counted and skipped and resolves fill their destination with the last 
 - `ITC_TRACE_PREDICATION=frame`: every predicated PM4 packet of that frame with the bin mask/select. The
   CP's per-frame debug line counts predicated packets skipped.
 - `ITC_TEXTURE_WATCH=0`: no write protection; every texture is rehashed once per frame (the old path).
+- `ITC_INDEX_CACHE=0`: indices are rebuilt and uploaded every draw (no index cache).
+- `ITC_STATE_SKIP=0`: every draw binds and sets all its state, even what the previous draw set.
 - `ITC_RENDER_TIMERS=1`: the `[vk]` frame line splits draw time into sync, indices, constants, set 1 and
   recording (off by default: the clock reads cost ~0.5 ms a race frame).
 - `ITC_CP_TIMELINE=a[-b]`: every ring segment of frames a-b (dwords, draws, ms, swap) in `itc.log`.

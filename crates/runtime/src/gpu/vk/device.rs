@@ -171,6 +171,31 @@ impl Gpu {
         }
     }
 
+    /// A persistently mapped host-visible buffer, in memory with `prefer` if
+    /// there is some (device-local and host-visible: the GPU reads it fast).
+    pub fn host_buffer_prefer(&self, size: u64, usage: vk::BufferUsageFlags, prefer: vk::MemoryPropertyFlags) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8)> {
+        unsafe {
+            let d = &self.device;
+            let buffer = d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None)?;
+            let req = d.get_buffer_memory_requirements(buffer);
+            let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let ty = self.memory_type(req.memory_type_bits, want, prefer)?;
+            let memory = match d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None) {
+                Ok(m) => m,
+                // The preferred heap may be small (256 MB without resizable BAR).
+                Err(_) => d.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(self.memory_type(req.memory_type_bits, want, vk::MemoryPropertyFlags::empty())?),
+                    None,
+                )?,
+            };
+            d.bind_buffer_memory(buffer, memory, 0)?;
+            let ptr = d.map_memory(memory, 0, size, vk::MemoryMapFlags::empty())? as *mut u8;
+            Ok((buffer, memory, ptr))
+        }
+    }
+
     /// A device-local buffer.
     pub fn device_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory)> {
         unsafe {

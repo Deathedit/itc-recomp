@@ -17,6 +17,7 @@ mod debug;
 mod device;
 mod edram;
 pub mod hazards;
+pub mod index_cache;
 pub mod lazy;
 pub mod present;
 pub mod host_shaders;
@@ -324,6 +325,31 @@ impl Ring {
     }
 }
 
+/// `ITC_STATE_SKIP=0`: every draw binds and sets all its state again.
+fn state_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("ITC_STATE_SKIP").is_ok_and(|v| v == "0"))
+}
+
+/// A draw's bound and dynamic state, to skip what the previous draw set.
+#[derive(Clone, Copy, PartialEq)]
+struct DrawState {
+    pipeline: vk::Pipeline,
+    sets: [vk::DescriptorSet; 2],
+    offsets: [u32; 4],
+    index_buffer: vk::Buffer,
+    viewport: [u32; 2],
+    scissor: [i32; 4],
+    blend: [u32; 4],
+    cull: vk::CullModeFlags,
+    face: vk::FrontFace,
+    depth: (bool, bool, vk::CompareOp),
+    stencil: bool,
+    ops: [(vk::StencilOp, vk::StencilOp, vk::StencilOp, vk::CompareOp); 2],
+    masks: [(u32, u32, u32); 2],
+    bias: [u32; 2],
+}
+
 /// The resolve compute pipeline (imported physical memory only).
 struct ResolveCompute {
     set_layout: vk::DescriptorSetLayout,
@@ -418,6 +444,12 @@ pub struct Renderer {
     /// Set 1 contents already written in this batch.
     set1_cache: HashMap<Vec<(u32, vk::ImageView, vk::Sampler)>, vk::DescriptorSet>,
     last_set1: Option<(Vec<(u32, vk::ImageView, vk::Sampler)>, vk::DescriptorSet)>,
+    /// What the last draw in this command buffer bound and set (None: unknown).
+    last_draw_state: Option<DrawState>,
+    /// Texture layouts and their guest ranges by fetch constant.
+    layouts: HashMap<[u32; 6], Arc<(texture::Layout, Vec<(u32, u32)>)>>,
+    /// The texture bindings list, reused by every draw.
+    scratch_bindings: Vec<(u32, vk::ImageView, vk::Sampler)>,
     /// The last uniform blocks uploaded in this batch (bytes, ring offset).
     last_blocks: [(Vec<u8>, Option<u32>); 4],
     set0_layout: vk::DescriptorSetLayout,
@@ -450,6 +482,8 @@ pub struct Renderer {
     /// Resolved ranges only the shadow holds (the D3D mirror).
     lazy: lazy::LazyRanges,
     present: present::PresentRing,
+    /// Index lists kept on the GPU (None: ITC_INDEX_CACHE=0 or no memory).
+    index_cache: Option<index_cache::IndexCache>,
     hazards: hazards::Hazards,
     frame: u64,
     stats: Stats,
@@ -953,6 +987,9 @@ impl Renderer {
                 free_pools: Vec::new(),
                 set1_cache: HashMap::default(),
                 last_set1: None,
+                last_draw_state: None,
+                layouts: HashMap::default(),
+                scratch_bindings: Vec::new(),
                 last_blocks: Default::default(),
                 set0_layout,
                 set1_layout,
@@ -977,6 +1014,11 @@ impl Renderer {
                 shadow_valid: Vec::new(),
                 lazy: Default::default(),
                 present: Default::default(),
+                index_cache: if index_cache::enabled() {
+                    index_cache::IndexCache::new(&gpu).map_err(|e| tracing::warn!("[vk] no index cache: {e:#}")).ok()
+                } else {
+                    None
+                },
                 hazards: Default::default(),
                 frame: 0,
                 stats: Stats::default(),
@@ -1129,6 +1171,7 @@ impl Renderer {
         }
         self.recording = true;
         self.dirty = true;
+        self.last_draw_state = None;
         if !self.dummies_ready {
             self.dummies_ready = true;
             for (img, _, _) in self.dummy {
@@ -1671,7 +1714,8 @@ impl Renderer {
     /// resolves wrote it.
     fn texture(&mut self, regs: &[u32], slot: u32, dim: u32) -> Result<Option<(vk::ImageView, vk::Sampler)>> {
         let base = (regs::SHADER_CONSTANT_FETCH_00_0 + slot * 6) as usize;
-        let t = TextureFetch::decode(&regs[base..base + 6]);
+        let words: [u32; 6] = regs[base..base + 6].try_into().unwrap();
+        let t = TextureFetch::decode(&words);
         if t.kind != 2 {
             return Ok(None);
         }
@@ -1680,13 +1724,26 @@ impl Renderer {
             self.log_once(format!("texture slot {slot}: fetch dimension {} sampled as {dim}", t.dimension));
             return Ok(None);
         }
-        let layout = match texture::layout(&t) {
-            Ok(l) => l,
-            Err(e) => {
-                self.log_once(format!("texture not loaded (slot {slot}, format {}, dimension {}): {e}", t.format, t.dimension));
-                return Ok(None);
-            }
+        // The layout and its ranges depend on the fetch constant alone.
+        let memo = match self.layouts.get(&words) {
+            Some(m) => Arc::clone(m),
+            None => match texture::layout(&t) {
+                Ok(l) => {
+                    if self.layouts.len() > 4096 {
+                        self.layouts.clear();
+                    }
+                    let ranges = l.ranges();
+                    let m = Arc::new((l, ranges));
+                    self.layouts.insert(words, Arc::clone(&m));
+                    m
+                }
+                Err(e) => {
+                    self.log_once(format!("texture not loaded (slot {slot}, format {}, dimension {}): {e}", t.format, t.dimension));
+                    return Ok(None);
+                }
+            },
         };
+        let layout = &memo.0;
         let signed = t.signed() && layout.info.host.signed().is_some();
         if (0..4).any(|c| (t.signs >> (2 * c)) & 3 == 1) && !signed {
             self.log_once(format!("texture format {} with signed components {:02x} sampled unsigned", t.format, t.signs));
@@ -1706,10 +1763,10 @@ impl Renderer {
             levels: layout.level_count(),
             signed,
         };
-        let ranges = layout.ranges();
+        let ranges: &[(u32, u32)] = &memo.1;
         let frame = self.frame;
         if hazards::on() {
-            for &(a, b) in &ranges {
+            for &(a, b) in ranges {
                 self.hazard_range(a, b - a, hazards::Kind::Texture);
             }
         }
@@ -1744,7 +1801,7 @@ impl Renderer {
                 }
                 let tp = std::time::Instant::now();
                 let g = watch::snapshot();
-                for &(a, b) in &ranges {
+                for &(a, b) in ranges {
                     watch::protect(a, b);
                 }
                 r.frame_stats.ns_protect += tp.elapsed().as_nanos() as u64;
@@ -1759,7 +1816,7 @@ impl Renderer {
                     tex.watch_gen = g;
                 }
             } else {
-                for &(a, b) in &ranges {
+                for &(a, b) in ranges {
                     self.wait_resolves(a, b)?;
                 }
                 // CPU writes since the last watched check (a GPU untile's
@@ -1773,7 +1830,7 @@ impl Renderer {
                 // Hash the guest bytes in place (unswapped): converts only on a change.
                 let th = std::time::Instant::now();
                 let mut hash = 0u64;
-                for &(a, b) in &ranges {
+                for &(a, b) in ranges {
                     let bytes = unsafe { crate::memory::slice(crate::memory::physical_to_guest(a), (b - a) as usize) };
                     hash = hash.rotate_left(17) ^ texture::hash_bytes(bytes);
                 }
@@ -2234,21 +2291,15 @@ impl Renderer {
 
         // Indices.
         let ti = fine_timers().then(std::time::Instant::now);
-        let mut indices = draw::read_indices(packet);
-        // ITC_TEST_SHADERS: the clear's vertex stride from the largest index.
-        let raw_max = if self.test_modules.is_some() { indices.iter().copied().max().unwrap_or(0) } else { 0 };
-        let restarts = draw::prepare_in_place(&mut indices, regs[regs::VGT_INDX_OFFSET as usize], draw::reset_index(regs));
-        let Some((mut topology, mut indices)) = draw::expand_owned(packet.initiator.prim_type, indices, restarts) else {
+        // ITC_TEST_SHADERS: raw_max gives the clear's vertex stride.
+        let Some((topology, indices, raw_max)) = self.draw_indices(regs, packet, sprites)? else {
             self.log_once(format!("primitive type {:#x} not drawn", packet.initiator.prim_type));
             self.stats.skipped_other += 1;
             self.frame_stats.skipped_other += 1;
             return Ok(false);
         };
-        if sprites {
-            indices = draw::point_sprite_indices(&indices);
-            topology = Topology::TriangleList;
-        }
-        if indices.is_empty() {
+        let index_count = indices.count();
+        if index_count == 0 {
             self.stats.skipped_other += 1;
             self.frame_stats.skipped_other += 1;
             return Ok(false);
@@ -2265,7 +2316,9 @@ impl Renderer {
         }
 
         // Vertex data (mirror path) and textures.
-        let mut tex_bindings = Vec::new();
+        // Reused across draws (no allocation per draw).
+        let mut tex_bindings = std::mem::take(&mut self.scratch_bindings);
+        tex_bindings.clear();
         let mut stride = 0u32;
         // Sign modes 2 (biased) and 3 (gamma) on any component: the shader applies them.
         let mut shader_signs = false;
@@ -2278,8 +2331,7 @@ impl Renderer {
                         self.hazard_range(a, s, hazards::Kind::Vertex);
                     }
                 }
-                let uses: Vec<xenos::TextureUse> = vs_c.info.textures.iter().chain(ps_c.info.textures.iter()).copied().collect();
-                for u in uses {
+                for &u in vs_c.info.textures.iter().chain(ps_c.info.textures.iter()) {
                     let (binding, dim) = match u.dim {
                         xenos::TextureDim::D1 | xenos::TextureDim::D2 => (u.slot as u32, 1),
                         xenos::TextureDim::D3 => (xenos::binding::TEX3D + u.slot as u32, 2),
@@ -2376,8 +2428,11 @@ impl Renderer {
             reg_bytes(regs, 0x4800..0x48C0),
             sys_bytes,
         ];
-        // Host order is little-endian: the u32 indices as bytes.
-        let index_bytes: &[u8] = unsafe { std::slice::from_raw_parts(indices.as_ptr() as *const u8, indices.len() * 4) };
+        // Host order is little-endian: the u32 indices as bytes (ring only).
+        let index_bytes: &[u8] = match &indices {
+            index_cache::Indices::Ring(v) => unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) },
+            index_cache::Indices::Cached { .. } => &[],
+        };
         let need = 4 * self.ubo_align + 8192 + 1024 + index_bytes.len() as u64 + 64;
         if self.ensure_ring(need)? {
             return self.try_draw(regs, shaders, packet);
@@ -2385,7 +2440,9 @@ impl Renderer {
         self.begin()?;
         // Set 1 after the last possible submit (its pool belongs to the batch).
         let t1 = tc.map(|_| std::time::Instant::now());
-        let set1 = self.set1(&tex_bindings)?;
+        let set1 = self.set1(&tex_bindings);
+        self.scratch_bindings = tex_bindings;
+        let set1 = set1?;
         let t1_end = tc.map(|_| std::time::Instant::now());
         if let (Some(a), Some(b)) = (t1, t1_end) {
             self.frame_stats.ns_set1 += (b - a).as_nanos() as u64;
@@ -2406,8 +2463,16 @@ impl Renderer {
             last.0.extend_from_slice(b);
             last.1 = Some(o as u32);
         }
-        let index_offset = self.ring.alloc(index_bytes.len() as u64, 4).unwrap();
-        self.ring.write(index_offset, index_bytes);
+        // One index buffer bound per command buffer: the ring or the cache,
+        // with the draw's first index.
+        let (index_buffer, first_index) = match &indices {
+            index_cache::Indices::Ring(_) => {
+                let o = self.ring.alloc(index_bytes.len() as u64, 4).unwrap();
+                self.ring.write(o, index_bytes);
+                (self.ring.buffer, (o / 4) as u32)
+            }
+            index_cache::Indices::Cached { first, .. } => (self.index_cache.as_ref().unwrap().buffer, *first),
+        };
         if let (Some(c), Some(a), Some(b)) = (tc, t1, t1_end) {
             self.frame_stats.ns_consts += ((a - c) + b.elapsed()).as_nanos() as u64;
         }
@@ -2477,36 +2542,81 @@ impl Renderer {
         };
         let front = sop(dc.stencil_func, dc.stencil_fail, dc.stencil_zpass, dc.stencil_zfail);
         let back = if dc.backface_enable { sop(dc.stencil_func_bf, dc.stencil_fail_bf, dc.stencil_zpass_bf, dc.stencil_zfail_bf) } else { front };
+        let has_depth = pass.depth.is_some();
+        let (br, bm, bw) = if dc.backface_enable { (bref, bmask, bwmask) } else { (sref, smask, swmask) };
+        let state = DrawState {
+            pipeline,
+            sets: [self.set0, set1],
+            offsets,
+            index_buffer,
+            viewport: [vw, vh],
+            scissor: [x0, y0, x1, y1],
+            blend: [0, 1, 2, 3].map(|i| regs::f(regs, regs::RB_BLEND_RED + i).to_bits()),
+            cull,
+            face: if sc.face_cw { vk::FrontFace::CLOCKWISE } else { vk::FrontFace::COUNTER_CLOCKWISE },
+            depth: (has_depth && dc.z_enable, has_depth && dc.z_enable && dc.z_write, vk::CompareOp::from_raw(dc.z_func as i32)),
+            stencil: has_depth && dc.stencil_enable,
+            ops: [front, back],
+            masks: [(sref, smask, swmask), (br, bm, bw)],
+            bias: [(bias_offset * 16_777_216.0).to_bits(), (bias_scale / 16.0).to_bits()],
+        };
+        // Only what differs from the previous draw in this command buffer
+        // (Vulkan keeps bound and dynamic state across draws and passes).
+        let last = if state_skip() { self.last_draw_state.replace(state) } else { None };
+        let changed = |f: &dyn Fn(&DrawState) -> bool| last.as_ref().is_none_or(|l| f(l));
         unsafe {
-            d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
-            d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[self.set0, set1], &offsets);
-            d.cmd_bind_index_buffer(self.cmd, self.ring.buffer, index_offset, vk::IndexType::UINT32);
-            d.cmd_set_viewport(self.cmd, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: vw as f32, height: vh as f32, min_depth: 0.0, max_depth: 1.0 }]);
-            d.cmd_set_scissor(
-                self.cmd,
-                0,
-                &[vk::Rect2D { offset: vk::Offset2D { x: x0, y: y0 }, extent: vk::Extent2D { width: (x1 - x0) as u32, height: (y1 - y0) as u32 } }],
-            );
-            let bc = [0, 1, 2, 3].map(|i| regs::f(regs, regs::RB_BLEND_RED + i));
-            d.cmd_set_blend_constants(self.cmd, &bc);
-            d.cmd_set_cull_mode(self.cmd, cull);
-            d.cmd_set_front_face(self.cmd, if sc.face_cw { vk::FrontFace::CLOCKWISE } else { vk::FrontFace::COUNTER_CLOCKWISE });
-            let has_depth = pass.depth.is_some();
-            d.cmd_set_depth_test_enable(self.cmd, has_depth && dc.z_enable);
-            d.cmd_set_depth_write_enable(self.cmd, has_depth && dc.z_enable && dc.z_write);
-            d.cmd_set_depth_compare_op(self.cmd, vk::CompareOp::from_raw(dc.z_func as i32));
-            d.cmd_set_stencil_test_enable(self.cmd, has_depth && dc.stencil_enable);
-            d.cmd_set_stencil_op(self.cmd, vk::StencilFaceFlags::FRONT, front.0, front.1, front.2, front.3);
-            d.cmd_set_stencil_op(self.cmd, vk::StencilFaceFlags::BACK, back.0, back.1, back.2, back.3);
-            let (br, bm, bw) = if dc.backface_enable { (bref, bmask, bwmask) } else { (sref, smask, swmask) };
-            d.cmd_set_stencil_reference(self.cmd, vk::StencilFaceFlags::FRONT, sref);
-            d.cmd_set_stencil_compare_mask(self.cmd, vk::StencilFaceFlags::FRONT, smask);
-            d.cmd_set_stencil_write_mask(self.cmd, vk::StencilFaceFlags::FRONT, swmask);
-            d.cmd_set_stencil_reference(self.cmd, vk::StencilFaceFlags::BACK, br);
-            d.cmd_set_stencil_compare_mask(self.cmd, vk::StencilFaceFlags::BACK, bm);
-            d.cmd_set_stencil_write_mask(self.cmd, vk::StencilFaceFlags::BACK, bw);
-            d.cmd_set_depth_bias(self.cmd, bias_offset * 16_777_216.0, 0.0, bias_scale / 16.0);
-            d.cmd_draw_indexed(self.cmd, indices.len() as u32, 1, 0, 0, 0);
+            if changed(&|l| l.pipeline != state.pipeline) {
+                d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            }
+            if changed(&|l| l.sets != state.sets || l.offsets != state.offsets) {
+                d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &state.sets, &offsets);
+            }
+            if changed(&|l| l.index_buffer != state.index_buffer) {
+                d.cmd_bind_index_buffer(self.cmd, index_buffer, 0, vk::IndexType::UINT32);
+            }
+            if changed(&|l| l.viewport != state.viewport) {
+                d.cmd_set_viewport(self.cmd, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: vw as f32, height: vh as f32, min_depth: 0.0, max_depth: 1.0 }]);
+            }
+            if changed(&|l| l.scissor != state.scissor) {
+                d.cmd_set_scissor(
+                    self.cmd,
+                    0,
+                    &[vk::Rect2D { offset: vk::Offset2D { x: x0, y: y0 }, extent: vk::Extent2D { width: (x1 - x0) as u32, height: (y1 - y0) as u32 } }],
+                );
+            }
+            if changed(&|l| l.blend != state.blend) {
+                d.cmd_set_blend_constants(self.cmd, &state.blend.map(f32::from_bits));
+            }
+            if changed(&|l| l.cull != state.cull) {
+                d.cmd_set_cull_mode(self.cmd, cull);
+            }
+            if changed(&|l| l.face != state.face) {
+                d.cmd_set_front_face(self.cmd, state.face);
+            }
+            if changed(&|l| l.depth != state.depth) {
+                d.cmd_set_depth_test_enable(self.cmd, state.depth.0);
+                d.cmd_set_depth_write_enable(self.cmd, state.depth.1);
+                d.cmd_set_depth_compare_op(self.cmd, state.depth.2);
+            }
+            if changed(&|l| l.stencil != state.stencil) {
+                d.cmd_set_stencil_test_enable(self.cmd, state.stencil);
+            }
+            if changed(&|l| l.ops != state.ops) {
+                d.cmd_set_stencil_op(self.cmd, vk::StencilFaceFlags::FRONT, front.0, front.1, front.2, front.3);
+                d.cmd_set_stencil_op(self.cmd, vk::StencilFaceFlags::BACK, back.0, back.1, back.2, back.3);
+            }
+            if changed(&|l| l.masks != state.masks) {
+                d.cmd_set_stencil_reference(self.cmd, vk::StencilFaceFlags::FRONT, sref);
+                d.cmd_set_stencil_compare_mask(self.cmd, vk::StencilFaceFlags::FRONT, smask);
+                d.cmd_set_stencil_write_mask(self.cmd, vk::StencilFaceFlags::FRONT, swmask);
+                d.cmd_set_stencil_reference(self.cmd, vk::StencilFaceFlags::BACK, br);
+                d.cmd_set_stencil_compare_mask(self.cmd, vk::StencilFaceFlags::BACK, bm);
+                d.cmd_set_stencil_write_mask(self.cmd, vk::StencilFaceFlags::BACK, bw);
+            }
+            if changed(&|l| l.bias != state.bias) {
+                d.cmd_set_depth_bias(self.cmd, bias_offset * 16_777_216.0, 0.0, bias_scale / 16.0);
+            }
+            d.cmd_draw_indexed(self.cmd, index_count, 1, first_index, 0, 0);
         }
         if let Some(t) = tr {
             self.frame_stats.ns_record += t.elapsed().as_nanos() as u64;
@@ -2514,7 +2624,7 @@ impl Renderer {
         if self.tracing() {
             let uses: Vec<xenos::TextureUse> =
                 ps_info.as_ref().map(|(v, p)| v.info.textures.iter().chain(p.info.textures.iter()).copied().collect()).unwrap_or_default();
-            self.trace_draw(regs, shaders, &pass, &uses, packet.initiator.prim_type, indices.len());
+            self.trace_draw(regs, shaders, &pass, &uses, packet.initiator.prim_type, index_count as usize);
         }
         self.stats.drawn += 1;
         self.frame_stats.drawn += 1;
@@ -2855,6 +2965,11 @@ impl Backend for Renderer {
     }
 
     fn end_frame(&mut self, frame: u64) {
+        if frame % 600 == 0
+            && let Some(c) = &self.index_cache
+        {
+            tracing::info!("[vk] index cache: {} hits ({} indices), {} built, {} uncached, {} flushes; {} draws not looked up ({} indices)", c.hits, c.hit_indices, c.misses, c.uncached, c.flushes, c.skipped, c.skipped_indices);
+        }
         if hazards::on() {
             self.hazard_frame(frame - 1);
         }
@@ -2974,6 +3089,9 @@ impl Drop for Renderer {
                 d.destroy_shader_module(m, None);
             }
             d.destroy_shader_module(self.gs, None);
+            if let Some(c) = self.index_cache.take() {
+                c.destroy(d);
+            }
             if let Some(c) = self.resolve_cs.take() {
                 d.destroy_pipeline(c.pipeline, None);
                 d.destroy_shader_module(c.module, None);
