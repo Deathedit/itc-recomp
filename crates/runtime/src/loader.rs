@@ -68,6 +68,11 @@ fn start_timestamp_bundle(addr: u32) {
     if TIMESTAMP_BUNDLE.swap(addr, Ordering::AcqRel) != 0 {
         return;
     }
+    if frame_clock() {
+        tracing::warn!("[loader] ITC_FRAME_CLOCK: guest time advances 1/60 s per D3D Swap (test runs only)");
+        tick_frame_clock(0);
+        return;
+    }
     let update = move |start: std::time::Instant| {
         let e = start.elapsed();
         unsafe {
@@ -87,6 +92,37 @@ fn start_timestamp_bundle(addr: u32) {
             }
         })
         .expect("timestamp thread");
+}
+
+/// `ITC_FRAME_CLOCK=1` (tests): the guest's tick count and system time advance
+/// with the frames it swaps, so random seeds and timeouts don't depend on the
+/// host's speed and two runs can be compared image by image. `N` > 1 starts the
+/// clock N - 1 frames behind (runs whose frame counts differ by that much).
+pub fn frame_clock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ITC_FRAME_CLOCK").is_ok_and(|v| v != "0"))
+}
+
+/// The frame clock's system time: from 2026-01-01, one frame per 1/60 s.
+pub fn frame_clock_time(frame: u64) -> u64 {
+    134_116_992_000_000_000 + frame * 10_000_000 / 60
+}
+
+/// The guest swapped its `frame`th frame (frame clock only).
+pub fn tick_frame_clock(frame: u64) {
+    let addr = TIMESTAMP_BUNDLE.load(Ordering::Acquire);
+    if addr == 0 {
+        return;
+    }
+    static BEHIND: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let behind = *BEHIND.get_or_init(|| std::env::var("ITC_FRAME_CLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(1u64).clamp(1, 60) - 1);
+    let frame = frame + 60 - behind;
+    let ms = frame * 1000 / 60;
+    unsafe {
+        memory::st64(addr, ms * 10_000);
+        memory::st64(addr + 8, frame_clock_time(frame));
+        memory::st32(addr + 0x10, ms as u32);
+    }
 }
 
 /// The contents of a kernel variable the game imports.

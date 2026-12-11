@@ -17,7 +17,7 @@ pub mod window;
 use crate::kernel::thread;
 use crate::memory::{self, GPU_MMIO_BASE};
 use abi::PpcContext;
-use cp::{Cp, Frame, Host, reg};
+use cp::{Cp, Frame, Host, Presented, reg};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -42,7 +42,7 @@ pub static VULKAN_INIT: Mutex<()> = Mutex::new(());
 static SUMMARY: Mutex<String> = Mutex::new(String::new());
 
 /// The newest front buffer (the window takes it) and its sequence number.
-static LATEST: Mutex<Option<(u64, Frame)>> = Mutex::new(None);
+static LATEST: Mutex<Option<(u64, Presented)>> = Mutex::new(None);
 
 pub fn mmio_read(index: u32) -> u32 {
     unsafe { memory::ld32(GPU_MMIO_BASE + index * 4) }
@@ -53,20 +53,25 @@ pub fn mmio_write(index: u32, v: u32) {
 }
 
 /// Publishes a frame for the window.
-pub fn present(frame: Frame) {
+pub fn present(mut frame: Presented) {
     let n = FRAMES.fetch_add(1, Ordering::AcqRel) + 1;
     crate::overlay::on_present(n); // overlay hook: frame times
-    dump_frame(n, &frame);
+    if dump_wanted(n) {
+        let f = frame.into_frame();
+        dump_frame(n, &f);
+        frame = Presented::Ready(f);
+    }
     *LATEST.lock().unwrap() = Some((n, frame));
 }
+
+type DumpConfig = (std::path::PathBuf, u64, std::ops::RangeInclusive<u64>);
 
 /// `ITC_DUMP_FRAMES=dir[:every[:from-to]]`: writes every Nth presented frame
 /// (default 30; only frames from..=to if given) as `dir/frame_NNNNN.ppm`, for
 /// checking output without a desktop capture.
-fn dump_frame(n: u64, frame: &Frame) {
-    type Cfg = (std::path::PathBuf, u64, std::ops::RangeInclusive<u64>);
-    static CFG: std::sync::OnceLock<Option<Cfg>> = std::sync::OnceLock::new();
-    let cfg = CFG.get_or_init(|| {
+fn dump_config() -> Option<&'static DumpConfig> {
+    static CFG: std::sync::OnceLock<Option<DumpConfig>> = std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
         let mut v = std::env::var("ITC_DUMP_FRAMES").ok()?;
         let mut range = 0..=u64::MAX;
         if let Some((d, r)) = v.rsplit_once(':') {
@@ -81,11 +86,16 @@ fn dump_frame(n: u64, frame: &Frame) {
         };
         std::fs::create_dir_all(&dir).ok()?;
         Some((dir.into(), every.max(1), range))
-    });
-    let Some((dir, every, range)) = cfg else { return };
-    if n % every != 0 || !range.contains(&n) {
-        return;
-    }
+    })
+    .as_ref()
+}
+
+fn dump_wanted(n: u64) -> bool {
+    dump_config().is_some_and(|(_, every, range)| n % every == 0 && range.contains(&n))
+}
+
+fn dump_frame(n: u64, frame: &Frame) {
+    let Some((dir, ..)) = dump_config() else { return };
     // Overlay hook: the dump carries the overlay when something shows.
     let composited = crate::overlay::composite_for_dump(frame);
     let frame = composited.as_ref().unwrap_or(frame);
@@ -102,11 +112,61 @@ fn dump_frame(n: u64, frame: &Frame) {
 
 /// The newest frame if it's newer than `seen`.
 pub fn take_frame(seen: u64) -> Option<(u64, Frame)> {
-    let mut l = LATEST.lock().unwrap();
-    match l.as_ref() {
-        Some((n, _)) if *n > seen => l.take(),
-        _ => None,
+    let newest = {
+        let mut l = LATEST.lock().unwrap();
+        match l.as_ref() {
+            Some((n, _)) if *n > seen => l.take(),
+            _ => None,
+        }
+    };
+    // Waits for the GPU without holding the lock.
+    newest.map(|(n, p)| (n, p.into_frame()))
+}
+
+/// Ring dwords the command processor has executed and submitted since the start
+/// (the ring position is this modulo the ring size).
+static CONSUMED: AtomicU64 = AtomicU64::new(0);
+
+/// What the command processor thread is doing (for the log).
+static CP_STATE: AtomicU32 = AtomicU32::new(0);
+
+/// The consumed count once the CP, at `consumed` now, reaches ring position `pos`.
+fn consumed_at(consumed: u64, pos: u32, dwords: u32) -> u64 {
+    let now = (consumed % dwords as u64) as u32;
+    consumed + ((pos + dwords - now) % dwords) as u64
+}
+
+/// Waits until the command processor has read everything in the ring (the
+/// commands and what they read on the CPU: textures, indices, shaders) and
+/// submitted it; the GPU may still be drawing. False after `limit`.
+pub fn wait_consumed(limit: Duration) -> bool {
+    let dwords = RING_DWORDS.load(Ordering::Acquire);
+    if dwords == 0 {
+        return true;
     }
+    // At or past the write pointer as it is now: other threads' commands may
+    // follow, and the CP reads them in the same batch.
+    let target = consumed_at(CONSUMED.load(Ordering::Acquire), mmio_read(reg::CP_RB_WPTR) % dwords, dwords);
+    let start = Instant::now();
+    let mut spins = 0u32;
+    while CONSUMED.load(Ordering::Acquire) < target {
+        spins += 1;
+        if spins < 2000 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+            if start.elapsed() > limit {
+                tracing::warn!(
+                    "[gpu] not read in {limit:?}: waiting for {target:#x}, read {:#x}, write pointer now {:#x} of {dwords:#x}, CP {}",
+                    CONSUMED.load(Ordering::Acquire),
+                    mmio_read(reg::CP_RB_WPTR),
+                    ["idle", "serving requests", "executing", "submitting"][CP_STATE.load(Ordering::Relaxed) as usize],
+                );
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub fn frames() -> u64 {
@@ -136,7 +196,7 @@ impl Host for GuestHost<'_> {
     fn interrupt(&mut self, source: u32, cpu: u32) {
         dispatch_interrupt(self.ctx, source, cpu);
     }
-    fn swap(&mut self, frame: Frame) {
+    fn swap(&mut self, frame: Presented) {
         present(frame);
     }
     fn mmio_write(&mut self, index: u32, value: u32) {
@@ -161,6 +221,11 @@ fn command_processor(ctx: &mut PpcContext) {
     let mut last = Instant::now();
     let (mut last_frames, mut last_draws) = (0u64, 0u64);
     loop {
+        if let Some(b) = cp.backend.as_mut() {
+            CP_STATE.store(1, Ordering::Relaxed);
+            b.serve_requests();
+            CP_STATE.store(0, Ordering::Relaxed);
+        }
         let ring = RING.load(Ordering::Acquire);
         let dwords = RING_DWORDS.load(Ordering::Acquire);
         let write = if dwords != 0 { mmio_read(reg::CP_RB_WPTR) % dwords } else { 0 };
@@ -168,13 +233,18 @@ fn command_processor(ctx: &mut PpcContext) {
             std::thread::sleep(Duration::from_micros(100));
         } else {
             let mut host = GuestHost { ctx: &mut *ctx };
+            CP_STATE.store(2, Ordering::Relaxed);
+            let from = read;
             read = cp.execute_ring(&mut host, ring, dwords, read, write);
             cp.write_register(&mut host, reg::CP_RB_RPTR, read);
             // The write-back reaches memory once the GPU has done the work
             // read so far (D3D may then reuse what it referenced); then the
             // batch is submitted without waiting.
             cp.write_rptr_writeback(RPTR_WRITEBACK.load(Ordering::Acquire), read);
+            CP_STATE.store(3, Ordering::Relaxed);
             cp.kick();
+            CONSUMED.fetch_add(((read + dwords - from) % dwords) as u64, Ordering::Release);
+            CP_STATE.store(0, Ordering::Relaxed);
             DRAWS.store(cp.draws, Ordering::Relaxed);
             PACKETS.store(cp.packets, Ordering::Relaxed);
         }
@@ -285,8 +355,8 @@ pub fn test_pattern() -> Frame {
     struct Collect(Option<Frame>);
     impl Host for Collect {
         fn interrupt(&mut self, _: u32, _: u32) {}
-        fn swap(&mut self, frame: Frame) {
-            self.0 = Some(frame);
+        fn swap(&mut self, frame: Presented) {
+            self.0 = Some(frame.into_frame());
         }
     }
     let (w, h) = (1280u32, 720u32);
@@ -381,4 +451,20 @@ pub mod fx {
     pub type Build = BuildHasherDefault<FxHasher>;
     pub type HashMap<K, V> = std::collections::HashMap<K, V, Build>;
     pub type HashSet<K> = std::collections::HashSet<K, Build>;
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::consumed_at;
+
+    #[test]
+    fn consumed_target_is_at_or_past_the_write_pointer() {
+        // Nothing pending.
+        assert_eq!(consumed_at(0x13de1, 0x3de1, 0x4000), 0x13de1);
+        // Pending commands, without and with a wrap.
+        assert_eq!(consumed_at(0x13000, 0x3de1, 0x4000), 0x13de1);
+        assert_eq!(consumed_at(0x13f00, 0x0100, 0x4000), 0x14100);
+        // The CP read on into another thread's commands: past the target is done.
+        assert!(0x13e4c >= consumed_at(0x13000, 0x3de1, 0x4000));
+    }
 }

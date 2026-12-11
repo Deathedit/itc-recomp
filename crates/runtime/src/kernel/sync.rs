@@ -461,7 +461,8 @@ guest_import! { pub fn KeQueryPerformanceFrequency() -> u64 { TIMEBASE_FREQUENCY
 guest_import! {
     pub fn KeQuerySystemTime(ptr: u32) {
         if ptr != 0 {
-            unsafe { st64(ptr, crate::platform::system_time()) };
+            let t = if crate::loader::frame_clock() { crate::loader::frame_clock_time(crate::d3d::trace::frame()) } else { crate::platform::system_time() };
+            unsafe { st64(ptr, t) };
         }
     }
 }

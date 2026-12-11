@@ -16,10 +16,13 @@
 mod debug;
 mod device;
 mod edram;
+pub mod hazards;
+pub mod lazy;
+pub mod present;
 pub mod host_shaders;
 pub mod spirv;
 
-use super::cp::Backend;
+use super::cp::{Backend, Frame, FrontBuffer};
 use super::draw::{self, Topology};
 use super::regs::{self, BlendControl, ColorControl, ColorInfo, DepthControl, DepthInfo, ScModeCntl, SurfaceInfo};
 use super::resolve;
@@ -444,6 +447,10 @@ pub struct Renderer {
     /// Guest ranges whose shadow copy matches guest memory (resolved this
     /// frame).
     shadow_valid: Vec<(u32, u32)>,
+    /// Resolved ranges only the shadow holds (the D3D mirror).
+    lazy: lazy::LazyRanges,
+    present: present::PresentRing,
+    hazards: hazards::Hazards,
     frame: u64,
     stats: Stats,
     frame_stats: Stats,
@@ -968,6 +975,9 @@ impl Renderer {
                 resolved: Vec::new(),
                 resolve_gen: 0,
                 shadow_valid: Vec::new(),
+                lazy: Default::default(),
+                present: Default::default(),
+                hazards: Default::default(),
                 frame: 0,
                 stats: Stats::default(),
                 frame_stats: Stats::default(),
@@ -1042,6 +1052,9 @@ impl Renderer {
             self.ring.tail = b.ring_end;
         }
         self.pending.retain(|p| p.2 > done);
+        if hazards::on() {
+            self.hazard_check(done);
+        }
         if let Some(t) = self.overlay_timer.as_mut() {
             t.collect(&self.gpu.device, done); // overlay hook
         }
@@ -1628,6 +1641,7 @@ impl Renderer {
     /// Waits for resolves still on the GPU (or still to be converted on the
     /// CPU) that write [a, b): the CPU is about to read that memory.
     fn wait_resolves(&mut self, a: u32, b: u32) -> Result<()> {
+        self.materialize(a, b)?;
         let value = self.pending.iter().filter(|&&(s, e, _)| s < b && a < e).map(|p| p.2).max();
         if value.is_none() && !self.readback_overlaps(a, b) {
             return Ok(());
@@ -1694,6 +1708,11 @@ impl Renderer {
         };
         let ranges = layout.ranges();
         let frame = self.frame;
+        if hazards::on() {
+            for &(a, b) in &ranges {
+                self.hazard_range(a, b - a, hazards::Kind::Texture);
+            }
+        }
         let overlaps = |s: u32, e: u32| ranges.iter().any(|&(a, b)| s < b && a < e);
         let watching = watch::enabled();
         let needs_check = match self.textures.get_mut(&key) {
@@ -1715,8 +1734,8 @@ impl Renderer {
             }
         };
         if needs_check {
-            let covered = ranges.iter().all(|&(a, b)| self.shadow_valid.iter().any(|&(s, e)| s <= a && b <= e));
-            let any_resolved = self.resolved.iter().any(|&(s, e, _)| overlaps(s, e));
+            let covered = ranges.iter().all(|&(a, b)| self.shadow_valid.iter().any(|&(s, e)| s <= a && b <= e) || self.lazy_covers(a, b));
+            let any_resolved = self.resolved.iter().any(|&(s, e, _)| overlaps(s, e)) || ranges.iter().any(|&(a, b)| self.lazy_overlaps(a, b));
             // Pages closed before the bytes are read: a write from now on is seen.
             let watch_texture = |r: &mut Renderer| -> u32 {
                 let hashed = r.textures.get(&key).is_some_and(|t| t.hash_until > frame);
@@ -1951,6 +1970,33 @@ impl Renderer {
         bytes * layout.slices as u64 <= UNTILE_SCRATCH
     }
 
+    /// One dispatch of the bound untile pipeline (ring space ensured).
+    fn dispatch_untile(&mut self, params: &UntileParams) -> Result<()> {
+        let (shadow, scratch, set_layout, playout) = {
+            let c = self.resolve_cs.as_ref().unwrap();
+            (c.shadow, c.scratch, c.untile_set_layout, c.untile_layout)
+        };
+        let bytes = unsafe { std::slice::from_raw_parts(params as *const _ as *const u8, std::mem::size_of::<UntileParams>()) };
+        let off = self.ring.alloc(bytes.len() as u64, self.ubo_align).unwrap();
+        self.ring.write(off, bytes);
+        let set = self.alloc_set(set_layout)?;
+        let src = [vk::DescriptorBufferInfo { buffer: shadow, offset: 0, range: vk::WHOLE_SIZE }];
+        let dst = [vk::DescriptorBufferInfo { buffer: scratch, offset: 0, range: vk::WHOLE_SIZE }];
+        let ubo = [vk::DescriptorBufferInfo { buffer: self.ring.buffer, offset: off, range: bytes.len() as u64 }];
+        let writes = [
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&src),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&dst),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&ubo),
+        ];
+        unsafe {
+            let d = &self.gpu.device;
+            d.update_descriptor_sets(&writes, &[]);
+            d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, playout, 0, &[set], &[]);
+            d.cmd_dispatch(self.cmd, params.width.div_ceil(8), params.height.div_ceil(8), 1);
+        }
+        Ok(())
+    }
+
     /// Untiles every subresource from the shadow into the scratch rows on
     /// the GPU, then copies them into the image.
     fn untile_on_gpu(&mut self, key: TexKey, t: &TextureFetch, layout: &texture::Layout) -> Result<()> {
@@ -1961,9 +2007,9 @@ impl Renderer {
         // Earlier resolves into the shadow, and earlier copies out of the scratch.
         self.barrier();
         let i = layout.info;
-        let (shadow, scratch, set_layout, pipeline, playout) = {
+        let (scratch, pipeline) = {
             let c = self.resolve_cs.as_ref().unwrap();
-            (c.shadow, c.scratch, c.untile_set_layout, c.untile_pipeline, c.untile_layout)
+            (c.scratch, c.untile_pipeline)
         };
         let image = self.textures[&key].image;
         let mut offset = 0u64;
@@ -1989,24 +2035,7 @@ impl Renderer {
                         _ => 0,
                     },
                 };
-                let bytes = unsafe { std::slice::from_raw_parts(&params as *const _ as *const u8, std::mem::size_of::<UntileParams>()) };
-                let off = self.ring.alloc(bytes.len() as u64, self.ubo_align).unwrap();
-                self.ring.write(off, bytes);
-                let set = self.alloc_set(set_layout)?;
-                let src = [vk::DescriptorBufferInfo { buffer: shadow, offset: 0, range: vk::WHOLE_SIZE }];
-                let dst = [vk::DescriptorBufferInfo { buffer: scratch, offset: 0, range: vk::WHOLE_SIZE }];
-                let ubo = [vk::DescriptorBufferInfo { buffer: self.ring.buffer, offset: off, range: bytes.len() as u64 }];
-                let writes = [
-                    vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&src),
-                    vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&dst),
-                    vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&ubo),
-                ];
-                unsafe {
-                    let d = &self.gpu.device;
-                    d.update_descriptor_sets(&writes, &[]);
-                    d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, playout, 0, &[set], &[]);
-                    d.cmd_dispatch(self.cmd, level.width_blocks.div_ceil(8), level.height_blocks.div_ceil(8), 1);
-                }
+                self.dispatch_untile(&params)?;
                 regions.push(
                     vk::BufferImageCopy::default()
                         .buffer_offset(offset)
@@ -2229,6 +2258,11 @@ impl Renderer {
         }
 
         self.begin()?;
+        if hazards::on()
+            && let draw::IndexSource::Dma { base, count, .. } = packet.indices
+        {
+            self.hazard_range(base, count * if packet.initiator.index_32bit { 4 } else { 2 }, hazards::Kind::Index);
+        }
 
         // Vertex data (mirror path) and textures.
         let mut tex_bindings = Vec::new();
@@ -2240,6 +2274,9 @@ impl Renderer {
                 for &v in &vs_c.info.vertex_fetch_constants {
                     let (a, _, s) = regs::vertex_fetch(regs, v as u32);
                     self.mirror_range(a, s);
+                    if hazards::on() {
+                        self.hazard_range(a, s, hazards::Kind::Vertex);
+                    }
                 }
                 let uses: Vec<xenos::TextureUse> = vs_c.info.textures.iter().chain(ps_c.info.textures.iter()).copied().collect();
                 for u in uses {
@@ -2560,7 +2597,11 @@ impl Renderer {
                 resolve::dest_span(r.dest_base & 0x1FFF_FFFF, r.dest_pitch, height, !r.dest.linear, 1 << log_bpp, (x0 as u32, y0 as u32, w, h));
             let end = end.min(device::PHYSICAL_SIZE as u32);
             let shadow = self.resolve_cs.as_ref().unwrap().shadow;
-            let known = self.shadow_valid.iter().any(|&(s, e)| s <= start && end <= e);
+            let known = self.shadow_valid.iter().any(|&(s, e)| s <= start && end <= e) || self.lazy_covers(start, end);
+            if !known {
+                // Guest memory is read below: bring it up to date.
+                self.materialize(start, end)?;
+            }
             let regions: Vec<vk::BufferCopy> = keep
                 .iter()
                 .filter(|_| !known)
@@ -2609,35 +2650,16 @@ impl Renderer {
             }
             self.dirty = true;
             self.barrier();
-            unsafe {
-                self.gpu.device.cmd_copy_buffer(
-                    self.cmd,
-                    shadow,
-                    self.physical,
-                    &[vk::BufferCopy { src_offset: start as u64, dst_offset: start as u64, size: (end - start) as u64 }],
-                )
-            };
-            let mb = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
-            unsafe {
-                self.gpu.device.cmd_pipeline_barrier(
-                    self.cmd,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::DependencyFlags::empty(),
-                    &mb,
-                    &[],
-                    &[],
-                )
-            };
+            watch::mark_written(start, end);
+            if !self.keep_lazy(start, end) {
+                self.copy_to_guest(shadow, &[vk::BufferCopy { src_offset: start as u64, dst_offset: start as u64, size: (end - start) as u64 }]);
+                self.pending.push((start, end, self.submitted + 1));
+            }
             if !known {
                 self.shadow_valid.push((start, end));
             }
-            self.pending.push((start, end, self.submitted + 1));
             self.resolve_gen += 1;
             self.resolved.push((start, end, self.resolve_gen));
-            watch::mark_written(start, end);
         } else if copy && !depth && samples > 1 {
             // vkCmdCopyImageToBuffer can't read a multisampled image (the
             // compute path takes every format the readback would, except
@@ -2798,6 +2820,27 @@ impl Backend for Renderer {
         }
     }
 
+    fn make_visible(&mut self, start: u32, end: u32) {
+        if let Err(e) = self.materialize(start, end) {
+            self.log_once(format!("writing resolved memory failed: {e:#}"));
+        }
+    }
+
+    fn present(&mut self, f: &FrontBuffer) -> Option<present::GpuFrame> {
+        self.present_from_shadow(f).unwrap_or_else(|e| {
+            self.log_once(format!("presenting on the GPU failed: {e:#}"));
+            None
+        })
+    }
+
+    fn serve_requests(&mut self) {
+        if lazy::requested()
+            && let Err(e) = self.serve_lazy_requests()
+        {
+            self.log_once(format!("writing resolved memory failed: {e:#}"));
+        }
+    }
+
     fn write_memory(&mut self, physical: u32, bytes: &[u8]) -> bool {
         if !self.imported {
             return false;
@@ -2812,6 +2855,9 @@ impl Backend for Renderer {
     }
 
     fn end_frame(&mut self, frame: u64) {
+        if hazards::on() {
+            self.hazard_frame(frame - 1);
+        }
         self.frame = frame;
         let s = std::mem::take(&mut self.frame_stats);
         // Overlay hook: the stats panel's draw counters, VRAM, Vulkan version.

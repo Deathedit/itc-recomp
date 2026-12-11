@@ -92,6 +92,33 @@ pub struct Frame {
     pub argb: Vec<u32>,
 }
 
+/// Where a swap's front buffer is (32 bpp) in guest physical memory.
+#[derive(Clone, Copy, Debug)]
+pub struct FrontBuffer {
+    pub base: u32,
+    pub width: u32,
+    pub height: u32,
+    /// In texels.
+    pub pitch: u32,
+    pub tiled: bool,
+    pub endian: u32,
+}
+
+/// A presented frame: read already, or still being written by the GPU.
+pub enum Presented {
+    Ready(Frame),
+    Gpu(super::vk::present::GpuFrame),
+}
+
+impl Presented {
+    pub fn into_frame(self) -> Frame {
+        match self {
+            Presented::Ready(f) => f,
+            Presented::Gpu(g) => g.read(),
+        }
+    }
+}
+
 /// Where draws and resolves go (the renderer). All calls come from the
 /// command processor's thread, in command order.
 pub trait Backend {
@@ -113,6 +140,16 @@ pub trait Backend {
     fn write_memory(&mut self, _physical: u32, _bytes: &[u8]) -> bool {
         false
     }
+    /// Submits a front buffer's copy without waiting for the GPU. None: the
+    /// caller reads it from guest memory.
+    fn present(&mut self, _front: &FrontBuffer) -> Option<super::vk::present::GpuFrame> {
+        None
+    }
+    /// Brings guest memory over [start, end) (physical) up to date with GPU
+    /// work the backend kept to itself; readable after the next `flush`.
+    fn make_visible(&mut self, _start: u32, _end: u32) {}
+    /// Serves guest threads waiting for such memory (called often).
+    fn serve_requests(&mut self) {}
     /// Called at each XE_SWAP after `flush` (per-frame summaries).
     fn end_frame(&mut self, _frame: u64) {}
     /// Totals for the logs.
@@ -126,7 +163,7 @@ pub trait Host {
     /// The graphics interrupt (source 1 for command buffers) on `cpu`.
     fn interrupt(&mut self, source: u32, cpu: u32);
     /// An XE_SWAP: the front buffer, untiled.
-    fn swap(&mut self, frame: Frame);
+    fn swap(&mut self, frame: Presented);
     /// Registers are mirrored to the CPU's MMIO view.
     fn mmio_write(&mut self, _index: u32, _value: u32) {}
     /// Vblanks so far (the frame counter EVENT_WRITE_SHD can write).
@@ -440,6 +477,9 @@ impl Cp {
                             if info & 0x10 != 0 { "memory" } else { "register" },
                             info & 7
                         );
+                    }
+                    if let Some(b) = self.backend.as_mut() {
+                        b.serve_requests();
                     }
                     if self.wait_limit.is_some_and(|l| waited > l) {
                         break;
@@ -784,14 +824,6 @@ impl Cp {
     fn swap(&mut self, host: &mut dyn Host, front: u32, width: u32, height: u32) {
         self.frames += 1;
         let t0 = Instant::now();
-        if let Some(b) = self.backend.as_mut() {
-            b.flush();
-            let t1 = Instant::now();
-            b.end_frame(self.frames);
-            if slow_packet_ms().is_some_and(|ms| t0.elapsed().as_secs_f64() * 1000.0 >= ms) {
-                tracing::info!("[gpu] slow swap: flush {:.2} ms, end_frame {:.2} ms", (t1 - t0).as_secs_f64() * 1000.0, t1.elapsed().as_secs_f64() * 1000.0);
-            }
-        }
         let f = &self.regs[reg::TEXTURE_FETCH0 as usize..reg::TEXTURE_FETCH0 as usize + 6];
         let base = (f[1] >> 12) << 12;
         let base = if base != 0 { base } else { front };
@@ -803,10 +835,27 @@ impl Cp {
         let (w, h) = if f[2] != 0 { (fw, fh) } else { (width, height) };
         let (w, h) = (w.clamp(1, 4096), h.clamp(1, 4096));
         let pitch = if pitch != 0 { pitch } else { (w + 31) & !31 };
+        let mut shown = None;
+        if let Some(b) = self.backend.as_mut() {
+            let p = physical(base);
+            shown = b.present(&FrontBuffer { base: p, width: w, height: h, pitch, tiled, endian }).map(Presented::Gpu);
+            if shown.is_none() {
+                b.make_visible(p, p + pitch * ((h + 31) & !31) * 4);
+                b.flush();
+            }
+            let t1 = Instant::now();
+            b.end_frame(self.frames);
+            if slow_packet_ms().is_some_and(|ms| t0.elapsed().as_secs_f64() * 1000.0 >= ms) {
+                tracing::info!("[gpu] slow swap: flush {:.2} ms, end_frame {:.2} ms", (t1 - t0).as_secs_f64() * 1000.0, t1.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
         if format != 6 && self.frames <= 3 {
             tracing::warn!("[gpu] front buffer format {format} (expected k_8_8_8_8): shown as 32 bpp");
         }
-        let argb = tiling::untile_32bpp(physical_to_guest(physical(base)), w, h, pitch, tiled, endian);
+        let shown = shown.unwrap_or_else(|| {
+            let argb = tiling::untile_32bpp(physical_to_guest(physical(base)), w, h, pitch, tiled, endian);
+            Presented::Ready(Frame { width: w, height: h, argb })
+        });
         let now = Instant::now();
         if let Some(s) = self.seg_start.replace(now) {
             self.busy += now - s;
@@ -814,7 +863,7 @@ impl Cp {
         let busy = self.busy.saturating_sub(self.waited);
         self.last_busy_ms = busy.as_secs_f64() * 1000.0;
         tracing::debug!(
-            "[gpu] frame {}: {w}x{h} at {base:08X}, draws skipped: {}, predicated packets skipped: {}; cp ms: busy {:.1} wait_reg_mem {:.1}",
+            "[gpu] frame {}: {w}x{h} at {base:08X}, draws: {}, packets for other tiles: {}; cp ms: busy {:.1} wait_reg_mem {:.1}",
             self.frames,
             self.draws_this_frame,
             self.predicated_skips,
@@ -826,7 +875,7 @@ impl Cp {
         self.draws_this_frame = 0;
         self.predicated_skips = 0;
         let t2 = Instant::now();
-        host.swap(Frame { width: w, height: h, argb });
+        host.swap(shown);
         if slow_packet_ms().is_some_and(|ms| t2.elapsed().as_secs_f64() * 1000.0 >= ms) {
             tracing::info!("[gpu] slow swap: present {:.2} ms", t2.elapsed().as_secs_f64() * 1000.0);
         }

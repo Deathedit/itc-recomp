@@ -57,7 +57,7 @@ itc GAME [--headless] [--seconds N] [--trace-imports] [--break-import NAME]...
 - VdSwap writes the front buffer's texture fetch constant (type 0 at 0x4800) then
   `XE_SWAP 'SWAP' front width height`, padded to 64 dwords. XE_SWAP untiles the front buffer
   (k_8_8_8_8, 8-in-32) to ARGB and gives it to the window. Per frame, `itc.log` gets
-  "frame N: WxH at ADDR, draws skipped: K".
+  "frame N: WxH at ADDR, draws: K".
 - The window uploads each frame to an image of its size and blits it, letterboxed.
 
 ## Status (2026-12-01)
