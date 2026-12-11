@@ -2,6 +2,7 @@
 //! Xbox 360 kernel, XAM and GPU for the guest code (`guest::FUNCTIONS`).
 
 pub mod apu;
+pub mod d3d;
 pub mod debug;
 pub mod game;
 pub mod gpu;
