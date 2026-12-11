@@ -31,7 +31,7 @@ pub fn startup(game: &Path, user: &Path, _headless: bool) {
     input::init();
     apu::init();
     overlay::init(user);
-    game::framerate::init(overlay::frame_limit_setting());
+    game::framerate::init(overlay::frame_limit_setting(), overlay::menu_limit_setting());
 }
 
 pub enum Outcome {

@@ -70,24 +70,24 @@ fn panel_navigation_changes_settings() {
     assert!(is_open());
     assert!(o.build(1920, 1080));
     o.focus = [0, 0];
-    // Down to "Show stats" (row 5), right twice: Off -> Compact -> Full.
-    for _ in 0..5 {
+    // Down to "Show stats" (row 6), right twice: Off -> Compact -> Full.
+    for _ in 0..6 {
         o.move_focus(1);
     }
-    assert_eq!(o.focus[0], 5);
+    assert_eq!(o.focus[0], 6);
     o.change(1);
     assert_eq!(o.settings.show_stats, StatsMode::Compact);
     o.change(1);
     assert_eq!(o.settings.show_stats, StatsMode::Full);
     o.change(1);
     assert_eq!(o.settings.show_stats, StatsMode::Full);
-    // Master volume (row 7): left lowers by 5.
+    // Master volume (row 8): left lowers by 5.
     o.move_focus(2);
     o.change(-1);
     assert_eq!(o.settings.master_volume, 95);
     // A click on the "Compact" segment of Show stats.
     assert!(o.build(1920, 1080));
-    let (r, _) = *o.hits.iter().find(|(_, h)| *h == Hit::Seg(5, 1)).expect("Show stats segment drawn");
+    let (r, _) = *o.hits.iter().find(|(_, h)| *h == Hit::Seg(6, 1)).expect("Show stats segment drawn");
     o.click(r.x + 2.0, r.y + 2.0);
     assert_eq!(o.settings.show_stats, StatsMode::Compact);
     // Frame limit (row 2): all four rates, and no further.
@@ -98,6 +98,15 @@ fn panel_navigation_changes_settings() {
     }
     o.change(-1);
     assert_eq!(o.settings.frame_limit, FrameLimit::F120);
+    // Menu limit (row 3): 30 (default), 60.
+    o.focus = [3, 0];
+    assert_eq!(o.settings.menu_limit, super::settings::MenuLimit::F30);
+    o.change(1);
+    assert_eq!(o.settings.menu_limit, super::settings::MenuLimit::F60);
+    o.change(1);
+    assert_eq!(o.settings.menu_limit, super::settings::MenuLimit::F60);
+    o.change(-1);
+    assert_eq!(o.settings.menu_limit, super::settings::MenuLimit::F30);
     // Tabs, then close: the pad keeps nothing held from before.
     o.switch_tab(1);
     assert_eq!(o.tab, Tab::Achievements);

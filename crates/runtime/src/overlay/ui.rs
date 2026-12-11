@@ -80,10 +80,11 @@ pub struct RowDef {
     pub soon: bool,
 }
 
-pub const ROWS: [RowDef; 12] = [
+pub const ROWS: [RowDef; 13] = [
     RowDef { section: "DISPLAY", label: "Resolution scale", kind: Kind::Slider, soon: true },
     RowDef { section: "DISPLAY", label: "VSync", kind: Kind::Toggle, soon: false },
     RowDef { section: "DISPLAY", label: "Frame limit", kind: Kind::Seg(&["30", "60", "120", "240"]), soon: false },
+    RowDef { section: "DISPLAY", label: "Menu limit", kind: Kind::Seg(&["30", "60"]), soon: false },
     RowDef { section: "DISPLAY", label: "MSAA", kind: Kind::Seg(&["Off (1x)", "Game (2X/4X)"]), soon: false },
     RowDef { section: "OVERLAY", label: "UI scale", kind: Kind::Seg(&["Auto", "75%", "100%", "125%", "150%"]), soon: false },
     RowDef { section: "OVERLAY", label: "Show stats", kind: Kind::Seg(&["Off", "Compact", "Full"]), soon: false },
@@ -100,10 +101,11 @@ pub fn seg_index(s: &Settings, row: usize) -> usize {
     use super::settings::*;
     match row {
         2 => [FrameLimit::F30, FrameLimit::F60, FrameLimit::F120, FrameLimit::F240].iter().position(|v| *v == s.frame_limit).unwrap_or(0),
-        3 => [Msaa::Off, Msaa::Game].iter().position(|v| *v == s.msaa).unwrap_or(1),
-        4 => [UiScale::Auto, UiScale::P75, UiScale::P100, UiScale::P125, UiScale::P150].iter().position(|v| *v == s.ui_scale).unwrap_or(0),
-        5 => [StatsMode::Off, StatsMode::Compact, StatsMode::Full].iter().position(|v| *v == s.show_stats).unwrap_or(0),
-        6 => [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight].iter().position(|v| *v == s.stats_corner).unwrap_or(0),
+        3 => [MenuLimit::F30, MenuLimit::F60].iter().position(|v| *v == s.menu_limit).unwrap_or(0),
+        4 => [Msaa::Off, Msaa::Game].iter().position(|v| *v == s.msaa).unwrap_or(1),
+        5 => [UiScale::Auto, UiScale::P75, UiScale::P100, UiScale::P125, UiScale::P150].iter().position(|v| *v == s.ui_scale).unwrap_or(0),
+        6 => [StatsMode::Off, StatsMode::Compact, StatsMode::Full].iter().position(|v| *v == s.show_stats).unwrap_or(0),
+        7 => [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight].iter().position(|v| *v == s.stats_corner).unwrap_or(0),
         _ => 0,
     }
 }
@@ -120,10 +122,11 @@ pub fn set_seg(s: &mut Settings, row: usize, i: usize) {
     use super::settings::*;
     match row {
         2 => s.frame_limit = [FrameLimit::F30, FrameLimit::F60, FrameLimit::F120, FrameLimit::F240][i.min(3)],
-        3 => s.msaa = [Msaa::Off, Msaa::Game][i.min(1)],
-        4 => s.ui_scale = [UiScale::Auto, UiScale::P75, UiScale::P100, UiScale::P125, UiScale::P150][i.min(4)],
-        5 => s.show_stats = [StatsMode::Off, StatsMode::Compact, StatsMode::Full][i.min(2)],
-        6 => s.stats_corner = [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight][i.min(3)],
+        3 => s.menu_limit = [MenuLimit::F30, MenuLimit::F60][i.min(1)],
+        4 => s.msaa = [Msaa::Off, Msaa::Game][i.min(1)],
+        5 => s.ui_scale = [UiScale::Auto, UiScale::P75, UiScale::P100, UiScale::P125, UiScale::P150][i.min(4)],
+        6 => s.show_stats = [StatsMode::Off, StatsMode::Compact, StatsMode::Full][i.min(2)],
+        7 => s.stats_corner = [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight][i.min(3)],
         _ => {}
     }
 }
@@ -132,8 +135,8 @@ pub fn set_seg(s: &mut Settings, row: usize, i: usize) {
 pub fn slider(s: &Settings, row: usize) -> (f32, u32, u32, u32, u32) {
     match row {
         0 => ((s.resolution_scale as f32 - 50.0) / 150.0, s.resolution_scale, 50, 200, 10),
-        7 => (s.master_volume as f32 / 100.0, s.master_volume, 0, 100, 5),
-        8 => (s.music_volume as f32 / 100.0, s.music_volume, 0, 100, 5),
+        8 => (s.master_volume as f32 / 100.0, s.master_volume, 0, 100, 5),
+        9 => (s.music_volume as f32 / 100.0, s.music_volume, 0, 100, 5),
         _ => (s.effects_volume as f32 / 100.0, s.effects_volume, 0, 100, 5),
     }
 }
@@ -141,9 +144,9 @@ pub fn slider(s: &Settings, row: usize) -> (f32, u32, u32, u32, u32) {
 pub fn set_slider(s: &mut Settings, row: usize, v: u32) {
     match row {
         0 => s.resolution_scale = v.clamp(50, 200),
-        7 => s.master_volume = v.min(100),
-        8 => s.music_volume = v.min(100),
-        9 => s.effects_volume = v.min(100),
+        8 => s.master_volume = v.min(100),
+        9 => s.music_volume = v.min(100),
+        10 => s.effects_volume = v.min(100),
         _ => {}
     }
 }

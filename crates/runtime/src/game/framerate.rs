@@ -43,32 +43,58 @@ pub const RATES: [u32; 4] = [30, 60, 120, 240];
 static RATE: AtomicU32 = AtomicU32::new(BASE);
 /// Game frames seen by the frame tick (only counted while a debug tool needs it).
 static GAME_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// The scripts' clock above 30, in 1/rate s: one per game frame, but
+/// The scripts' clock, in 1/240 s: a game frame at the rate it ran at, but
 /// during a movie (scene 3, which plays at its own 30 frames/s on wall time)
 /// the vblanks that went by. See `script_frame`.
 static SCRIPT_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The game has run above 30 at some point (then scripts use SCRIPT_CLOCK).
+static EVER_ABOVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const CLOCK_HZ: u64 = 240;
 static SCRIPT_VBLANK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// The scene the game is in (826032DC): 3 = a movie.
+/// The scene the game is in (826032DC): 1 = a race, 2 = the Quest Mode hub,
+/// 3 = a movie, 4 = the title and main menu.
 const SCENE: u32 = 0x8260_32DC;
+const SCENE_RACE: u32 = 1;
+/// The rate the player chose (Frame limit); races run at it.
+static CHOSEN: AtomicU32 = AtomicU32::new(BASE);
+/// Every scene but a race runs at most at this rate (Menu limit); 0: no cap.
+static MENU_CAP: AtomicU32 = AtomicU32::new(0);
+static LAST_SCENE: AtomicU32 = AtomicU32::new(u32::MAX);
+/// The pad object's constructor site (r31 = the object): its button repeat
+/// delay (+0x114, 20 frames at 30) and period (+0x118, 4) are set once there,
+/// so a rate change rewrites them in every pad seen.
+const PAD_CTOR_SITE: u32 = 0x8259_20E8;
+/// The pad class's vtable and its subclass's (the game's 9 pads, at startup).
+const PAD_VTABLES: [u32; 2] = [0x8206_CC00, 0x8206_C0C4];
+static PADS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
 /// The frame `--autopress` and `--record`/`--replay` see, counted at 30
-/// frames/s whatever the rate so one script fits every rate: at 30 the
-/// presented frames; above, game frames x 30 / rate, with movies counted in
-/// wall time (they run at 30 frames/s at any rate).
+/// frames/s whatever the rate so one script fits every rate: while the game
+/// has only run at 30, the presented frames; once it has run faster (another
+/// Frame limit, or menus and races at different rates), game time in 1/30 s,
+/// with movies counted in wall time (they run at 30 frames/s at any rate).
 pub fn script_frame() -> u64 {
-    let r = rate();
-    if r == BASE {
+    if !EVER_ABOVE.load(Ordering::Relaxed) {
         return crate::gpu::frames();
     }
-    SCRIPT_CLOCK.load(Ordering::Relaxed) * BASE as u64 / r as u64
+    SCRIPT_CLOCK.load(Ordering::Relaxed) * BASE as u64 / CLOCK_HZ
 }
 
 fn tick_script_clock() {
     let vb = crate::gpu::VBLANKS.load(Ordering::Relaxed);
     let last = SCRIPT_VBLANK.swap(vb, Ordering::Relaxed);
     let movie = unsafe { crate::memory::ld32(SCENE) } == 3;
-    let step = if movie && last != 0 { vb.saturating_sub(last).clamp(1, 8) } else { 1 };
+    let step = if movie && last != 0 {
+        vb.saturating_sub(last).clamp(1, 8) * CLOCK_HZ / vblank_hz()
+    } else {
+        CLOCK_HZ / rate() as u64
+    };
     SCRIPT_CLOCK.fetch_add(step, Ordering::Relaxed);
+    // The chosen rate too: menus capped at 30 still use this clock, so it
+    // doesn't jump when the first race starts.
+    if rate() != BASE || CHOSEN.load(Ordering::Relaxed) != BASE {
+        EVER_ABOVE.store(true, Ordering::Relaxed);
+    }
 }
 static SITES: OnceLock<HashMap<u32, Site>> = OnceLock::new();
 /// The data sites with their original contents, for rewriting at another rate.
@@ -196,8 +222,31 @@ struct Site {
     reg: Option<u8>,
 }
 
+/// The rate the game runs at now (the chosen one, or the menu cap).
 pub fn rate() -> u32 {
     RATE.load(Ordering::Relaxed)
+}
+
+/// The rate for `scene`: the chosen one in a race, else at most the menu cap.
+fn target(scene: u32) -> u32 {
+    let chosen = CHOSEN.load(Ordering::Relaxed);
+    let cap = MENU_CAP.load(Ordering::Relaxed);
+    if cap == 0 || scene == SCENE_RACE { chosen } else { chosen.min(cap) }
+}
+
+/// The Menu limit: every scene but a race runs at most at `cap` frames/s
+/// (0: no cap). Takes effect at the next frame tick.
+pub fn set_menu_cap(cap: u32) {
+    MENU_CAP.store(if RATES.contains(&cap) { cap } else { 0 }, Ordering::Relaxed);
+}
+
+/// `ITC_MENU_RATE` (30, 60, 120, 240, or off) over the saved Menu limit.
+pub fn menu_cap_from_env(setting: u32) -> u32 {
+    match std::env::var("ITC_MENU_RATE").ok().as_deref().map(str::trim) {
+        Some("off" | "0") => 0,
+        Some(v) => parse_rate(v).unwrap_or(setting),
+        None => setting,
+    }
 }
 
 pub fn k() -> f64 {
@@ -216,7 +265,8 @@ pub fn parse_rate(s: &str) -> Option<u32> {
 }
 
 /// At startup, after the image is loaded and before the entry runs.
-pub fn init(setting: u32) {
+pub fn init(setting: u32, menu_cap: u32) {
+    set_menu_cap(menu_cap_from_env(menu_cap));
     let env = std::env::var("ITC_FRAMERATE").ok();
     let rate = match env.as_deref().map(|v| (v, parse_rate(v))) {
         Some((_, Some(r))) => r,
@@ -227,6 +277,7 @@ pub fn init(setting: u32) {
         None => setting,
     };
     RATE.store(rate, Ordering::Relaxed);
+    CHOSEN.store(rate, Ordering::Relaxed);
     let probing = probe::init() | super::watch_write::init() | super::frame_scan::init();
     let table: Table = match toml::from_str(TABLE) {
         Ok(t) => t,
@@ -327,6 +378,23 @@ pub fn set_rate(rate: u32) -> bool {
     true
 }
 
+/// Pads seen by the constructor, given the repeat timing for `k`.
+fn rescale_pads(k: f64) -> usize {
+    let pads = PADS.lock().unwrap();
+    let mut n = 0;
+    for &p in pads.iter() {
+        // Still a pad (not freed and reused)?
+        if crate::memory::readable(p) && PAD_VTABLES.contains(&unsafe { crate::memory::ld32(p) }) {
+            unsafe {
+                crate::memory::st32(p + 0x114, Rule::Mul.apply_i(20, k) as u32);
+                crate::memory::st32(p + 0x118, Rule::Mul.apply_i(4, k) as u32);
+            }
+            n += 1;
+        }
+    }
+    n
+}
+
 /// `ITC_FRAMERATE_SWITCH=rate@frame,...` (tests): `set_rate(rate)` once
 /// `frame` frames have been presented, as the overlay would.
 fn scheduled_switches() {
@@ -354,8 +422,16 @@ fn scheduled_switches() {
 /// Main thread, at the frame tick: a pending rate takes effect.
 fn apply_pending() {
     scheduled_switches();
-    let rate = PENDING.swap(0, Ordering::AcqRel);
-    if rate == 0 || rate == self::rate() {
+    let chosen = PENDING.swap(0, Ordering::AcqRel);
+    if chosen != 0 {
+        CHOSEN.store(chosen, Ordering::Relaxed);
+    }
+    let scene = unsafe { crate::memory::ld32(SCENE) };
+    if LAST_SCENE.swap(scene, Ordering::Relaxed) != scene {
+        tracing::info!("[framerate] scene {scene} at game frame {}", GAME_FRAMES.load(Ordering::Relaxed));
+    }
+    let rate = target(scene);
+    if rate == self::rate() {
         return;
     }
     let old = self::rate();
@@ -368,7 +444,8 @@ fn apply_pending() {
         // immediate (0x80000000) at every rate, so it stays.
         unsafe { crate::memory::st32(gfx + 0x130, Rule::Interval.apply_i(2, k()) as u32) };
     }
-    tracing::info!("[framerate] {old} -> {rate} frames/s (k = {})", k());
+    let pads = rescale_pads(k());
+    tracing::info!("[framerate] {old} -> {rate} frames/s (k = {}; {pads} pads)", k());
 }
 
 /// Writes every data site for `rate` from its original value; how many.
@@ -478,6 +555,13 @@ unsafe extern "C-unwind" fn insn_hook(ctx: &mut PpcContext, addr: u32) {
     }
     if site.rule == Rule::Interval {
         GFX.store(ctx.r[27] as u32, Ordering::Release);
+    }
+    if addr == PAD_CTOR_SITE {
+        let p = ctx.r[31] as u32;
+        let mut pads = PADS.lock().unwrap();
+        if !pads.contains(&p) {
+            pads.push(p);
+        }
     }
     let rate = rate();
     if rate == BASE || rate < site.min_rate {

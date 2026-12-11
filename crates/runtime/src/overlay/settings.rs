@@ -2,9 +2,9 @@
 //!
 //! Wired: VSync (the window's present mode), MSAA (the renderer, live), UI
 //! scale, show stats, stats corner, master / music / effects volume (the
-//! audio mixer's master gain and XAudio's two voice categories). Frame limit
-//! is fixed at 30 (the game's step is per frame). Shown as "SOON" and only
-//! stored: resolution scale, controller mapping, keyboard bindings.
+//! audio mixer's master gain and XAudio's two voice categories), Frame limit
+//! and Menu limit (game::framerate, live). Shown as "SOON" and only stored:
+//! resolution scale, controller mapping, keyboard bindings.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -72,6 +72,30 @@ impl FrameLimit {
     }
 }
 
+/// The Menu limit: every scene but a race (title, menus, the Quest Mode
+/// hub, the shops, movies) runs at most at this rate, since menu input and
+/// timers aren't all rescaled for higher rates; races run at the Frame
+/// limit. `ITC_MENU_RATE` overrides it at startup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MenuLimit {
+    #[default]
+    #[serde(rename = "30", alias = "same")]
+    F30,
+    #[serde(rename = "60")]
+    F60,
+}
+
+impl MenuLimit {
+    /// The cap in frames/s; 0: none.
+    pub fn cap(self) -> u32 {
+        match self {
+            MenuLimit::F30 => 30,
+            MenuLimit::F60 => 60,
+        }
+    }
+}
+
 /// MSAA of the game's EDRAM render targets: 1x everywhere, or the sample
 /// counts the game asks for (2X/4X). Applied live by the renderer at the next
 /// frame boundary; `ITC_MSAA` in the environment overrides it.
@@ -91,6 +115,7 @@ pub struct Settings {
     pub resolution_scale: u32,
     pub vsync: bool,
     pub frame_limit: FrameLimit,
+    pub menu_limit: MenuLimit,
     pub msaa: Msaa,
     pub ui_scale: UiScale,
     pub show_stats: StatsMode,
@@ -107,6 +132,7 @@ impl Default for Settings {
             resolution_scale: 100,
             vsync: true,
             frame_limit: FrameLimit::default(),
+            menu_limit: MenuLimit::default(),
             msaa: Msaa::default(),
             ui_scale: UiScale::Auto,
             show_stats: StatsMode::Off,
@@ -198,6 +224,9 @@ mod tests {
         std::fs::write(path(&dir), "msaa = \"4x\"\nframe_limit = \"60\"\n").unwrap();
         let l = Settings::load(&dir);
         assert_eq!((l.msaa, l.frame_limit), (Msaa::Game, FrameLimit::F60));
+        assert_eq!(l.menu_limit, MenuLimit::F30);
+        std::fs::write(path(&dir), "menu_limit = \"60\"\n").unwrap();
+        assert_eq!(Settings::load(&dir).menu_limit, MenuLimit::F60);
         std::fs::write(path(&dir), "frame_limit = \"off\"\n").unwrap();
         assert_eq!(Settings::load(&dir).frame_limit, FrameLimit::F30);
         std::fs::write(path(&dir), "msaa = \"off\"\n").unwrap();

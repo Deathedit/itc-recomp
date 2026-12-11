@@ -92,6 +92,7 @@ pub struct Overlay {
     settings: Settings,
     /// The Frame limit last applied (or loaded).
     frame_limit_applied: settings::FrameLimit,
+    menu_limit_applied: settings::MenuLimit,
     panel_open: bool,
     tab: Tab,
     focus: [usize; 2],
@@ -123,6 +124,7 @@ impl Default for Overlay {
             user: None,
             settings: Settings::default(),
             frame_limit_applied: Default::default(),
+            menu_limit_applied: Default::default(),
             panel_open: false,
             tab: forced.panel.unwrap_or(Tab::Settings),
             focus: [1, 0],
@@ -155,6 +157,7 @@ pub fn init(user: &Path) {
     with(|o| {
         o.settings = Settings::load(user);
         o.frame_limit_applied = o.settings.frame_limit;
+        o.menu_limit_applied = o.settings.menu_limit;
         o.settings.apply_audio(true);
         o.settings.apply_msaa();
         VSYNC.store(o.settings.vsync, Ordering::Relaxed);
@@ -169,6 +172,11 @@ pub fn init(user: &Path) {
 /// The stored Frame limit (read at startup by game::framerate).
 pub fn frame_limit_setting() -> u32 {
     with(|o| o.settings.frame_limit.rate())
+}
+
+/// The stored Menu limit in frames/s, 0 for none (read at startup).
+pub fn menu_limit_setting() -> u32 {
+    with(|o| o.settings.menu_limit.cap())
 }
 
 /// The title's achievements (loader, from the XEX's XDBF).
@@ -269,6 +277,10 @@ impl Overlay {
         if self.frame_limit_applied != self.settings.frame_limit {
             self.frame_limit_applied = self.settings.frame_limit;
             crate::game::framerate::set_rate(self.settings.frame_limit.rate());
+        }
+        if self.menu_limit_applied != self.settings.menu_limit {
+            self.menu_limit_applied = self.settings.menu_limit;
+            crate::game::framerate::set_menu_cap(self.settings.menu_limit.cap());
         }
         self.settings.apply_audio(false);
         self.settings.apply_msaa();

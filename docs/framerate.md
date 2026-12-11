@@ -31,6 +31,25 @@ in the attract race, switched mid-race:
 State the game computed before a switch keeps the old scale until it is recomputed (a countdown in
 frames, for example), so expect a short glitch at the switch.
 
+**Menu limit** (overlay "Menu limit": 30 / 60, default 30; `menu_limit` in settings.toml;
+`ITC_MENU_RATE=30|60` at startup, or `off` for no cap, for tests). Every scene but a race runs at most at that rate, through
+the same switch at the frame tick, keyed on the scene id at 826032DC (1 = race, including free roam
+on the highway; 2 = the Quest Mode hub and its shops; 3 = movies and loading; 4 = title and main
+menu). At 120/240 the menus otherwise navigate too fast, and at 60 the car shop list jumps (Known
+issues).
+- **The pad's button repeat** (delay +0x114, period +0x118) is set once, by the pad constructor
+  (825920E8, r31 = the pad), at the rate of the moment: the game's 9 pads are built at startup, so
+  at 240 they hold 160/32 frames. A switch rewrites them in every pad the constructor hook saw
+  (checked by vtable, 8206CC00 or its subclass 8206C0C4).
+- **Script clock:** once a rate above 30 is chosen, `--autopress`/`--replay` count game time in
+  1/240 s (each game frame at the rate it ran at), so a script stays aligned across switches.
+- **Checked** (story, `throttle_first_race.txt`, menus at 30): at 120 and 240 the scenes change at
+  the same game frames as at 30 (title 275, hub 1158, movie 2080, race 3163), the script buys the
+  RX-8 (the 30 script, which loops in the shop at 60 without the cap), and the race runs at the
+  chosen rate; the race scene lasts as long as with no cap (60: 18.6 s both). Free roam after
+  Course In is scene 1 (runs at the chosen rate).
+- Not capped: menus inside a race (pause, results) and the attract demo, which are scene 1.
+
 ## Mechanism (how sites are patched)
 
 - `config/framerate.toml` is the single list of sites.
@@ -232,6 +251,9 @@ The offsets are constant after the first seconds: B launches slightly slower (sp
   the whole step (`D!`): it buys another car than the RX-8, but reaches the first race and finishes it.
 
 ## Known issues (60)
+- **Battle races end early above 30:** the first story race (an SP battle) lasts 23 s at 30,
+  18.6 s at 60 and 10.3 s at 120, with or without the menu limit: the battle gauge (or something
+  it reads) still moves per frame. Not found yet.
 - **Race speed:** fixed: the race renders at 60 (above). A frame that misses its vblank still
   costs a whole one (33 ms): ~2 per 1000 race frames in the story race, from texture upload bursts.
 - **Car shop list:** one Down moves the cursor once while held, then jumps ~5 rows on release
