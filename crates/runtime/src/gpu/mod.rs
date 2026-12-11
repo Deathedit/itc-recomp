@@ -161,6 +161,9 @@ fn command_processor(ctx: &mut PpcContext) {
     let mut last = Instant::now();
     let (mut last_frames, mut last_draws) = (0u64, 0u64);
     loop {
+        if let Some(b) = cp.backend.as_mut() {
+            b.serve_requests();
+        }
         let ring = RING.load(Ordering::Acquire);
         let dwords = RING_DWORDS.load(Ordering::Acquire);
         let write = if dwords != 0 { mmio_read(reg::CP_RB_WPTR) % dwords } else { 0 };

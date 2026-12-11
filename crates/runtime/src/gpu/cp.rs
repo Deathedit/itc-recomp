@@ -113,6 +113,11 @@ pub trait Backend {
     fn write_memory(&mut self, _physical: u32, _bytes: &[u8]) -> bool {
         false
     }
+    /// Brings guest memory over [start, end) (physical) up to date with GPU
+    /// work the backend kept to itself; readable after the next `flush`.
+    fn make_visible(&mut self, _start: u32, _end: u32) {}
+    /// Serves guest threads waiting for such memory (called often).
+    fn serve_requests(&mut self) {}
     /// Called at each XE_SWAP after `flush` (per-frame summaries).
     fn end_frame(&mut self, _frame: u64) {}
     /// Totals for the logs.
@@ -440,6 +445,9 @@ impl Cp {
                             if info & 0x10 != 0 { "memory" } else { "register" },
                             info & 7
                         );
+                    }
+                    if let Some(b) = self.backend.as_mut() {
+                        b.serve_requests();
                     }
                     if self.wait_limit.is_some_and(|l| waited > l) {
                         break;
@@ -784,14 +792,6 @@ impl Cp {
     fn swap(&mut self, host: &mut dyn Host, front: u32, width: u32, height: u32) {
         self.frames += 1;
         let t0 = Instant::now();
-        if let Some(b) = self.backend.as_mut() {
-            b.flush();
-            let t1 = Instant::now();
-            b.end_frame(self.frames);
-            if slow_packet_ms().is_some_and(|ms| t0.elapsed().as_secs_f64() * 1000.0 >= ms) {
-                tracing::info!("[gpu] slow swap: flush {:.2} ms, end_frame {:.2} ms", (t1 - t0).as_secs_f64() * 1000.0, t1.elapsed().as_secs_f64() * 1000.0);
-            }
-        }
         let f = &self.regs[reg::TEXTURE_FETCH0 as usize..reg::TEXTURE_FETCH0 as usize + 6];
         let base = (f[1] >> 12) << 12;
         let base = if base != 0 { base } else { front };
@@ -803,6 +803,16 @@ impl Cp {
         let (w, h) = if f[2] != 0 { (fw, fh) } else { (width, height) };
         let (w, h) = (w.clamp(1, 4096), h.clamp(1, 4096));
         let pitch = if pitch != 0 { pitch } else { (w + 31) & !31 };
+        if let Some(b) = self.backend.as_mut() {
+            let p = physical(base);
+            b.make_visible(p, p + pitch * ((h + 31) & !31) * 4);
+            b.flush();
+            let t1 = Instant::now();
+            b.end_frame(self.frames);
+            if slow_packet_ms().is_some_and(|ms| t0.elapsed().as_secs_f64() * 1000.0 >= ms) {
+                tracing::info!("[gpu] slow swap: flush {:.2} ms, end_frame {:.2} ms", (t1 - t0).as_secs_f64() * 1000.0, t1.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
         if format != 6 && self.frames <= 3 {
             tracing::warn!("[gpu] front buffer format {format} (expected k_8_8_8_8): shown as 32 bpp");
         }

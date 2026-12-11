@@ -121,7 +121,17 @@ hooks! {
         if trace::on() {
             trace::line(format_args!("LockSurface {} level {} flags {:X}", texture(arg(ctx, 0)), arg(ctx, 2), arg(ctx, 3)));
         }
+        let tex = arg(ctx, 0);
         orig_sub_822A54B0(ctx);
+        // A texture resolved on the GPU: D3D has waited for the GPU, now
+        // guest memory gets the bytes.
+        if let Some(f) = texture_fetch(tex) {
+            for addr in [f[1] & 0xFFFF_F000, f[5] & 0xFFFF_F000] {
+                if addr != 0 {
+                    crate::gpu::vk::lazy::request(addr);
+                }
+            }
+        }
     }
     orig_sub_822A5D08 => fn sub_822A5D08(ctx) {
         // D3DDevice_CreateTexture(width, height, depth, levels, usage, format, pool, type)

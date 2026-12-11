@@ -324,7 +324,7 @@ impl Renderer {
     /// brings in what newer overlapping targets left in its tiles.
     pub(super) fn rt_sync(&mut self, key: RtKey, rows: u32) -> Result<()> {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *OFF.get_or_init(|| std::env::var("ITC_NO_EDRAM_SYNC").is_ok_and(|v| v != "0")) {
+        if crate::d3d::mirror() || *OFF.get_or_init(|| std::env::var("ITC_NO_EDRAM_SYNC").is_ok_and(|v| v != "0")) {
             return Ok(());
         }
         let t0 = std::time::Instant::now();

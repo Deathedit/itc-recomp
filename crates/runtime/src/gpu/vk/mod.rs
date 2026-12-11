@@ -16,6 +16,7 @@
 mod debug;
 mod device;
 mod edram;
+pub mod lazy;
 pub mod host_shaders;
 pub mod spirv;
 
@@ -444,6 +445,8 @@ pub struct Renderer {
     /// Guest ranges whose shadow copy matches guest memory (resolved this
     /// frame).
     shadow_valid: Vec<(u32, u32)>,
+    /// Resolved ranges only the shadow holds (the D3D mirror).
+    lazy: lazy::LazyRanges,
     frame: u64,
     stats: Stats,
     frame_stats: Stats,
@@ -968,6 +971,7 @@ impl Renderer {
                 resolved: Vec::new(),
                 resolve_gen: 0,
                 shadow_valid: Vec::new(),
+                lazy: Default::default(),
                 frame: 0,
                 stats: Stats::default(),
                 frame_stats: Stats::default(),
@@ -1628,6 +1632,7 @@ impl Renderer {
     /// Waits for resolves still on the GPU (or still to be converted on the
     /// CPU) that write [a, b): the CPU is about to read that memory.
     fn wait_resolves(&mut self, a: u32, b: u32) -> Result<()> {
+        self.materialize(a, b)?;
         let value = self.pending.iter().filter(|&&(s, e, _)| s < b && a < e).map(|p| p.2).max();
         if value.is_none() && !self.readback_overlaps(a, b) {
             return Ok(());
@@ -1715,8 +1720,8 @@ impl Renderer {
             }
         };
         if needs_check {
-            let covered = ranges.iter().all(|&(a, b)| self.shadow_valid.iter().any(|&(s, e)| s <= a && b <= e));
-            let any_resolved = self.resolved.iter().any(|&(s, e, _)| overlaps(s, e));
+            let covered = ranges.iter().all(|&(a, b)| self.shadow_valid.iter().any(|&(s, e)| s <= a && b <= e) || self.lazy_covers(a, b));
+            let any_resolved = self.resolved.iter().any(|&(s, e, _)| overlaps(s, e)) || ranges.iter().any(|&(a, b)| self.lazy_overlaps(a, b));
             // Pages closed before the bytes are read: a write from now on is seen.
             let watch_texture = |r: &mut Renderer| -> u32 {
                 let hashed = r.textures.get(&key).is_some_and(|t| t.hash_until > frame);
@@ -2560,7 +2565,11 @@ impl Renderer {
                 resolve::dest_span(r.dest_base & 0x1FFF_FFFF, r.dest_pitch, height, !r.dest.linear, 1 << log_bpp, (x0 as u32, y0 as u32, w, h));
             let end = end.min(device::PHYSICAL_SIZE as u32);
             let shadow = self.resolve_cs.as_ref().unwrap().shadow;
-            let known = self.shadow_valid.iter().any(|&(s, e)| s <= start && end <= e);
+            let known = self.shadow_valid.iter().any(|&(s, e)| s <= start && end <= e) || self.lazy_covers(start, end);
+            if !known {
+                // Guest memory is read below: bring it up to date.
+                self.materialize(start, end)?;
+            }
             let regions: Vec<vk::BufferCopy> = keep
                 .iter()
                 .filter(|_| !known)
@@ -2609,35 +2618,16 @@ impl Renderer {
             }
             self.dirty = true;
             self.barrier();
-            unsafe {
-                self.gpu.device.cmd_copy_buffer(
-                    self.cmd,
-                    shadow,
-                    self.physical,
-                    &[vk::BufferCopy { src_offset: start as u64, dst_offset: start as u64, size: (end - start) as u64 }],
-                )
-            };
-            let mb = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
-            unsafe {
-                self.gpu.device.cmd_pipeline_barrier(
-                    self.cmd,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::HOST | vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::DependencyFlags::empty(),
-                    &mb,
-                    &[],
-                    &[],
-                )
-            };
+            watch::mark_written(start, end);
+            if !self.keep_lazy(start, end) {
+                self.copy_to_guest(shadow, &[vk::BufferCopy { src_offset: start as u64, dst_offset: start as u64, size: (end - start) as u64 }]);
+                self.pending.push((start, end, self.submitted + 1));
+            }
             if !known {
                 self.shadow_valid.push((start, end));
             }
-            self.pending.push((start, end, self.submitted + 1));
             self.resolve_gen += 1;
             self.resolved.push((start, end, self.resolve_gen));
-            watch::mark_written(start, end);
         } else if copy && !depth && samples > 1 {
             // vkCmdCopyImageToBuffer can't read a multisampled image (the
             // compute path takes every format the readback would, except
@@ -2795,6 +2785,20 @@ impl Backend for Renderer {
             self.recording = false;
             self.readbacks.clear();
             self.readback.head = 0;
+        }
+    }
+
+    fn make_visible(&mut self, start: u32, end: u32) {
+        if let Err(e) = self.materialize(start, end) {
+            self.log_once(format!("writing resolved memory failed: {e:#}"));
+        }
+    }
+
+    fn serve_requests(&mut self) {
+        if lazy::requested()
+            && let Err(e) = self.serve_lazy_requests()
+        {
+            self.log_once(format!("writing resolved memory failed: {e:#}"));
         }
     }
 

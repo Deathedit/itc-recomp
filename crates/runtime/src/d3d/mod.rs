@@ -6,3 +6,15 @@
 pub mod guest;
 mod hooks;
 pub mod trace;
+
+/// Whether the renderer relies on what the game's D3D means instead of what
+/// the GPU would do (`ITC_D3D_MIRROR=0` turns it off).
+pub fn mirror() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        // The unit tests drive the renderer with raw register state.
+        let on = !cfg!(test) && std::env::var("ITC_D3D_MIRROR").map_or(true, |v| v != "0");
+        tracing::info!("[d3d] mirror {}", if on { "on" } else { "off" });
+        on
+    })
+}
