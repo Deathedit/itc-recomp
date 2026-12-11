@@ -17,7 +17,7 @@ pub mod window;
 use crate::kernel::thread;
 use crate::memory::{self, GPU_MMIO_BASE};
 use abi::PpcContext;
-use cp::{Cp, Frame, Host, reg};
+use cp::{Cp, Frame, Host, Presented, reg};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -42,7 +42,7 @@ pub static VULKAN_INIT: Mutex<()> = Mutex::new(());
 static SUMMARY: Mutex<String> = Mutex::new(String::new());
 
 /// The newest front buffer (the window takes it) and its sequence number.
-static LATEST: Mutex<Option<(u64, Frame)>> = Mutex::new(None);
+static LATEST: Mutex<Option<(u64, Presented)>> = Mutex::new(None);
 
 pub fn mmio_read(index: u32) -> u32 {
     unsafe { memory::ld32(GPU_MMIO_BASE + index * 4) }
@@ -53,20 +53,25 @@ pub fn mmio_write(index: u32, v: u32) {
 }
 
 /// Publishes a frame for the window.
-pub fn present(frame: Frame) {
+pub fn present(mut frame: Presented) {
     let n = FRAMES.fetch_add(1, Ordering::AcqRel) + 1;
     crate::overlay::on_present(n); // overlay hook: frame times
-    dump_frame(n, &frame);
+    if dump_wanted(n) {
+        let f = frame.into_frame();
+        dump_frame(n, &f);
+        frame = Presented::Ready(f);
+    }
     *LATEST.lock().unwrap() = Some((n, frame));
 }
+
+type DumpConfig = (std::path::PathBuf, u64, std::ops::RangeInclusive<u64>);
 
 /// `ITC_DUMP_FRAMES=dir[:every[:from-to]]`: writes every Nth presented frame
 /// (default 30; only frames from..=to if given) as `dir/frame_NNNNN.ppm`, for
 /// checking output without a desktop capture.
-fn dump_frame(n: u64, frame: &Frame) {
-    type Cfg = (std::path::PathBuf, u64, std::ops::RangeInclusive<u64>);
-    static CFG: std::sync::OnceLock<Option<Cfg>> = std::sync::OnceLock::new();
-    let cfg = CFG.get_or_init(|| {
+fn dump_config() -> Option<&'static DumpConfig> {
+    static CFG: std::sync::OnceLock<Option<DumpConfig>> = std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
         let mut v = std::env::var("ITC_DUMP_FRAMES").ok()?;
         let mut range = 0..=u64::MAX;
         if let Some((d, r)) = v.rsplit_once(':') {
@@ -81,11 +86,16 @@ fn dump_frame(n: u64, frame: &Frame) {
         };
         std::fs::create_dir_all(&dir).ok()?;
         Some((dir.into(), every.max(1), range))
-    });
-    let Some((dir, every, range)) = cfg else { return };
-    if n % every != 0 || !range.contains(&n) {
-        return;
-    }
+    })
+    .as_ref()
+}
+
+fn dump_wanted(n: u64) -> bool {
+    dump_config().is_some_and(|(_, every, range)| n % every == 0 && range.contains(&n))
+}
+
+fn dump_frame(n: u64, frame: &Frame) {
+    let Some((dir, ..)) = dump_config() else { return };
     // Overlay hook: the dump carries the overlay when something shows.
     let composited = crate::overlay::composite_for_dump(frame);
     let frame = composited.as_ref().unwrap_or(frame);
@@ -102,11 +112,15 @@ fn dump_frame(n: u64, frame: &Frame) {
 
 /// The newest frame if it's newer than `seen`.
 pub fn take_frame(seen: u64) -> Option<(u64, Frame)> {
-    let mut l = LATEST.lock().unwrap();
-    match l.as_ref() {
-        Some((n, _)) if *n > seen => l.take(),
-        _ => None,
-    }
+    let newest = {
+        let mut l = LATEST.lock().unwrap();
+        match l.as_ref() {
+            Some((n, _)) if *n > seen => l.take(),
+            _ => None,
+        }
+    };
+    // Waits for the GPU without holding the lock.
+    newest.map(|(n, p)| (n, p.into_frame()))
 }
 
 pub fn frames() -> u64 {
@@ -136,7 +150,7 @@ impl Host for GuestHost<'_> {
     fn interrupt(&mut self, source: u32, cpu: u32) {
         dispatch_interrupt(self.ctx, source, cpu);
     }
-    fn swap(&mut self, frame: Frame) {
+    fn swap(&mut self, frame: Presented) {
         present(frame);
     }
     fn mmio_write(&mut self, index: u32, value: u32) {
@@ -288,8 +302,8 @@ pub fn test_pattern() -> Frame {
     struct Collect(Option<Frame>);
     impl Host for Collect {
         fn interrupt(&mut self, _: u32, _: u32) {}
-        fn swap(&mut self, frame: Frame) {
-            self.0 = Some(frame);
+        fn swap(&mut self, frame: Presented) {
+            self.0 = Some(frame.into_frame());
         }
     }
     let (w, h) = (1280u32, 720u32);

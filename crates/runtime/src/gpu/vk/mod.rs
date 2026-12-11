@@ -17,10 +17,11 @@ mod debug;
 mod device;
 mod edram;
 pub mod lazy;
+pub mod present;
 pub mod host_shaders;
 pub mod spirv;
 
-use super::cp::Backend;
+use super::cp::{Backend, Frame, FrontBuffer};
 use super::draw::{self, Topology};
 use super::regs::{self, BlendControl, ColorControl, ColorInfo, DepthControl, DepthInfo, ScModeCntl, SurfaceInfo};
 use super::resolve;
@@ -447,6 +448,7 @@ pub struct Renderer {
     shadow_valid: Vec<(u32, u32)>,
     /// Resolved ranges only the shadow holds (the D3D mirror).
     lazy: lazy::LazyRanges,
+    present: present::PresentRing,
     frame: u64,
     stats: Stats,
     frame_stats: Stats,
@@ -972,6 +974,7 @@ impl Renderer {
                 resolve_gen: 0,
                 shadow_valid: Vec::new(),
                 lazy: Default::default(),
+                present: Default::default(),
                 frame: 0,
                 stats: Stats::default(),
                 frame_stats: Stats::default(),
@@ -1956,6 +1959,33 @@ impl Renderer {
         bytes * layout.slices as u64 <= UNTILE_SCRATCH
     }
 
+    /// One dispatch of the bound untile pipeline (ring space ensured).
+    fn dispatch_untile(&mut self, params: &UntileParams) -> Result<()> {
+        let (shadow, scratch, set_layout, playout) = {
+            let c = self.resolve_cs.as_ref().unwrap();
+            (c.shadow, c.scratch, c.untile_set_layout, c.untile_layout)
+        };
+        let bytes = unsafe { std::slice::from_raw_parts(params as *const _ as *const u8, std::mem::size_of::<UntileParams>()) };
+        let off = self.ring.alloc(bytes.len() as u64, self.ubo_align).unwrap();
+        self.ring.write(off, bytes);
+        let set = self.alloc_set(set_layout)?;
+        let src = [vk::DescriptorBufferInfo { buffer: shadow, offset: 0, range: vk::WHOLE_SIZE }];
+        let dst = [vk::DescriptorBufferInfo { buffer: scratch, offset: 0, range: vk::WHOLE_SIZE }];
+        let ubo = [vk::DescriptorBufferInfo { buffer: self.ring.buffer, offset: off, range: bytes.len() as u64 }];
+        let writes = [
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&src),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&dst),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&ubo),
+        ];
+        unsafe {
+            let d = &self.gpu.device;
+            d.update_descriptor_sets(&writes, &[]);
+            d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, playout, 0, &[set], &[]);
+            d.cmd_dispatch(self.cmd, params.width.div_ceil(8), params.height.div_ceil(8), 1);
+        }
+        Ok(())
+    }
+
     /// Untiles every subresource from the shadow into the scratch rows on
     /// the GPU, then copies them into the image.
     fn untile_on_gpu(&mut self, key: TexKey, t: &TextureFetch, layout: &texture::Layout) -> Result<()> {
@@ -1966,9 +1996,9 @@ impl Renderer {
         // Earlier resolves into the shadow, and earlier copies out of the scratch.
         self.barrier();
         let i = layout.info;
-        let (shadow, scratch, set_layout, pipeline, playout) = {
+        let (scratch, pipeline) = {
             let c = self.resolve_cs.as_ref().unwrap();
-            (c.shadow, c.scratch, c.untile_set_layout, c.untile_pipeline, c.untile_layout)
+            (c.scratch, c.untile_pipeline)
         };
         let image = self.textures[&key].image;
         let mut offset = 0u64;
@@ -1994,24 +2024,7 @@ impl Renderer {
                         _ => 0,
                     },
                 };
-                let bytes = unsafe { std::slice::from_raw_parts(&params as *const _ as *const u8, std::mem::size_of::<UntileParams>()) };
-                let off = self.ring.alloc(bytes.len() as u64, self.ubo_align).unwrap();
-                self.ring.write(off, bytes);
-                let set = self.alloc_set(set_layout)?;
-                let src = [vk::DescriptorBufferInfo { buffer: shadow, offset: 0, range: vk::WHOLE_SIZE }];
-                let dst = [vk::DescriptorBufferInfo { buffer: scratch, offset: 0, range: vk::WHOLE_SIZE }];
-                let ubo = [vk::DescriptorBufferInfo { buffer: self.ring.buffer, offset: off, range: bytes.len() as u64 }];
-                let writes = [
-                    vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&src),
-                    vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&dst),
-                    vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&ubo),
-                ];
-                unsafe {
-                    let d = &self.gpu.device;
-                    d.update_descriptor_sets(&writes, &[]);
-                    d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, playout, 0, &[set], &[]);
-                    d.cmd_dispatch(self.cmd, level.width_blocks.div_ceil(8), level.height_blocks.div_ceil(8), 1);
-                }
+                self.dispatch_untile(&params)?;
                 regions.push(
                     vk::BufferImageCopy::default()
                         .buffer_offset(offset)
@@ -2792,6 +2805,13 @@ impl Backend for Renderer {
         if let Err(e) = self.materialize(start, end) {
             self.log_once(format!("writing resolved memory failed: {e:#}"));
         }
+    }
+
+    fn present(&mut self, f: &FrontBuffer) -> Option<present::GpuFrame> {
+        self.present_from_shadow(f).unwrap_or_else(|e| {
+            self.log_once(format!("presenting on the GPU failed: {e:#}"));
+            None
+        })
     }
 
     fn serve_requests(&mut self) {

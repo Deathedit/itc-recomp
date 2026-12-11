@@ -65,6 +65,12 @@ hooks! {
     }
     orig_sub_8229F1B0 => fn sub_8229F1B0(ctx) {
         // D3DDevice_BlockUntilIdle(device)
+        if super::skip_idle() {
+            if trace::on() {
+                trace::line(format_args!("BlockUntilIdle skipped, {}", caller(ctx)));
+            }
+            return;
+        }
         if trace::on() {
             let (t0, from) = (std::time::Instant::now(), caller(ctx));
             orig_sub_8229F1B0(ctx);
@@ -101,6 +107,9 @@ hooks! {
         }
         orig_sub_822A08A0(ctx);
         trace::next_frame();
+        if crate::loader::frame_clock() {
+            crate::loader::tick_frame_clock(trace::frame());
+        }
     }
     orig_sub_822A3D30 => fn sub_822A3D30(ctx) {
         // D3DDevice_SetRenderTarget(device, index, surface)

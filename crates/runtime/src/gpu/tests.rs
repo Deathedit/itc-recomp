@@ -1,6 +1,6 @@
 //! Synthetic rings through the command processor.
 
-use super::cp::{self, Cp, Frame, Host, op, reg, type0, type3};
+use super::cp::{self, Cp, Frame, Host, Presented, op, reg, type0, type3};
 use super::tiling;
 use crate::heap;
 use crate::memory::{self, ld32, physical, st32};
@@ -16,8 +16,8 @@ impl Host for TestHost {
     fn interrupt(&mut self, source: u32, cpu: u32) {
         self.interrupts.push((source, cpu));
     }
-    fn swap(&mut self, frame: Frame) {
-        self.frames.push(frame);
+    fn swap(&mut self, frame: Presented) {
+        self.frames.push(frame.into_frame());
     }
 }
 

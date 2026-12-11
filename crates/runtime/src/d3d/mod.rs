@@ -18,3 +18,10 @@ pub fn mirror() -> bool {
         on
     })
 }
+
+/// Whether D3DDevice_BlockUntilIdle returns without waiting for the GPU
+/// (experiment, `ITC_D3D_NO_IDLE=1`).
+pub fn skip_idle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| mirror() && std::env::var("ITC_D3D_NO_IDLE").is_ok_and(|v| v != "0"))
+}
