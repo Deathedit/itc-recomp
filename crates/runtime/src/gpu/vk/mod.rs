@@ -14,6 +14,7 @@
 //! buffer, a texture over a resolve still in flight, CPU-converted resolves.
 
 mod debug;
+pub mod passes;
 mod device;
 mod edram;
 pub mod hazards;
@@ -614,6 +615,8 @@ pub struct Renderer {
     submitted: u64,
     in_flight: VecDeque<Batch>,
     recording: bool,
+    /// Draws since the last `feed_gpu` check could submit.
+    batch_draws: u32,
     /// Draws (or a new batch) since the last full barrier or fence write:
     /// a fence needs its own leading barrier. Everything else recorded
     /// outside passes is followed by a barrier anyway.
@@ -732,6 +735,8 @@ pub struct Renderer {
     overlaps_converted: u64,
     /// Overlay hook: GPU busy time for the stats panel (timestamps per batch).
     overlay_timer: Option<crate::overlay::vk::GpuTimer>,
+    /// `ITC_GPU_PASSES`: GPU time per kind of work.
+    pass_timer: Option<passes::PassTimer>,
     /// Fence writes deferred to the end of the batch: the newest value per
     /// physical dword.
     fence_words: HashMap<u32, [u8; 4]>,
@@ -1190,6 +1195,7 @@ impl Renderer {
                 submitted: 0,
                 in_flight: VecDeque::new(),
                 recording: false,
+                batch_draws: 0,
                 dirty: false,
                 ring,
                 readback,
@@ -1269,6 +1275,7 @@ impl Renderer {
                 transfer,
                 overlaps_converted: 0,
                 overlay_timer: crate::overlay::vk::GpuTimer::new(&gpu.instance, gpu._physical, gpu.family, &gpu.device),
+                pass_timer: passes::PassTimer::new(&gpu.instance, gpu._physical, gpu.family, &gpu.device),
                 fence_words: HashMap::default(),
                 faults_seen: 0,
                 gpu_ns_seen: 0,
@@ -1284,6 +1291,22 @@ impl Renderer {
     }
 
     /// The newest timeline value the GPU has passed.
+    /// Between draws: submits what is recorded when the GPU has run out of
+    /// work, so it doesn't sit idle while the rest of the segment is decoded.
+    /// `ITC_GPU_FEED=N` checks every N draws (default 16, 0 = off).
+    fn feed_gpu(&mut self) {
+        static EVERY: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let every = *EVERY.get_or_init(|| std::env::var("ITC_GPU_FEED").ok().and_then(|v| v.parse().ok()).unwrap_or(16));
+        if every == 0 || !self.recording {
+            return;
+        }
+        self.batch_draws += 1;
+        if self.batch_draws % every != 0 || self.completed() < self.submitted {
+            return;
+        }
+        self.kick();
+    }
+
     fn completed(&self) -> u64 {
         unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline) }.unwrap_or(0)
     }
@@ -1323,6 +1346,9 @@ impl Renderer {
         }
         if let Some(t) = self.overlay_timer.as_mut() {
             t.collect(&self.gpu.device, done); // overlay hook
+        }
+        if let Some(t) = self.pass_timer.as_mut() {
+            t.collect(&self.gpu.device, done);
         }
     }
 
@@ -1392,6 +1418,9 @@ impl Renderer {
         }
         if let Some(t) = self.overlay_timer.as_mut() {
             t.begin(&self.gpu.device, self.cmd, self.submitted + 1); // overlay hook
+        }
+        if let Some(t) = self.pass_timer.as_mut() {
+            t.begin(&self.gpu.device, self.cmd, self.submitted + 1);
         }
         self.recording = true;
         self.dirty = true;
@@ -1518,6 +1547,13 @@ impl Renderer {
         };
     }
 
+    /// `ITC_GPU_PASSES`: the GPU does `label`'s work from here on.
+    fn mark(&mut self, label: passes::Label) {
+        if let Some(t) = self.pass_timer.as_mut() {
+            t.mark(&self.gpu.device, self.cmd, label);
+        }
+    }
+
     fn end_pass(&mut self) {
         if self.pass.take().is_some() {
             unsafe { self.gpu.device.cmd_end_rendering(self.cmd) };
@@ -1542,6 +1578,9 @@ impl Renderer {
         let value = self.submitted + 1;
         if let Some(t) = self.overlay_timer.as_mut() {
             t.end(&self.gpu.device, self.cmd, value); // overlay hook
+        }
+        if let Some(t) = self.pass_timer.as_mut() {
+            t.end(&self.gpu.device, self.cmd);
         }
         unsafe {
             let d = &self.gpu.device;
@@ -1906,6 +1945,14 @@ impl Renderer {
             .color_attachments(&colors);
         if key.depth.is_some() {
             info = info.depth_attachment(&depth).stencil_attachment(&depth);
+        }
+        if self.pass_timer.is_some() {
+            let (color, k) = match (key.colors.iter().flatten().next(), key.depth) {
+                (Some(c), _) => (true, *c),
+                (None, Some(d)) => (false, d),
+                (None, None) => (false, RtKey { base: 0, pitch: 0, format: 0, msaa: 0 }),
+            };
+            self.mark(passes::Label::Pass { color, pitch: k.pitch, format: k.format, msaa: k.msaa });
         }
         unsafe { self.gpu.device.cmd_begin_rendering(self.cmd, &info) };
         self.pass = Some(key);
@@ -2299,6 +2346,7 @@ impl Renderer {
             })
             .collect();
         let image = self.textures[&key].image;
+        self.mark(passes::Label::TextureLoad);
         unsafe { self.gpu.device.cmd_copy_buffer_to_image(self.cmd, self.ring.buffer, image, vk::ImageLayout::GENERAL, &regions) };
         self.barrier();
         self.stats.textures_uploaded += 1;
@@ -2388,6 +2436,7 @@ impl Renderer {
                         _ => 0,
                     },
                 };
+                self.mark(passes::Label::TextureUntile);
                 self.dispatch_untile(&params)?;
                 regions.push(
                     vk::BufferImageCopy::default()
@@ -2407,6 +2456,7 @@ impl Renderer {
             }
         }
         self.barrier();
+        self.mark(passes::Label::TextureUntile);
         unsafe { self.gpu.device.cmd_copy_buffer_to_image(self.cmd, scratch, image, vk::ImageLayout::GENERAL, &regions) };
         self.barrier();
         self.stats.textures_uploaded += 1;
@@ -3134,6 +3184,7 @@ impl Renderer {
                 .map(|&(s, e)| vk::BufferCopy { src_offset: s as u64, dst_offset: s as u64, size: (e.min(end) - s) as u64 })
                 .collect();
             if !regions.is_empty() {
+                self.mark(passes::Label::Readback);
                 unsafe { self.gpu.device.cmd_copy_buffer(self.cmd, self.physical, shadow, &regions) };
                 self.dirty = true;
                 self.barrier();
@@ -3179,6 +3230,7 @@ impl Renderer {
                 .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
                 .image_offset(vk::Offset3D { x: hx0, y: sy * q.y as i32, z: 0 })
                 .image_extent(vk::Extent3D { width: (hx1 - hx0) as u32, height: q.h(h), depth: 1 });
+            self.mark(passes::Label::Readback);
             unsafe { self.gpu.device.cmd_copy_image_to_buffer(self.cmd, image, vk::ImageLayout::GENERAL, self.readback.buffer, &[region]) };
             let mut rr = r;
             rr.rect = (x0, y0, x0 + w as i32, y0 + h as i32);
@@ -3241,6 +3293,7 @@ impl Renderer {
             }
         };
         let set = self.alloc_set(set_layout)?;
+        self.mark(passes::Label::Resolve);
         let d = &self.gpu.device;
         let buf = [vk::DescriptorBufferInfo { buffer: dest, offset: 0, range: vk::WHOLE_SIZE }];
         let img = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }];
@@ -3305,6 +3358,7 @@ impl Renderer {
         };
         let clear = [vk::ClearAttachment { aspect_mask: aspect, color_attachment: 0, clear_value: value }];
         let rects = [vk::ClearRect { rect: area, base_array_layer: 0, layer_count: 1 }];
+        self.mark(passes::Label::Clear);
         unsafe {
             let d = &self.gpu.device;
             d.cmd_begin_rendering(self.cmd, &info);
@@ -3321,6 +3375,7 @@ impl Backend for Renderer {
         // Clock reads per draw only with ITC_RENDER_TIMERS (~5% of the CP).
         let t0 = fine_timers().then(std::time::Instant::now);
         self.draw_gens = gens;
+        self.feed_gpu();
         let r = self.try_draw(regs, shaders, packet);
         if let Some(t0) = t0 {
             self.frame_stats.us_draw += t0.elapsed().as_micros() as u64;
@@ -3407,6 +3462,9 @@ impl Backend for Renderer {
     }
 
     fn end_frame(&mut self, frame: u64) {
+        if let Some(t) = self.pass_timer.as_mut() {
+            t.frame(frame);
+        }
         if frame % 600 == 0
             && let Some(c) = &self.index_cache
         {
@@ -3529,6 +3587,9 @@ impl Drop for Renderer {
             let _ = d.device_wait_idle();
             if let Some(t) = self.overlay_timer.take() {
                 t.destroy(d); // overlay hook
+            }
+            if let Some(t) = self.pass_timer.take() {
+                t.destroy(d);
             }
             for (_, p) in self.pipelines.drain() {
                 d.destroy_pipeline(p, None);

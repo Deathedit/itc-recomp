@@ -143,6 +143,7 @@ impl Renderer {
     /// Copies shadow regions to guest memory, visible to the CPU once the
     /// batch is done.
     pub(super) fn copy_to_guest(&mut self, shadow: vk::Buffer, regions: &[vk::BufferCopy]) {
+        self.mark(passes::Label::Lazy);
         unsafe { self.gpu.device.cmd_copy_buffer(self.cmd, shadow, self.physical, regions) };
         let mb = [vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)

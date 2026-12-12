@@ -925,3 +925,23 @@ a frame; ~215 calls return at once). A frame over 4.17 ms waits for a second vbl
   kernel callchains), launched as the game's parent with `-D` for the start delay; attaching with
   `-p` fails. `perf report --comm guest-8` / `--comm gpu-cp` splits the render thread and the CP.
 
+## GPU time at 2x and 3x (2026-12-12)
+- **Per-pass GPU timer** (`ITC_GPU_PASSES=N`, `gpu/vk/passes.rs`): timestamps at the start of each
+  render pass and each kind of copy; logs GPU ms per frame by label, and the GPU's idle time
+  between batches. Attract race, main: at 2x 5.6 ms a frame, of which the resolve → scaled surface
+  → untile → image chain was 55%; at 3x 10.0 ms and 67%.
+- **Scaled surfaces are linear and host-order** now: only the GPU reads them, so the guest's tiling
+  and endian were undone again by an untile pass for every texture loaded from them. Textures that
+  need no conversion are one buffer-to-image copy; depth conversions still go through the untile
+  shader (with a linear source). Pixels identical (2x, menu frames byte for byte).
+- **Feeding the GPU** (`ITC_GPU_FEED`, default every 16 draws): the CP submitted only at the end of
+  a ring segment (~380 draws), and the GPU, waiting for it, idled ~1 ms a frame at 2x. Submitting
+  early whenever the GPU has finished halves that (6.5 → 10-11 batches a frame).
+- **No effect, left out:** a 4-16 MiB D3D ring (the 1 MiB default is set at Direct3D_CreateDevice,
+  RingBufferParameters at +0x48 of the presentation parameters) and spinning the CP instead of its
+  100 us sleep. The render thread's ~3 ms a frame in BlockOnFence from StartNewSegment is D3D's own
+  one-frame-ahead limit: the first new segment after a Present waits for that Present's fence
+  (dev+0x34E4, set at 822A0E30), whatever the ring size.
+- Race frames/s (7400-9300, frame clock, 240 cap): 2x 155-158 → 165, 3x 103-104 → 113-114.
+  Left at 3x (8.5 ms): scaled copies 2.95, scene pass 1.6, present 1.4, resolves 1.1 (gpu-renderer.md
+  "Left").

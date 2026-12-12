@@ -206,6 +206,13 @@ draws are counted and skipped and resolves fill their destination with the last 
   draw cost ~5% of the CP).
 - `ITC_RES_SCALE=1..4`: the resolution scale at startup (overrides the setting).
   `ITC_RES_SWITCH=frame:scale,...`: switch at those frames (tests the live change).
+- `ITC_GPU_PASSES=N`: GPU time per pass and per kind of copy (timestamp queries), averaged over N
+  frames, in `itc.log`: render passes by their first target (pitch, format, MSAA), resolves, scaled
+  surface copies, texture loads, present, clears, EDRAM copies; plus the GPU's idle time between
+  batches.
+- `ITC_GPU_FEED=N` (default 16, 0 = off): every N draws, the batch recorded so far is submitted if
+  the GPU has finished everything before it, so the GPU doesn't sit idle while the CP decodes the
+  rest of a long ring segment.
 - `ITC_CP_TIMELINE=a[-b]`: every ring segment of frames a-b (dwords, draws, ms, swap) in `itc.log`.
   `ITC_CP_SLOW=ms`: type-3 packets (and XE_SWAP's parts) that take at least that long.
 
@@ -250,16 +257,26 @@ CP per-draw work (2026-12-12, notes.md "Renderer performance, round 3"), race fr
 | attract race 2x | 135 | 160 (the GPU, ~4.2 ms, now limits too) |
 | CP per race frame | 3.12 ms | 2.32 ms |
 
+GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), attract race frames
+7400-9300 with `ITC_FRAME_CLOCK=1`, 240 cap:
+
+| | main (6c5baae) | after |
+|---|---|---|
+| 2x | 155-158 frames/s | 165 |
+| 3x | 103-104 | 113-114 |
+| GPU idle between batches (2x) | ~1.0 ms a frame | ~0.5 |
+
 ## Left
 - **Performance ideas, in order** (2026-12-12; after the CP round 3, 1x races hold ~237 of 240, and
   at 2x and up the GPU limits):
-  1. Present without the trip through system memory. Each frame goes GPU → host-visible slot → a
-     CPU copy (`GpuFrame::read`) → the window's own Vulkan device; at 4x that is ~59 MB three times
-     a frame. Share the image between the two devices (external memory) instead. Measure windowed
-     play at 2x-4x first (the headless numbers above leave this out).
-  2. Scaled textures straight into images: today a resolve writes the scaled surface buffer, then
-     the untile shader copies it to scratch and then to the image (two extra full-size copies per
-     resolved texture per frame; ~1-2 ms at 4x by estimate).
+  1. Scaled textures straight into images: a resolve writes the scaled surface (a linear buffer),
+     then each texture over it is one buffer-to-image copy (`ITC_GPU_PASSES`: "Scaled", 2.95 ms of
+     8.5 at 3x, 18 a frame, the largest item). Resolving into an image with a mutable format (an
+     R32/R32G32 uint view to write, the texture's format to sample) would drop the copy.
+  2. Present without the trip through system memory. Each frame goes GPU → host-visible slot → a
+     CPU copy (`GpuFrame::read`) → the window's own Vulkan device; at 3x the GPU side alone is
+     1.4 ms a frame ("Present"), and windowed play adds two CPU copies. Share the image between
+     the two devices (external memory), or present from the renderer's device.
   3. An optional lower resolution for offscreen passes at 3x/4x (the two 1024x1024 shadow maps and
      the environment map are 4096x4096 at 4x): a quality trade-off, as a setting.
   D3D mirror steps 6 and 7 are done (`d3d-mirror.md`): the state copy is native and the hub's

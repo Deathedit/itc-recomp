@@ -389,6 +389,7 @@ impl Renderer {
             self.begin()?;
             self.end_pass();
             let dst_image = self.rts[&key].image;
+            self.mark(passes::Label::Edram);
             unsafe {
                 self.gpu.device.cmd_copy_image(self.cmd, src_image, vk::ImageLayout::GENERAL, dst_image, vk::ImageLayout::GENERAL, &regions)
             };
@@ -498,6 +499,7 @@ impl Renderer {
             samples: s_samples,
             ..Default::default()
         };
+        self.mark(passes::Label::Edram);
         let d = &self.gpu.device;
         unsafe {
             d.update_descriptor_sets(&writes, &[]);
@@ -533,6 +535,7 @@ impl Renderer {
         let mut info = vk::RenderingInfo::default().render_area(area).layer_count(1);
         info = if dst.is_depth() { info.depth_attachment(&attachment).stencil_attachment(&attachment) } else { info.color_attachments(&colors) };
         let gfx = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
+        self.mark(passes::Label::Edram);
         let d = &self.gpu.device;
         unsafe {
             d.cmd_begin_rendering(self.cmd, &info);

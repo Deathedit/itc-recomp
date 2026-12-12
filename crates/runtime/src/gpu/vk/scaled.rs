@@ -3,10 +3,12 @@
 //! the shadow (each the average of its block), so everything that reads
 //! guest memory sees what it would at 1x (in a 21:9 frame, the picture
 //! squeezed into the game's width). It also writes a **scaled surface**:
-//! the same destination laid out at `scale` times its pitch and rows, in
-//! its own device-local buffer. Textures that are exactly such a
-//! destination, and the swap's front buffer, are loaded from it at the
-//! scaled size while the CPU hasn't written its memory since.
+//! the same destination at `scale` times its pitch and rows, in its own
+//! device-local buffer: linear rows of host-order texels (only the GPU reads
+//! it, so not the guest's tiling and endian). Textures that are exactly such
+//! a destination (same tiling and endian in the guest) are copied from it at
+//! the scaled size, and the swap's front buffer read from it, while the CPU
+//! hasn't written its memory since.
 
 use super::*;
 
@@ -16,6 +18,8 @@ pub(super) struct ScaledSurface {
     pub(super) pitch: u32,
     pub(super) rows: u32,
     pub(super) log_bpp: u32,
+    /// The guest destination's tiling and endian (the buffer is linear and
+    /// host-order whatever they are).
     pub(super) tiled: bool,
     pub(super) endian: u32,
     pub(super) scale: Scale,
@@ -78,6 +82,8 @@ impl Renderer {
         sp.dst = [q.col(p.dst[0] as i32) as u32, p.dst[1] * q.y];
         sp.size = [(sx1 - sx0) as u32, q.h(p.size[1])];
         sp.pitch = q.w(p.pitch);
+        sp.tiled = 0;
+        sp.endian = 0;
         sp.dest_word = 0;
         sp.res = 1;
         sp.res_x = 1.0;
@@ -114,6 +120,7 @@ impl Renderer {
             && o.scale == q
         {
             let region = [vk::BufferCopy { src_offset: 0, dst_offset: 0, size: o.size.min(size) }];
+            self.mark(passes::Label::Scaled);
             unsafe { self.gpu.device.cmd_copy_buffer(self.cmd, o.buffer, buffer, &region) };
             self.barrier();
         }
@@ -211,6 +218,8 @@ impl Renderer {
         st.width = q.w(t.width);
         st.height = q.h(t.height);
         st.pitch = host_pitch;
+        st.tiled = false;
+        st.endian = 0;
         let Ok(sl) = texture::layout(&st) else { return Ok(None) };
         if !self.gpu_untile_ok_scaled(&sl) {
             return Ok(None);
@@ -220,7 +229,11 @@ impl Renderer {
             return Ok(Some(skey));
         }
         self.ensure_texture(skey, &st, &sl, signed)?;
-        self.untile_scaled(skey, &st, &sl, buffer)?;
+        if sl.info.convert == texture::Convert::Copy {
+            self.copy_scaled(skey, &st, host_pitch, buffer)?;
+        } else {
+            self.untile_scaled(skey, &st, &sl, host_pitch, buffer)?;
+        }
         if let Some(tx) = self.textures.get_mut(&skey) {
             tx.scaled_version = version;
         }
@@ -234,9 +247,31 @@ impl Renderer {
         self.resolve_cs.is_some() && convert_ok && matches!(i.bpb, 4 | 8 | 16)
     }
 
+    /// A single-level 2D texture whose texels are the scaled surface's bytes:
+    /// one copy into its image.
+    fn copy_scaled(&mut self, key: TexKey, t: &TextureFetch, row_texels: u32, src: vk::Buffer) -> Result<()> {
+        self.begin()?;
+        self.end_pass();
+        self.mark(passes::Label::Scaled);
+        self.barrier();
+        let image = self.textures[&key].image;
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(0)
+            .buffer_row_length(row_texels)
+            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+            .image_extent(vk::Extent3D { width: t.width, height: t.height, depth: 1 });
+        unsafe { self.gpu.device.cmd_copy_buffer_to_image(self.cmd, src, image, vk::ImageLayout::GENERAL, &[region]) };
+        self.barrier();
+        self.stats.textures_uploaded += 1;
+        self.frame_stats.textures_uploaded += 1;
+        self.frame_stats.textures_gpu += 1;
+        Ok(())
+    }
+
     /// Untiles a single-level 2D texture from a scaled surface into its
-    /// image, in bands of rows that fit the scratch buffer.
-    fn untile_scaled(&mut self, key: TexKey, t: &TextureFetch, layout: &texture::Layout, src: vk::Buffer) -> Result<()> {
+    /// image (converting its texels), in bands of rows that fit the scratch
+    /// buffer.
+    fn untile_scaled(&mut self, key: TexKey, t: &TextureFetch, layout: &texture::Layout, row_texels: u32, src: vk::Buffer) -> Result<()> {
         let i = layout.info;
         let level = &layout.levels[0];
         let row_bytes = (level.width_blocks as u64 * i.bpb as u64).next_multiple_of(256);
@@ -260,10 +295,12 @@ impl Renderer {
             let y0 = b * band;
             let h = band.min(level.height_blocks - y0);
             unsafe { self.gpu.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline) };
+            self.mark(passes::Label::Scaled);
             self.dispatch_untile_from(
                 &UntileParams {
-                    src_word: level.address / 4,
-                    pitch: level.pitch_blocks,
+                    src_word: 0,
+                    // The surface's rows, not a linear texture's 256-byte aligned pitch.
+                    pitch: row_texels,
                     width: level.width_blocks,
                     height: h,
                     off_x: level.offset_x,
@@ -285,6 +322,7 @@ impl Renderer {
                 .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
                 .image_offset(vk::Offset3D { x: 0, y: y0 as i32, z: 0 })
                 .image_extent(vk::Extent3D { width: t.width, height: h.min(t.height.saturating_sub(y0)), depth: 1 });
+            self.mark(passes::Label::Scaled);
             unsafe { self.gpu.device.cmd_copy_buffer_to_image(self.cmd, scratch, image, vk::ImageLayout::GENERAL, &[region]) };
             self.barrier();
         }

@@ -70,11 +70,12 @@ impl Renderer {
         let scaled = (!self.scale.is_one())
             .then(|| self.scaled_surface(f.base))
             .flatten()
-            .filter(|s| s.pitch == f.pitch && s.log_bpp == 2 && s.tiled == f.tiled && f.height <= s.rows && f.width <= s.pitch)
+            .filter(|s| s.pitch == f.pitch && s.log_bpp == 2 && s.tiled == f.tiled && s.endian == f.endian && f.height <= s.rows && f.width <= s.pitch)
             .map(|s| (s.buffer, s.scale));
-        let (src, q, src_word) = match scaled {
-            Some((buffer, q)) => (Some(buffer), q, 0),
-            None => (None, Scale::ONE, f.base / 4),
+        // A scaled surface is linear and host-order already.
+        let (src, q, src_word, tiled, endian) = match scaled {
+            Some((buffer, q)) => (Some(buffer), q, 0, 0, 0),
+            None => (None, Scale::ONE, f.base / 4, f.tiled as u32, f.endian),
         };
         let (width, height) = (q.w(f.width), q.h(f.height));
         let words = (width * height) as usize;
@@ -84,6 +85,7 @@ impl Renderer {
         self.ensure_ring(self.ubo_align + 64)?;
         self.begin()?;
         self.end_pass();
+        self.mark(passes::Label::Present);
         self.barrier();
         unsafe { self.gpu.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, self.resolve_cs.as_ref().unwrap().untile_pipeline) };
         let params = UntileParams {
@@ -91,8 +93,8 @@ impl Renderer {
             pitch: q.w(f.pitch),
             width,
             height,
-            tiled: f.tiled as u32,
-            endian: f.endian,
+            tiled,
+            endian,
             log_bpb: 2,
             row_blocks: width,
             ..Default::default()
