@@ -229,6 +229,24 @@ CP per-draw work (2026-12-12, notes.md "Renderer performance, round 3"), race fr
 | CP per race frame | 3.12 ms | 2.32 ms |
 
 ## Left
+- **Performance ideas, in order** (2026-12-12; after the CP round 3, 1x races hold ~237 of 240, and
+  at 2x and up the GPU limits):
+  1. Present without the trip through system memory. Each frame goes GPU → host-visible slot → a
+     CPU copy (`GpuFrame::read`) → the window's own Vulkan device; at 4x that is ~59 MB three times
+     a frame. Share the image between the two devices (external memory) instead. Measure windowed
+     play at 2x-4x first (the headless numbers above leave this out).
+  2. Scaled textures straight into images: today a resolve writes the scaled surface buffer, then
+     the untile shader copies it to scratch and then to the image (two extra full-size copies per
+     resolved texture per frame; ~1-2 ms at 4x by estimate).
+  3. An optional lower resolution for offscreen passes at 3x/4x (the two 1024x1024 shadow maps and
+     the environment map are 4096x4096 at 4x): a quality trade-off, as a setting.
+  4. D3D mirror step 6 (`d3d-mirror.md`): draws from the device state instead of PM4, which removes
+     most of the CP's decoding and D3D's own PM4 building on the render thread.
+  CP leftovers measured in notes.md ("Renderer performance, round 3"): PM4 decoding, texture
+  lookups per draw, set 1, byte compares of IM_LOAD shaders.
+- **First-use stalls** (up to 276 ms with a cold driver cache): graphics pipeline libraries, a
+  persistent pipeline cache and a shader pack built from the game's archives. Plan:
+  `docs/plans/pipeline-libraries.md`.
 - Resolution scale: 8/16 bpp resolve destinations have no scaled surface (sampled at 1x); textures
   with mips, packed mips, cubes, arrays or blocks other than 1x1 over a resolved range load at 1x;
   a texture fetched at an offset into a surface (not its base) loads at 1x.
