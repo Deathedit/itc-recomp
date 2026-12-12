@@ -3,4 +3,4 @@ rustflags = ["-C", "target-cpu=x86-64-v3"]
 
 [target.x86_64-unknown-linux-gnu]
 linker = "clang"
-rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "link-arg=-fuse-ld=lld"]
+rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "llvm-args=-enable-dfa-jump-thread", "-C", "link-arg=-fuse-ld=lld"]

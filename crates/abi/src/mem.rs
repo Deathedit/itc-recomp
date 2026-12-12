@@ -52,19 +52,49 @@ pub unsafe fn stf64(ea: u32, v: f64) {
     unsafe { st64(ea, v.to_bits()) }
 }
 
+/// Reverses 16 bytes as one shuffle. `[u8; 16]::reverse` stays a chain of
+/// byte or 16-bit moves at opt-level 2 (the guest crates' level), and a
+/// vector register written that way can't forward to the next wide load.
+#[inline(always)]
+pub fn rev16(b: [u8; 16]) -> [u8; 16] {
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        let m = _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        core::mem::transmute(_mm_shuffle_epi8(core::mem::transmute::<[u8; 16], __m128i>(b), m))
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
+    {
+        u128::from_ne_bytes(b).swap_bytes().to_ne_bytes()
+    }
+}
+
+/// Reverses the order of 8 16-bit lanes (each lane's bytes kept).
+#[inline(always)]
+pub fn rev16x8(h: [u16; 8]) -> [u16; 8] {
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        let m = _mm_set_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
+        core::mem::transmute(_mm_shuffle_epi8(core::mem::transmute::<[u16; 8], __m128i>(h), m))
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
+    {
+        let mut h = h;
+        h.reverse();
+        h
+    }
+}
+
 /// `lvx`: 16 bytes at `ea & !15`, byte-reversed into host order.
 #[inline(always)]
 pub unsafe fn ldv(ea: u32) -> V128 {
-    let mut b = unsafe { core::ptr::read(host(ea & !15) as *const [u8; 16]) };
-    b.reverse();
-    V128(b)
+    V128(rev16(unsafe { core::ptr::read(host(ea & !15) as *const [u8; 16]) }))
 }
 /// `stvx`: the inverse of `ldv`.
 #[inline(always)]
 pub unsafe fn stv(ea: u32, v: V128) {
-    let mut b = v.0;
-    b.reverse();
-    unsafe { core::ptr::write(host(ea & !15) as *mut [u8; 16], b) }
+    unsafe { core::ptr::write(host(ea & !15) as *mut [u8; 16], rev16(v.0)) }
 }
 
 /// Host pointer to a guest object, for the runtime.

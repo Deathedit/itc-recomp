@@ -32,25 +32,19 @@ pub fn from_gf32(g: [f32; 4]) -> V128 {
 }
 #[inline(always)]
 pub fn g16(v: V128) -> [u16; 8] {
-    let mut h = v.u16x8();
-    h.reverse();
-    h
+    mem::rev16x8(v.u16x8())
 }
 #[inline(always)]
-pub fn from_g16(mut g: [u16; 8]) -> V128 {
-    g.reverse();
-    V128::from_u16x8(g)
+pub fn from_g16(g: [u16; 8]) -> V128 {
+    V128::from_u16x8(mem::rev16x8(g))
 }
 #[inline(always)]
 pub fn g8(v: V128) -> [u8; 16] {
-    let mut b = v.0;
-    b.reverse();
-    b
+    mem::rev16(v.0)
 }
 #[inline(always)]
-pub fn from_g8(mut g: [u8; 16]) -> V128 {
-    g.reverse();
-    V128(g)
+pub fn from_g8(g: [u8; 16]) -> V128 {
+    V128(mem::rev16(g))
 }
 
 #[inline(always)]

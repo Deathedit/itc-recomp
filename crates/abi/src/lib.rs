@@ -279,4 +279,15 @@ mod tests {
         let v = V128::from_u32x4([0, 1, 2, 3]);
         assert_eq!(v.guest_u32(0), 3);
     }
+    #[test]
+    fn reversal() {
+        let b: [u8; 16] = core::array::from_fn(|i| i as u8 * 7 + 1);
+        let mut r = b;
+        r.reverse();
+        assert_eq!(mem::rev16(b), r);
+        let h: [u16; 8] = core::array::from_fn(|i| 0x0102 * (i as u16 + 1));
+        let mut r = h;
+        r.reverse();
+        assert_eq!(mem::rev16x8(h), r);
+    }
 }

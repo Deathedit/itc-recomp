@@ -960,3 +960,21 @@ a frame; ~215 calls return at once). A frame over 4.17 ms waits for a second vbl
 - What is left on the CPU (same profile): the CP (NVIDIA driver ~13% of it, `draw_with`, texture
   lookups, IM_LOAD byte compares in `load_from_memory`, malloc/free ~5%), and the game's own code
   on guest-main spread over many functions.
+
+## CPU: guest code generation, cheap fixes (2026-12-12)
+- Profile of guest-main (attract race, 3 cores): ~19% in `ldv`/`stv`, whose `[u8; 16]::reverse()`
+  stays 16 byte moves at the guest crates' opt-level 2 and stalls the next wide load (store
+  forwarding); ~25% register traffic through the context struct; 6-7% CR/XER; 4% calls.
+- `ldv`/`stv`, `g8`/`from_g8` and `g16`/`from_g16` now reverse with one SSSE3 shuffle
+  (`abi::mem::rev16`, `rev16x8`), and LLVM's DFA jump threading is on (`.cargo/config.toml`,
+  `-enable-dfa-jump-thread`, for the `loop { match }` dispatch). CPU ms a frame over race frames
+  7400-9300 (bench.py, interleaved runs): guest-main 2.10 → 1.83 (-13%), guest-8 3.03 → 3.05.
+  Either alone: shuffle -7%, jump threading -5% (but guest-8 +3%). Pixels identical (menu
+  frames 2370-2450). Frames/s can't show it: the GPU thread limits on 16 cores (224-229 for
+  every binary) and the race variant swings 3 cores between 130 and 195.
+- **No gain, left out:** skipping XER.SO in compares (no OE forms, no mfxer/mcrxr; the one mtxer,
+  825B8A38, is the unwinder's context restore), static relocation model (GOT calls 88k → 6k),
+  guest opt-level 3 and thin LTO (both ~10% slower on guest-main). The `[build]` rustflags are
+  never used on this host: the target section's take precedence.
+- Next, recompiler work: guest registers in locals instead of the context (est. 15-30%), guest
+  memory through one fixed base, structured control flow instead of `loop { match }`, then PGO.
