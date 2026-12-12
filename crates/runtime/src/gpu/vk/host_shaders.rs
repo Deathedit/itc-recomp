@@ -386,6 +386,58 @@ pub fn untile_cs() -> Result<Vec<u32>> {
     compile(UNTILE_CS)
 }
 
+/// A scaled surface's texels straight into a texture image, through an
+/// unsigned-integer view of it (`MUTABLE_FORMAT`): the rows are linear and
+/// host-order already, so each invocation moves one texel (or converts
+/// 24-bit depth to a float, as the untile shader does). `FORMAT` and `WORDS`
+/// are filled in per texel size.
+const STORE_CS: &str = r#"
+struct Params {
+    pitch: u32,
+    width: u32,
+    height: u32,
+    convert: u32,
+}
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(1) var dst: texture_storage_2d<FORMAT, write>;
+@group(0) @binding(2) var<uniform> p: Params;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.width || id.y >= p.height) { return; }
+    let s = (id.y * p.pitch + id.x) * WORDSu;
+    let at = vec2<i32>(id.xy);
+    STORE
+}
+"#;
+
+/// The store shader for 1, 2 or 4 words a texel.
+pub fn store_cs(words: u32) -> Result<Vec<u32>> {
+    let (format, store) = match words {
+        1 => (
+            "r32uint",
+            r#"var v = src[s];
+    if (p.convert != 0u) {
+        let d = v >> 8u;
+        var f: f32;
+        if (p.convert == 1u) {
+            f = f32(d) / 16777215.0;
+        } else {
+            let e = (d >> 20u) & 0xFu;
+            let m = d & 0xFFFFFu;
+            if (e == 0u) { f = f32(m) / 1048576.0 * 6.1035156e-5; } else { f = bitcast<f32>(((e + 112u) << 23u) | (m << 3u)); }
+        }
+        v = bitcast<u32>(f);
+    }
+    textureStore(dst, at, vec4<u32>(v, 0u, 0u, 0u));"#,
+        ),
+        2 => ("rg32uint", "textureStore(dst, at, vec4<u32>(src[s], src[s + 1u], 0u, 0u));"),
+        4 => ("rgba32uint", "textureStore(dst, at, vec4<u32>(src[s], src[s + 1u], src[s + 2u], src[s + 3u]));"),
+        _ => return Err(anyhow!("store shader: {words} words a texel")),
+    };
+    compile(&STORE_CS.replace("FORMAT", format).replace("WORDS", &words.to_string()).replace("STORE", store))
+}
+
 /// Destination formats the resolve compute shader packs, with log2 bytes.
 pub fn resolve_cs_log_bpp(format: u32) -> Option<u32> {
     match format {

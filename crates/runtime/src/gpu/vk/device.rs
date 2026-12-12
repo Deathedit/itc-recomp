@@ -361,8 +361,15 @@ impl Gpu {
             } else {
                 vk::ImageAspectFlags::COLOR
             };
+            // With EXTENDED_USAGE the format may not allow every usage: the
+            // default view only samples (and is a target or copy destination).
+            let mut view_usage = vk::ImageViewUsageCreateInfo::default().usage(usage & !vk::ImageUsageFlags::STORAGE);
+            let mut info = vk::ImageViewCreateInfo::default();
+            if extra.contains(vk::ImageCreateFlags::EXTENDED_USAGE) {
+                info = info.push_next(&mut view_usage);
+            }
             let view = d.create_image_view(
-                &vk::ImageViewCreateInfo::default()
+                &info
                     .image(image)
                     .view_type(view_type)
                     .format(format)

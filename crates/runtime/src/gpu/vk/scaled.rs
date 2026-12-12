@@ -229,7 +229,9 @@ impl Renderer {
             return Ok(Some(skey));
         }
         self.ensure_texture(skey, &st, &sl, signed)?;
-        if sl.info.convert == texture::Convert::Copy {
+        if self.textures[&skey].storage {
+            self.store_scaled(skey, &st, &sl, host_pitch, buffer)?;
+        } else if sl.info.convert == texture::Convert::Copy {
             self.copy_scaled(skey, &st, host_pitch, buffer)?;
         } else {
             self.untile_scaled(skey, &st, &sl, host_pitch, buffer)?;
@@ -245,6 +247,77 @@ impl Renderer {
         let i = &layout.info;
         let convert_ok = i.convert == texture::Convert::Copy || matches!(i.convert, texture::Convert::Depth24Unorm | texture::Convert::Depth24Float);
         self.resolve_cs.is_some() && convert_ok && matches!(i.bpb, 4 | 8 | 16)
+    }
+
+    /// A single-level 2D texture from the scaled surface's rows, written by
+    /// the store shader through an unsigned-integer view of its image (a
+    /// buffer-to-image copy ran at 50-100 GB/s here, the shader at several
+    /// times that), converting 24-bit depth on the way.
+    fn store_scaled(&mut self, key: TexKey, t: &TextureFetch, layout: &texture::Layout, row_texels: u32, src: vk::Buffer) -> Result<()> {
+        let i = layout.info;
+        let Some(format) = store_format(i.bpb) else { return Err(anyhow!("store: {} bytes a texel", i.bpb)) };
+        let convert = match i.convert {
+            texture::Convert::Depth24Unorm => 1u32,
+            texture::Convert::Depth24Float => 2,
+            _ => 0,
+        };
+        self.ensure_ring(self.ubo_align + 64)?;
+        self.begin()?;
+        self.end_pass();
+        self.mark(passes::Label::Scaled);
+        let view = {
+            let tex = self.textures.get_mut(&key).unwrap();
+            match tex.views.get(&STORAGE_VIEW) {
+                Some(v) => *v,
+                None => {
+                    let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::STORAGE);
+                    let v = unsafe {
+                        self.gpu.device.create_image_view(
+                            &vk::ImageViewCreateInfo::default()
+                                .push_next(&mut usage)
+                                .image(tex.image)
+                                .view_type(vk::ImageViewType::TYPE_2D)
+                                .format(format)
+                                .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1)),
+                            None,
+                        )?
+                    };
+                    tex.views.insert(STORAGE_VIEW, v);
+                    v
+                }
+            }
+        };
+        let (set_layout, playout, pipeline) = {
+            let c = self.resolve_cs.as_ref().unwrap();
+            (c.store_set_layout, c.store_layout, c.store_pipelines[(i.bpb / 4).trailing_zeros() as usize])
+        };
+        let params = [row_texels, t.width, t.height, convert];
+        let bytes = unsafe { std::slice::from_raw_parts(params.as_ptr() as *const u8, 16) };
+        let off = self.ring.alloc(16, self.ubo_align).unwrap();
+        self.ring.write(off, bytes);
+        let set = self.alloc_set(set_layout)?;
+        let srcs = [vk::DescriptorBufferInfo { buffer: src, offset: 0, range: vk::WHOLE_SIZE }];
+        let img = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }];
+        let ubo = [vk::DescriptorBufferInfo { buffer: self.ring.buffer, offset: off, range: 16 }];
+        let writes = [
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&srcs),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&img),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&ubo),
+        ];
+        // The resolve into the surface, and earlier draws sampling the texture.
+        self.barrier();
+        unsafe {
+            let d = &self.gpu.device;
+            d.update_descriptor_sets(&writes, &[]);
+            d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+            d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, playout, 0, &[set], &[]);
+            d.cmd_dispatch(self.cmd, t.width.div_ceil(8), t.height.div_ceil(8), 1);
+        }
+        self.barrier();
+        self.stats.textures_uploaded += 1;
+        self.frame_stats.textures_uploaded += 1;
+        self.frame_stats.textures_gpu += 1;
+        Ok(())
     }
 
     /// A single-level 2D texture whose texels are the scaled surface's bytes:

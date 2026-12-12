@@ -319,7 +319,13 @@ struct Texture {
     hash_until: u64,
     /// Loaded from a scaled surface: the surface's version then.
     scaled_version: u64,
+    /// Written by the store shader through an unsigned-integer view
+    /// (`views[STORAGE_VIEW]`): a scaled texture (`scaled.rs`).
+    storage: bool,
 }
+
+/// `Texture::views` key of the storage view (guest swizzles are 12 bits).
+const STORAGE_VIEW: u32 = u32::MAX;
 
 /// `Renderer::shader_memo`: the shaders of the last draw, by (VS hash,
 /// options, PS hash, options).
@@ -563,6 +569,12 @@ struct ResolveCompute {
     depth_ms_module: vk::ShaderModule,
     scratch: vk::Buffer,
     scratch_memory: vk::DeviceMemory,
+    /// Scaled surface rows straight into a texture's storage view, for 1, 2
+    /// and 4 words a texel (`scaled.rs`).
+    store_set_layout: vk::DescriptorSetLayout,
+    store_layout: vk::PipelineLayout,
+    store_pipelines: [vk::Pipeline; 3],
+    store_modules: [vk::ShaderModule; 3],
 }
 
 /// A submitted batch: what it holds until the GPU passes `value`.
@@ -686,6 +698,9 @@ pub struct Renderer {
     /// Freed surfaces waiting for the GPU: (timeline value, buffer, memory).
     scaled_dead: Vec<(u64, vk::Buffer, vk::DeviceMemory)>,
     scaled_version: u64,
+    /// Scaled textures written by the store shader, not a buffer-to-image
+    /// copy (`ITC_SCALED_STORE=0`: the copy).
+    scaled_store: bool,
     /// The current draw's texture fetch slots bound from scaled surfaces.
     scaled_slots: u32,
     /// The widest of those, in the game's texels (a scene image: at least
@@ -811,6 +826,16 @@ fn resolve_sample_mask(samples: u32, select: u32, depth: bool) -> u32 {
 /// Guest sample bits to host sample bits (2x: the pair swapped).
 fn host_sample_bits(samples: u32, guest: u32) -> u32 {
     if samples == 2 { ((guest & 1) << 1) | ((guest >> 1) & 1) } else { guest }
+}
+
+/// The unsigned-integer format the store shader writes for `bpb` bytes a texel.
+fn store_format(bpb: u32) -> Option<vk::Format> {
+    match bpb {
+        4 => Some(vk::Format::R32_UINT),
+        8 => Some(vk::Format::R32G32_UINT),
+        16 => Some(vk::Format::R32G32B32A32_UINT),
+        _ => None,
+    }
 }
 
 fn host_vk_format(f: HostFormat) -> vk::Format {
@@ -1138,6 +1163,15 @@ impl Renderer {
                 let depth_ms_pipeline = compute(depth_ms_module, depth_layout)?;
                 let (scratch, scratch_memory) =
                     gpu.device_buffer(UNTILE_SCRATCH, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC)?;
+                let stb = [sb(0, vk::DescriptorType::STORAGE_BUFFER), sb(1, vk::DescriptorType::STORAGE_IMAGE), sb(2, vk::DescriptorType::UNIFORM_BUFFER)];
+                let store_set_layout = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&stb), None)?;
+                let store_layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[store_set_layout]), None)?;
+                let mut store_modules = [vk::ShaderModule::null(); 3];
+                let mut store_pipelines = [vk::Pipeline::null(); 3];
+                for (i, words) in [1, 2, 4].into_iter().enumerate() {
+                    store_modules[i] = gpu.shader_module(&host_shaders::store_cs(words)?)?;
+                    store_pipelines[i] = compute(store_modules[i], store_layout)?;
+                }
                 Some(ResolveCompute {
                     set_layout,
                     layout,
@@ -1159,10 +1193,15 @@ impl Renderer {
                     depth_ms_module,
                     scratch,
                     scratch_memory,
+                    store_set_layout,
+                    store_layout,
+                    store_pipelines,
+                    store_modules,
                 })
             } else {
                 None
             };
+            let scaled_store = resolve_cs.is_some() && std::env::var("ITC_SCALED_STORE").map_or(true, |v| v != "0");
             let msaa_capable = msaa_supported(&gpu, resolve_cs.is_some());
             let msaa = msaa_capable && msaa_wanted();
             let transfer = if gpu.sample_rate_shading() && std::env::var("ITC_NO_EDRAM_TRANSFER").is_err() {
@@ -1239,6 +1278,7 @@ impl Renderer {
                 scaled: HashMap::default(),
                 scaled_dead: Vec::new(),
                 scaled_version: 0,
+                scaled_store,
                 scaled_slots: 0,
                 scaled_width: 0,
                 resolve_src: HashMap::default(),
@@ -1379,6 +1419,7 @@ impl Renderer {
             vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: POOL_SETS * TEX_BINDINGS },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: POOL_SETS * 2 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: POOL_SETS * 2 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: POOL_SETS },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: POOL_SETS },
         ];
         Ok(unsafe { self.gpu.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(POOL_SETS).pool_sizes(&sizes), None)? })
@@ -2219,9 +2260,12 @@ impl Renderer {
                 };
                 // Stacked 2D textures show their first layer.
                 let layers = if tex.view_type == vk::ImageViewType::CUBE { tex.layers } else { 1 };
+                // Sampling only (a storage texture's format may not allow storage).
+                let mut usage = vk::ImageViewUsageCreateInfo::default().usage(vk::ImageUsageFlags::SAMPLED);
                 let v = unsafe {
                     self.gpu.device.create_image_view(
                         &vk::ImageViewCreateInfo::default()
+                            .push_next(&mut usage)
                             .image(tex.image)
                             .view_type(tex.view_type)
                             .format(host_vk_format(tex.host))
@@ -2258,7 +2302,23 @@ impl Renderer {
         } else {
             (vk::ImageType::TYPE_2D, vk::ImageViewType::TYPE_2D, 1, layout.slices)
         };
-        let (image, memory, view) = self.gpu.image_levels(
+        // Scaled textures are written by the store shader through an
+        // unsigned-integer view of the same texel size.
+        let storage = !key.scale.is_one()
+            && self.scaled_store
+            && view_type == vk::ImageViewType::TYPE_2D
+            && levels == 1
+            && layers == 1
+            && store_format(layout.info.bpb).is_some();
+        let (usage, flags) = if storage {
+            (
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::STORAGE,
+                vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE,
+            )
+        } else {
+            (vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, vk::ImageCreateFlags::empty())
+        };
+        let (image, memory, view) = self.gpu.image_flags(
             ty,
             host_vk_format(host),
             t.width,
@@ -2266,8 +2326,9 @@ impl Renderer {
             depth,
             layers,
             levels,
-            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            usage,
             if view_type == vk::ImageViewType::TYPE_2D && layers > 1 { vk::ImageViewType::TYPE_2D_ARRAY } else { view_type },
+            flags,
         )?;
         unsafe { self.gpu.device.destroy_image_view(view, None) };
         let b = [vk::ImageMemoryBarrier::default()
@@ -2306,6 +2367,7 @@ impl Renderer {
                 cpu_streak: 0,
                 hash_until: 0,
                 scaled_version: 0,
+                storage,
             },
         );
         Ok(())
@@ -3620,6 +3682,12 @@ impl Drop for Renderer {
                 d.destroy_buffer(c.shadow, None);
                 d.free_memory(c.shadow_memory, None);
                 d.destroy_pipeline(c.untile_pipeline, None);
+                for (p, m) in c.store_pipelines.into_iter().zip(c.store_modules) {
+                    d.destroy_pipeline(p, None);
+                    d.destroy_shader_module(m, None);
+                }
+                d.destroy_pipeline_layout(c.store_layout, None);
+                d.destroy_descriptor_set_layout(c.store_set_layout, None);
                 for (p, m) in [(c.ms_pipeline, c.ms_module), (c.depth_ms_pipeline, c.depth_ms_module)] {
                     d.destroy_pipeline(p, None);
                     d.destroy_shader_module(m, None);

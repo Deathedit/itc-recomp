@@ -978,3 +978,23 @@ a frame; ~215 calls return at once). A frame over 4.17 ms waits for a second vbl
   never used on this host: the target section's take precedence.
 - Next, recompiler work: guest registers in locals instead of the context (est. 15-30%), guest
   memory through one fixed base, structured control flow instead of `loop { match }`, then PGO.
+
+## Scaled textures by a compute shader (2026-12-13)
+- Profile at the user's settings (2x, 21:9 so 2.625x2, 240 limit; attract race frames 8101-8400,
+  `ITC_GPU_PASSES`): GPU 6.85 ms busy a frame, of it "Scaled" 2.19 ms. Per copy, the
+  buffer-to-image copies from scaled surfaces ran at 50-100 GB/s (2688x1152: 0.25 ms each, 3 a
+  frame), while the untile compute shader moved the same bytes at ~700 GB/s; the depth maps took
+  an untile and then the slow copy.
+- Scaled textures (single-level 2D, 4/8/16 bytes a texel) are now created with `MUTABLE_FORMAT |
+  EXTENDED_USAGE` and storage usage, and one dispatch of the store shader (`host_shaders::store_cs`,
+  R32/R32G32/R32G32B32A32 uint view) writes them from the surface rows, converting 24-bit depth as
+  the untile shader does. Sampled views restrict their usage to sampling. `ITC_SCALED_STORE=0`:
+  the copy.
+- "Scaled" 2.19 → 0.56 ms, GPU busy 6.85 → 5.05 ms. Race frames/s at 2.625x2 without the frame
+  clock (race span of each run, 3 interleaved runs each): 121.0 115.4 123.6 → 154.0 153.4 151.3.
+- `ITC_FRAME_CLOCK` runs keep the game's vblank pacing, so their frame intervals are 4.17 or
+  8.33 ms only: below 240 they understate a gain (122.9 → 140.0). Measure frames/s without it.
+- Checks: Khronos validation silent on both paths, tests pass, 4x runs. Menu frames 2390-2430
+  differ from the copy path only in an animated element (rows 34-215), as much as two copy-path
+  runs differ from each other; race frames (contact sheets of frames 7600-8800) show the same
+  scenes, the random filter variant aside.
