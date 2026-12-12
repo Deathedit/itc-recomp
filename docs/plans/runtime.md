@@ -51,6 +51,10 @@ itc GAME [--headless] [--seconds N] [--trace-imports] [--break-import NAME]...
 - Handled packets: type 0/1/2; type 3 INDIRECT_BUFFER(_PFD), WAIT_REG_MEM, REG_RMW, REG_TO_MEM,
   MEM_WRITE, COND_WRITE, EVENT_WRITE(_SHD/_EXT/_ZPD), INTERRUPT, XE_SWAP, DRAW_INDX(_2),
   SET_CONSTANT(2), LOAD_ALU_CONSTANT, SET_SHADER_CONSTANTS, bin masks; the others are skipped.
+- Registers are mirrored to MMIO as they are written, except the shader constants (0x4000-0x4927:
+  D3D keeps its own copy and never reads them back). Those go straight into the register file and
+  bump a counter per block (`cp::ConstGens`: floats, fetch, bools/loops), so the renderer reuses
+  a block it uploaded while the counter is unchanged instead of comparing 8 KB per draw.
 - Draws are counted and skipped. A draw in copy mode (RB_MODECONTROL = 4) is a resolve: the
   destination is filled with the EDRAM's colour (the last clear, RB_COLOR_CLEAR) in the tiled
   layout, then EDRAM is cleared if RB_COPY_CONTROL asks.

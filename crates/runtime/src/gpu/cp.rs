@@ -119,11 +119,20 @@ impl Presented {
     }
 }
 
+/// Shader constant blocks, by register: ALU floats, fetch constants, bools and loops.
+pub const CONST_BLOCKS: [std::ops::Range<u32>; 3] = [0x4000..0x4800, 0x4800..0x48C0, 0x4900..0x4928];
+
+/// A counter per `CONST_BLOCKS` entry, bumped when a register in it is
+/// written: a block whose counter is unchanged since a draw holds the same
+/// values. 0 = unknown (registers set without the CP: compare them).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct ConstGens(pub [u64; 3]);
+
 /// Where draws and resolves go (the renderer). All calls come from the
 /// command processor's thread, in command order.
 pub trait Backend {
     /// A draw in colour/depth mode; whether it was drawn.
-    fn draw(&mut self, regs: &[u32], shaders: &ShaderState, packet: &DrawPacket) -> bool;
+    fn draw(&mut self, regs: &[u32], gens: ConstGens, shaders: &ShaderState, packet: &DrawPacket) -> bool;
     /// A resolve (copy mode); false lets the CPU fallback do it.
     fn resolve(&mut self, regs: &[u32]) -> bool;
     /// Waits until the GPU work so far is done and its memory writes are
@@ -185,6 +194,10 @@ pub struct Cp {
     pub resolves: u64,
     pub draws_drawn: u64,
     pub shaders: ShaderState,
+    /// Writes to the shader constant blocks (`ConstGens`).
+    pub const_gens: ConstGens,
+    /// IM_LOAD_IMMEDIATE's words (reused).
+    im_words: Vec<u32>,
     pub backend: Option<Box<dyn Backend>>,
     draws_logged: u32,
     /// The colour EDRAM holds (no draws run: the last clear).
@@ -260,6 +273,8 @@ impl Cp {
             resolves: 0,
             draws_drawn: 0,
             shaders: ShaderState::default(),
+            const_gens: ConstGens::default(),
+            im_words: Vec::new(),
             backend: None,
             draws_logged: 0,
             edram_color: None,
@@ -322,6 +337,12 @@ impl Cp {
             value = 0; // coherent at once: no caches to flush
         }
         self.regs[i] = value;
+        if (CONST_BLOCKS[0].start..CONST_BLOCKS[2].end).contains(&index) {
+            // Shader constants: not fences, and the CPU doesn't read them
+            // back (D3D keeps its own copy), so no MMIO mirror.
+            self.bump_consts(index, index + 1);
+            return;
+        }
         if (reg::SCRATCH_REG0..=reg::SCRATCH_REG7).contains(&index) {
             // Scratch registers are D3D's fences: enabled ones go to memory.
             let n = index - reg::SCRATCH_REG0;
@@ -334,6 +355,21 @@ impl Cp {
         if index != reg::CP_RB_WPTR {
             host.mmio_write(index, value);
         }
+    }
+
+    /// Constant registers `a..b` were written.
+    fn bump_consts(&mut self, a: u32, b: u32) {
+        for (i, r) in CONST_BLOCKS.iter().enumerate() {
+            if a < r.end && r.start < b {
+                self.const_gens.0[i] += 1;
+            }
+        }
+    }
+
+    /// Whether `base..base + n` is all shader constants (written straight
+    /// into the register file).
+    fn constant_range(base: u32, n: u32) -> bool {
+        base >= CONST_BLOCKS[0].start && base + n <= CONST_BLOCKS[2].end
     }
 
     /// GPU work before this point done (a fence the CPU can see is next).
@@ -586,16 +622,25 @@ impl Cp {
                 self.swap(host, front, width, height);
             }
             op::DRAW_INDX | op::DRAW_INDX_2 => {
-                let mut words: Vec<u32> = (0..count).map(|_| r.read()).collect();
-                if opcode == op::DRAW_INDX && !words.is_empty() {
-                    words.remove(0); // viz query
-                }
-                if words.is_empty() {
+                // Short packets (the usual) without an allocation.
+                let mut small = [0u32; 16];
+                let long: Vec<u32>;
+                let all: &[u32] = if count as usize <= small.len() {
+                    for w in &mut small[..count as usize] {
+                        *w = r.read();
+                    }
+                    &small[..count as usize]
+                } else {
+                    long = (0..count).map(|_| r.read()).collect();
+                    &long
+                };
+                // DRAW_INDX starts with the viz query.
+                let words = if opcode == op::DRAW_INDX { all.get(1..).unwrap_or(&[]) } else { all };
+                let Some((&initiator, words)) = words.split_first() else {
                     return;
-                }
-                let initiator = words.remove(0);
+                };
                 self.write_register(host, regs::VGT_DRAW_INITIATOR, initiator);
-                let packet = draw::decode_packet(initiator, &words);
+                let packet = draw::decode_packet(initiator, words);
                 self.draw(packet);
             }
             op::IM_LOAD => {
@@ -608,33 +653,38 @@ impl Cp {
             op::IM_LOAD_IMMEDIATE => {
                 let (ty, start_size) = (r.read(), r.read());
                 let size = (start_size & 0xFFFF).min(count.saturating_sub(2));
-                let words = (0..size).map(|_| r.read()).collect();
+                let mut words = std::mem::take(&mut self.im_words);
+                words.clear();
+                words.extend((0..size).map(|_| r.read()));
                 r.skip(count.saturating_sub(2 + size));
-                self.shaders.load(ty & 3, words);
+                self.shaders.load_words(ty & 3, &words);
+                self.im_words = words;
             }
             op::SET_CONSTANT => {
                 let offset_type = r.read();
                 let base = constant_base(offset_type);
-                for i in 1..count {
-                    let v = r.read();
-                    self.write_register(host, base + i - 1, v);
-                }
+                self.set_registers(host, r, base, count - 1);
             }
             op::SET_CONSTANT2 | op::SET_SHADER_CONSTANTS => {
                 let index = r.read() & 0xFFFF;
-                for i in 1..count {
-                    let v = r.read();
-                    self.write_register(host, index + i - 1, v);
-                }
+                self.set_registers(host, r, index, count - 1);
             }
             op::LOAD_ALU_CONSTANT => {
                 let (addr, offset_type, dwords) = (r.read() & 0x3FFF_FFFF, r.read(), r.read());
                 r.skip(count - 3);
                 let base = constant_base(offset_type);
                 let src = physical_to_guest(physical(addr));
-                for i in 0..dwords {
-                    let v = unsafe { crate::memory::ld32(src + i * 4) };
-                    self.write_register(host, base + i, v);
+                if Self::constant_range(base, dwords) {
+                    let words = unsafe { crate::memory::slice(src, dwords as usize * 4) };
+                    for (d, w) in self.regs[base as usize..][..dwords as usize].iter_mut().zip(words.chunks_exact(4)) {
+                        *d = u32::from_be_bytes([w[0], w[1], w[2], w[3]]);
+                    }
+                    self.bump_consts(base, base + dwords);
+                } else {
+                    for i in 0..dwords {
+                        let v = unsafe { crate::memory::ld32(src + i * 4) };
+                        self.write_register(host, base + i, v);
+                    }
                 }
             }
             op::SET_BIN_MASK_LO => {
@@ -677,6 +727,21 @@ impl Cp {
         }
     }
 
+    /// `n` dwords from the packet into registers from `base`.
+    fn set_registers(&mut self, host: &mut dyn Host, r: &mut Reader, base: u32, n: u32) {
+        if Self::constant_range(base, n) {
+            for d in &mut self.regs[base as usize..][..n as usize] {
+                *d = r.read();
+            }
+            self.bump_consts(base, base + n);
+            return;
+        }
+        for i in 0..n {
+            let v = r.read();
+            self.write_register(host, base + i, v);
+        }
+    }
+
     fn draw(&mut self, packet: DrawPacket) {
         let mode = self.regs[reg::RB_MODECONTROL as usize] & 7;
         self.log_draw(mode, &packet);
@@ -697,7 +762,7 @@ impl Cp {
             return;
         }
         if let Some(b) = self.backend.as_mut() {
-            if b.draw(&self.regs, &self.shaders, &packet) {
+            if b.draw(&self.regs, self.const_gens, &self.shaders, &packet) {
                 self.draws_drawn += 1;
             }
         }

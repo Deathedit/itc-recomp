@@ -211,6 +211,18 @@ struct Texture {
     scaled_version: u64,
 }
 
+/// `Renderer::shader_memo`: the shaders of the last draw, by (VS hash,
+/// options, PS hash, options).
+struct ShaderMemo {
+    key: (u64, xenos::Options, u64, xenos::Options),
+    vs_id: ShaderId,
+    ps_id: ShaderId,
+    vs_mod: vk::ShaderModule,
+    ps_mod: vk::ShaderModule,
+    vs_c: Arc<super::shader::Compiled>,
+    ps_c: Arc<super::shader::Compiled>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct TexKey {
     base: u32,
@@ -515,6 +527,10 @@ pub struct Renderer {
     scratch_bindings: Vec<(u32, vk::ImageView, vk::Sampler)>,
     /// The last uniform blocks uploaded in this batch (bytes, ring offset).
     last_blocks: [(Vec<u8>, Option<u32>); 4],
+    /// The constant counters of the draw being recorded, and those of the
+    /// blocks at `last_blocks`' offsets (`cp::ConstGens`).
+    draw_gens: crate::gpu::cp::ConstGens,
+    last_gens: [u64; 3],
     set0_layout: vk::DescriptorSetLayout,
     set1_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
@@ -526,6 +542,11 @@ pub struct Renderer {
     modules: HashMap<(ShaderId, bool), vk::ShaderModule>,
     infos: HashMap<ShaderId, xenos::ShaderInfo>,
     pipelines: HashMap<PipelineKey, vk::Pipeline>,
+    /// The last draw's shaders and pipeline: consecutive draws mostly use
+    /// the same ones, so they skip the cache lookups (never freed while
+    /// the renderer runs).
+    shader_memo: Option<ShaderMemo>,
+    pipeline_memo: Option<(PipelineKey, vk::Pipeline)>,
     rts: HashMap<RtKey, RenderTarget>,
     pass: Option<PassKey>,
     textures: HashMap<TexKey, Texture>,
@@ -1063,6 +1084,8 @@ impl Renderer {
                 layouts: HashMap::default(),
                 scratch_bindings: Vec::new(),
                 last_blocks: Default::default(),
+                draw_gens: Default::default(),
+                last_gens: [0; 3],
                 set0_layout,
                 set1_layout,
                 layout,
@@ -1073,6 +1096,8 @@ impl Renderer {
                 modules: HashMap::default(),
                 infos: HashMap::default(),
                 pipelines: HashMap::default(),
+                shader_memo: None,
+                pipeline_memo: None,
                 rts: HashMap::default(),
                 pass: None,
                 textures: HashMap::default(),
@@ -2329,9 +2354,6 @@ impl Renderer {
     }
 
     fn try_draw(&mut self, regs: &[u32], shaders: &ShaderState, packet: &draw::DrawPacket) -> Result<bool> {
-        let mode = regs[regs::RB_MODECONTROL as usize] & 7;
-        let color_mask = regs[regs::RB_COLOR_MASK as usize];
-        let dc = DepthControl::decode(regs[regs::RB_DEPTHCONTROL as usize]);
         let (mut vs_opts, mut ps_opts) = regs::shader_options(regs);
         // Point lists draw as sprites: quads from the VS variant (no
         // geometry shader), sprite coordinates in param_gen's z/w.
@@ -2340,32 +2362,66 @@ impl Renderer {
         ps_opts.ps_point_coord = sprites;
 
         // Shaders.
-        let (Some(vs_m), Some(ps_m)) = (shaders.vs.clone(), shaders.ps.clone()) else {
+        let (Some(vs_m), Some(ps_m)) = (shaders.vs.as_ref(), shaders.ps.as_ref()) else {
             self.stats.skipped_shader += 1;
             self.frame_stats.skipped_shader += 1;
             return Ok(false);
         };
-        let textured_test = packet.initiator.prim_type != regs::prim::RECTANGLE_LIST;
-        let (vs_id, mut ps_id, vs_mod, mut ps_mod, ps_info) = if let Some([cv, cp, tv, tp]) = self.test_modules {
-            if textured_test {
-                (ShaderId::TestTextured, ShaderId::TestTextured, tv, tp, None)
-            } else {
-                (ShaderId::Test, ShaderId::Test, cv, cp, None)
+        if self.test_modules.is_some() {
+            return self.draw_with(regs, shaders, packet, None, ps_opts, sprites, ps_m);
+        }
+        // The draw borrows the memo (no reference counting per draw: the
+        // atomics also waited for the ring writes before them).
+        let key = (vs_m.hash, vs_opts, ps_m.hash, ps_opts);
+        let memo = match self.shader_memo.take() {
+            Some(m) if m.key == key => m,
+            _ => {
+                let vs_c = self.translations.get(vs_m, vs_opts);
+                let ps_c = self.translations.get(ps_m, ps_opts);
+                let (Some(vs_c), Some(ps_c)) = (vs_c, ps_c) else {
+                    self.stats.skipped_shader += 1;
+                    self.frame_stats.skipped_shader += 1;
+                    return Ok(false);
+                };
+                let vs_id = ShaderId::Xenos(vs_m.hash, vs_opts);
+                let ps_id = ShaderId::Xenos(ps_m.hash, ps_opts);
+                let vs_mod = self.shader_module(vs_id, false, &vs_c.spirv)?;
+                let ps_mod = self.shader_module(ps_id, true, &ps_c.spirv)?;
+                self.infos.entry(vs_id).or_insert_with(|| vs_c.info.clone());
+                ShaderMemo { key, vs_id, ps_id, vs_mod, ps_mod, vs_c, ps_c }
             }
-        } else {
-            let vs_c = self.translations.get(&vs_m, vs_opts);
-            let ps_c = self.translations.get(&ps_m, ps_opts);
-            let (Some(vs_c), Some(ps_c)) = (vs_c, ps_c) else {
-                self.stats.skipped_shader += 1;
-                self.frame_stats.skipped_shader += 1;
-                return Ok(false);
-            };
-            let vs_id = ShaderId::Xenos(vs_m.hash, vs_opts);
-            let ps_id = ShaderId::Xenos(ps_m.hash, ps_opts);
-            let vs_mod = self.shader_module(vs_id, false, &vs_c.spirv)?;
-            let ps_mod = self.shader_module(ps_id, true, &ps_c.spirv)?;
-            self.infos.entry(vs_id).or_insert_with(|| vs_c.info.clone());
-            (vs_id, ps_id, vs_mod, ps_mod, Some((Arc::clone(&vs_c), Arc::clone(&ps_c))))
+        };
+        let r = self.draw_with(regs, shaders, packet, Some(&memo), ps_opts, sprites, ps_m);
+        self.shader_memo = Some(memo);
+        r
+    }
+
+    /// `try_draw` with the shaders resolved (`memo`; None: the test shaders).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_with(
+        &mut self,
+        regs: &[u32],
+        shaders: &ShaderState,
+        packet: &draw::DrawPacket,
+        memo: Option<&ShaderMemo>,
+        ps_opts: xenos::Options,
+        sprites: bool,
+        ps_m: &super::shader::Microcode,
+    ) -> Result<bool> {
+        let mode = regs[regs::RB_MODECONTROL as usize] & 7;
+        let color_mask = regs[regs::RB_COLOR_MASK as usize];
+        let dc = DepthControl::decode(regs[regs::RB_DEPTHCONTROL as usize]);
+        let textured_test = packet.initiator.prim_type != regs::prim::RECTANGLE_LIST;
+        let (vs_id, mut ps_id, vs_mod, mut ps_mod, ps_info) = match memo {
+            Some(m) => (m.vs_id, m.ps_id, m.vs_mod, m.ps_mod, Some((&*m.vs_c, &*m.ps_c))),
+            None => {
+                let [cv, cp, tv, tp] = self.test_modules.unwrap();
+                if textured_test {
+                    (ShaderId::TestTextured, ShaderId::TestTextured, tv, tp, None)
+                } else {
+                    (ShaderId::Test, ShaderId::Test, cv, cp, None)
+                }
+            }
         };
 
         // Render targets.
@@ -2422,7 +2478,7 @@ impl Renderer {
             let dropped = ps_c.info.color_targets & !bound;
             if dropped != 0 {
                 let opts = xenos::Options { ps_dropped_outputs: dropped, ..ps_opts };
-                let Some(c) = self.translations.get(&ps_m, opts) else {
+                let Some(c) = self.translations.get(ps_m, opts) else {
                     self.stats.skipped_shader += 1;
                     self.frame_stats.skipped_shader += 1;
                     return Ok(false);
@@ -2484,9 +2540,11 @@ impl Renderer {
                     let signs = (regs[(regs::SHADER_CONSTANT_FETCH_00_0 + u.slot as u32 * 6) as usize] >> 2) & 0xFF;
                     shader_signs |= (0..4).any(|c| (signs >> (2 * c)) & 2 != 0);
                     if binding < TEX_BINDINGS {
-                        let t0 = std::time::Instant::now();
+                        let t0 = fine_timers().then(std::time::Instant::now);
                         let r = self.texture(regs, u.slot as u32, dim)?;
-                        self.frame_stats.us_texture += t0.elapsed().as_micros() as u64;
+                        if let Some(t0) = t0 {
+                            self.frame_stats.us_texture += t0.elapsed().as_micros() as u64;
+                        }
                         if let Some((v, s)) = r {
                             tex_bindings.push((binding, v, s));
                         }
@@ -2515,7 +2573,14 @@ impl Renderer {
             (rt.width, rt.height, rt.samples)
         };
         let pkey = PipelineKey { vs: vs_id, ps: ps_id, topology, colors, masks, blend, depth: depth_format, samples };
-        let pipeline = self.pipeline(pkey, vs_mod, ps_mod)?;
+        let pipeline = match self.pipeline_memo {
+            Some((k, p)) if k == pkey => p,
+            _ => {
+                let p = self.pipeline(pkey, vs_mod, ps_mod)?;
+                self.pipeline_memo = Some((pkey, p));
+                p
+            }
+        };
 
         // Uniforms and indices into the ring. The viewport (and the NDC
         // transform) is one size for every pass, not the attachment's: a
@@ -2595,20 +2660,43 @@ impl Renderer {
             self.frame_stats.ns_set1 += (b - a).as_nanos() as u64;
         }
         let mut offsets = [0u32; 4];
+        // Blocks 0-2 are cp::CONST_BLOCKS in the order floats, bools, fetch.
+        const GEN_OF_BLOCK: [Option<usize>; 4] = [Some(0), Some(2), Some(1), None];
         for (i, b) in blocks.into_iter().enumerate() {
-            // The same constants as the previous draw in this batch: reuse them.
+            // The same constants as the previous draw in this batch: reuse
+            // them. Known unchanged when the CP's counter is (no compare);
+            // compared otherwise (tests, the system constants).
+            let counter = GEN_OF_BLOCK[i].map(|g| self.draw_gens.0[g]).filter(|&g| g != 0 && !(i == 0 && test_floats.is_some()));
             let last = &mut self.last_blocks[i];
-            if let Some(o) = last.1.filter(|_| last.0 == b) {
-                offsets[i] = o;
-                continue;
+            if let Some(o) = last.1 {
+                let same = match counter {
+                    Some(g) => self.last_gens[GEN_OF_BLOCK[i].unwrap()] == g,
+                    None => last.0 == b,
+                };
+                if same {
+                    offsets[i] = o;
+                    continue;
+                }
             }
             let o = self.ring.alloc(b.len() as u64, self.ubo_align).unwrap();
             self.ring.write(o, b);
             offsets[i] = o as u32;
             let last = &mut self.last_blocks[i];
-            last.0.clear();
-            last.0.extend_from_slice(b);
             last.1 = Some(o as u32);
+            match counter {
+                Some(g) => {
+                    // Not compared again while the counter tells.
+                    last.0.clear();
+                    self.last_gens[GEN_OF_BLOCK[i].unwrap()] = g;
+                }
+                None => {
+                    last.0.clear();
+                    last.0.extend_from_slice(b);
+                    if let Some(gi) = GEN_OF_BLOCK[i] {
+                        self.last_gens[gi] = 0;
+                    }
+                }
+            }
         }
         // One index buffer bound per command buffer: the ring or the cache,
         // with the draw's first index.
@@ -3045,10 +3133,14 @@ impl Renderer {
 }
 
 impl Backend for Renderer {
-    fn draw(&mut self, regs: &[u32], shaders: &ShaderState, packet: &draw::DrawPacket) -> bool {
-        let t0 = std::time::Instant::now();
+    fn draw(&mut self, regs: &[u32], gens: crate::gpu::cp::ConstGens, shaders: &ShaderState, packet: &draw::DrawPacket) -> bool {
+        // Clock reads per draw only with ITC_RENDER_TIMERS (~5% of the CP).
+        let t0 = fine_timers().then(std::time::Instant::now);
+        self.draw_gens = gens;
         let r = self.try_draw(regs, shaders, packet);
-        self.frame_stats.us_draw += t0.elapsed().as_micros() as u64;
+        if let Some(t0) = t0 {
+            self.frame_stats.us_draw += t0.elapsed().as_micros() as u64;
+        }
         let pt = (packet.initiator.prim_type & 31) as usize;
         self.prims[pt][0] += 1;
         if matches!(r, Ok(true)) {

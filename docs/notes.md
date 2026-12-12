@@ -822,3 +822,36 @@ as before, plus a scaled copy of each resolve destination that textures and the 
   9.0 ms), 4x 61 (GPU 15.1 ms), GPU-bound; GPU memory 0.9 / 1.7 / 2.8 / 4.4 GB.
 - **Left:** see the renderer plan's Left (8/16 bpp destinations and mipmapped textures over resolved
   memory stay at 1x).
+
+## Renderer performance, round 3 (2026-12-12)
+At the 240 limit the attract race ran at ~186 frames/s although the GPU needed 1.4 ms and the CP
+1.6-3 ms a frame. The game's render thread (guest 8, 72% of a core) spent ~26% in D3D's fence
+spin (`CBlocker::Check` 8229D8A0 under BlockOnFence/BlockUntilIdle) and ~35% building PM4
+(SetPending_*, DrawIndexedVertices). `ITC_D3D_TRACE` over 21 frames: ~1.2 ms a frame in
+BlockUntilIdle waiting for the CP to catch up, ~0.5 ms in BlockOnFence for ring space (one real wait
+a frame; ~215 calls return at once). A frame over 4.17 ms waits for a second vblank.
+
+- **Not the kick-offs.** Kicking D3D's segment off every 32-128 draws (a hook after
+  Draw(Indexed)Vertices) changed nothing: D3D already kicks every few draws. The CP read 88 kicks at
+  once because it was still busy with the last batch. The CP is the slower side, so its time per draw
+  is the lever. Removed.
+- **Constants** (`cp::ConstGens`): constant writes (SET_CONSTANT, LOAD_ALU_CONSTANT,
+  SET_SHADER_CONSTANTS) go straight into the register file with no MMIO mirror, and bump a counter
+  per block. The renderer reuses an uploaded block while its counter is unchanged (it used to compare
+  8 KB of floats per draw and keep a copy).
+- **Shaders and pipeline memo**: the last draw's shader modules, ids and translations, and its
+  pipeline, skip the cache lookups. The draw borrows them instead of cloning `Arc`s. The atomic
+  decrement showed as 7.7% of the CP: a locked instruction waits for the ring writes before it
+  (write-combined memory).
+- **Inline shader loads** (IM_LOAD_IMMEDIATE) are looked up by a fast word hash checked against the
+  stored words, with no allocation or byte-wise FNV on a repeat. **Draw packets** decode from a stack
+  array. **Clock reads per draw and texture** happen only with `ITC_RENDER_TIMERS=1`.
+- **Results** (race frames, 240 limit): attract race 1x 186 -> 237 frames/s (p95 8.4 -> 4.3 ms), story
+  race 171 -> 235, attract race 2x 135 -> 160. CP per race frame 3.12 -> 2.32 ms.
+- **Checked:** attract race frames 2400-2520 byte-identical to main-binary runs of the same variant
+  (one at offset 0 for all 121 frames). Story to the first race and back (every 75th frame): scenes at
+  the same frames; the differing frames show other random content (loading tip, licence plate). Tests
+  pass.
+- **Left:** the CP's own PM4 decoding (`execute_buffer` ~14%), texture lookups per draw (~9%),
+  set 1 (~3%) and shader loads from memory (byte compare per IM_LOAD, ~3%). D3D mirror step 6
+  removes the decoding.

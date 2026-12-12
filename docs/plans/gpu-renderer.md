@@ -179,8 +179,9 @@ draws are counted and skipped and resolves fill their destination with the last 
 - `ITC_TEXTURE_WATCH=0`: no write protection; every texture is rehashed once per frame (the old path).
 - `ITC_INDEX_CACHE=0`: indices are rebuilt and uploaded every draw (no index cache).
 - `ITC_STATE_SKIP=0`: every draw binds and sets all its state, even what the previous draw set.
-- `ITC_RENDER_TIMERS=1`: the `[vk]` frame line splits draw time into sync, indices, constants, set 1 and
-  recording (off by default: the clock reads cost ~0.5 ms a race frame).
+- `ITC_RENDER_TIMERS=1`: the `[vk]` frame line's draw and texture times, with draw time split into
+  sync, indices, constants, set 1 and recording (off by default, those read 0: the clock reads per
+  draw cost ~5% of the CP).
 - `ITC_RES_SCALE=1..4`: the resolution scale at startup (overrides the setting).
   `ITC_RES_SWITCH=frame:scale,...`: switch at those frames (tests the live change).
 - `ITC_CP_TIMELINE=a[-b]`: every ring segment of frames a-b (dwords, draws, ms, swap) in `itc.log`.
@@ -217,6 +218,15 @@ Resolution scale (2026-12-12, 120 cap, frames 45-59 s; `ITC_RENDER_TIMERS=1`):
 | 2x (2560x1440) | 120 | 4.2 | 3.0 | 1.7 GB |
 | 3x (3840x2160) | 86 | 9.0 | 4.0 | 2.8 GB |
 | 4x (5120x2880) | 61 | 15.1 | 3.9 | 4.4 GB |
+
+CP per-draw work (2026-12-12, notes.md "Renderer performance, round 3"), race frames at 240:
+
+| | before (5dbd45a) | after |
+|---|---|---|
+| attract race 1x | 186 frames/s | 237 |
+| story race 1x | 171 | 235 |
+| attract race 2x | 135 | 160 (the GPU, ~4.2 ms, now limits too) |
+| CP per race frame | 3.12 ms | 2.32 ms |
 
 ## Left
 - Resolution scale: 8/16 bpp resolve destinations have no scaled surface (sampled at 1x); textures

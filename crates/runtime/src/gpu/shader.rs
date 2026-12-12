@@ -36,7 +36,21 @@ pub struct ShaderState {
     /// loaded from there and their microcode. A load whose bytes match
     /// skips the copy and the hash.
     by_source: HashMap<(u32, u32, bool), (Vec<u8>, Arc<Microcode>)>,
+    /// Inline loads by a quick hash of the words (`load_words`): a match
+    /// whose words are equal skips the copy and the FNV hash.
+    by_quick: HashMap<(u64, bool), Arc<Microcode>>,
     pub loads: u64,
+}
+
+/// A fast hash of the dwords, for `ShaderState::by_quick` (checked against
+/// the words, so collisions only cost the slow path).
+fn quick_hash(words: &[u32]) -> u64 {
+    let mut h = words.len() as u64;
+    for c in words.chunks(2) {
+        let v = c[0] as u64 | (c.get(1).copied().unwrap_or(0) as u64) << 32;
+        h = (h.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    h
 }
 
 fn dump_dir() -> Option<&'static PathBuf> {
@@ -76,6 +90,27 @@ impl ShaderState {
         } else {
             self.vs = Some(m);
         }
+    }
+
+    /// An IM_LOAD_IMMEDIATE's dwords (host order).
+    pub fn load_words(&mut self, ty: u32, words: &[u32]) {
+        let pixel = ty & 3 == 1;
+        let q = quick_hash(words);
+        if let Some(m) = self.by_quick.get(&(q, pixel))
+            && m.words == words
+        {
+            self.loads += 1;
+            let m = Arc::clone(m);
+            if pixel {
+                self.ps = Some(m);
+            } else {
+                self.vs = Some(m);
+            }
+            return;
+        }
+        self.load(ty, words.to_vec());
+        let m = if pixel { self.ps.clone() } else { self.vs.clone() }.unwrap();
+        self.by_quick.insert((q, pixel), m);
     }
 
     /// An IM_LOAD of `size` dwords at guest address `src` (big-endian).
