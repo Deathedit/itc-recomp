@@ -4,6 +4,7 @@
 
 pub mod frame_scan;
 pub mod framerate;
+pub mod spin;
 pub mod watch_write;
 pub mod widescreen;
 

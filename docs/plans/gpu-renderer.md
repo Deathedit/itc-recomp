@@ -282,7 +282,8 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
   D3D mirror steps 6 and 7 are done (`d3d-mirror.md`): the state copy is native and the hub's
   tiled pass is drawn once. CP leftovers (notes.md "Renderer performance, round 3" and
   `d3d-mirror.md` results): the driver (~28% of the CP), texture lookups per draw, set 1, byte
-  compares of IM_LOAD shaders; on the render thread, D3D's fence spin (CBlocker::Check).
+  compares of IM_LOAD shaders, malloc/free (~5%). XAudio's thread rendezvous now yields
+  (notes.md "CPU: XAudio's spin"); a yield in D3D's fence spin (CBlocker::Check) didn't help.
 - **First-use stalls** (up to 276 ms with a cold driver cache): graphics pipeline libraries, a
   persistent pipeline cache and a shader pack built from the game's archives. Plan:
   `docs/plans/pipeline-libraries.md`.

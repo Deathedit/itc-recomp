@@ -945,3 +945,18 @@ a frame; ~215 calls return at once). A frame over 4.17 ms waits for a second vbl
 - Race frames/s (7400-9300, frame clock, 240 cap): 2x 155-158 → 165, 3x 103-104 → 113-114.
   Left at 3x (8.5 ms): scaled copies 2.95, scene pass 1.6, present 1.4, resolves 1.1 (gpu-renderer.md
   "Left").
+
+## CPU: XAudio's spin (2026-12-12)
+- Profile of the attract race at 240 on 3 cores (`taskset -c 0-2`): gpu-cp 32%, render thread
+  (guest-8) 25%, guest-main 14%, and guest-9 and guest-10 12-13% each, nearly all of it in one
+  xaudio.lib function (8245A940): a rendezvous where each processing thread sets its byte of an
+  8-byte word and spins until every flagged processor's byte is set. On the console each had a
+  hardware thread; here they took cores from the CP and the render thread.
+- It now runs natively with a short spin and then `yield_now` (`game/spin.rs`, `ITC_SPIN_YIELD=0`
+  for the guest's own). guest-9/10 fell to ~2% of samples. Race frames 7400-9300 (frame clock),
+  3 runs each, very noisy: 3 cores 164 → 177 frames/s; 16 cores unchanged within noise.
+- D3D's fence spin (CBlocker::Check, ~8% of the render thread on 3 cores) was given a yield too:
+  no gain on 3 cores, ~2% slower on 16 (4 runs each), so it was left out.
+- What is left on the CPU (same profile): the CP (NVIDIA driver ~13% of it, `draw_with`, texture
+  lookups, IM_LOAD byte compares in `load_from_memory`, malloc/free ~5%), and the game's own code
+  on guest-main spread over many functions.
