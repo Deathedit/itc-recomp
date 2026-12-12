@@ -27,4 +27,6 @@ hooks = [
     0x825BEB80, # D3DDevice_SetPredication
     0x825BED08, # D3DDevice_BeginTiling
     0x825BF200, # D3DDevice_EndTiling
+    # The game: the camera's projection build (21:9, game/widescreen.rs).
+    0x825932E8,
 ]

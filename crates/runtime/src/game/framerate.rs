@@ -55,6 +55,12 @@ static SCRIPT_VBLANK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 /// 3 = a movie, 4 = the title and main menu.
 const SCENE: u32 = 0x8260_32DC;
 const SCENE_RACE: u32 = 1;
+/// Whether the game was in a race or free roam (scene 1) at its last frame
+/// tick: gameplay, the frames the 21:9 setting widens.
+pub fn in_gameplay() -> bool {
+    LAST_SCENE.load(Ordering::Relaxed) == SCENE_RACE
+}
+
 /// The rate the player chose (Frame limit); races run at it.
 static CHOSEN: AtomicU32 = AtomicU32::new(BASE);
 /// Every scene but a race runs at most at this rate (Menu limit); 0: no cap.

@@ -768,11 +768,18 @@ impl Cp {
         }
     }
 
-    /// `ITC_LOG_DRAWS=N`: the state of the first N draws and resolves.
+    /// `ITC_LOG_DRAWS=[frame:]N`: the state of the first N draws and
+    /// resolves (from presented frame `frame` on).
     fn log_draw(&mut self, mode: u32, packet: &DrawPacket) {
-        static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        let limit = *LIMIT.get_or_init(|| std::env::var("ITC_LOG_DRAWS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
-        if self.draws_logged >= limit {
+        static LIMIT: std::sync::OnceLock<(u64, u32)> = std::sync::OnceLock::new();
+        let (from, limit) = *LIMIT.get_or_init(|| {
+            let v = std::env::var("ITC_LOG_DRAWS").unwrap_or_default();
+            match v.split_once(':') {
+                Some((f, n)) => (f.trim().parse().unwrap_or(0), n.trim().parse().unwrap_or(0)),
+                None => (0, v.trim().parse().unwrap_or(0)),
+            }
+        });
+        if self.draws_logged >= limit || self.frames < from {
             return;
         }
         self.draws_logged += 1;

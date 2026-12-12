@@ -69,6 +69,7 @@ small marked hooks elsewhere (`// overlay hook`).
 | VSync | the window's present mode: FIFO, or mailbox / immediate when off (swapchain recreated) |
 | Frame limit | fixed: "30 (game)" only. The game steps a fixed amount per frame (D3D interval 2 plus its own two-vblank wait), so a higher rate runs it faster; notes "Frame rate". `ITC_VBLANK_HZ` is a debug fast-forward |
 | MSAA | Off (1x) / Game (2X/4X, default): `gpu::vk::set_msaa_setting`, applied live at the next frame boundary (`Renderer::switch_msaa`: MSAA targets recreated, contents moved as EDRAM words, ~2 ms); `ITC_MSAA` (0 = 1x, else game) overrides; notes "MSAA setting" |
+| Aspect ratio | 16:9 (default) / 21:9: gameplay only (races, free roam) fills the window up to 2.4:1; menus and the HUD stay 16:9. `gpu::vk::set_aspect_setting`, applied at the next frame boundary; `ITC_ASPECT` overrides; gpu-renderer "21:9 gameplay" |
 | UI scale | `uiScale` |
 | Show stats | Off / Compact / Full |
 | Stats corner | the stats anchor |

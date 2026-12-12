@@ -179,13 +179,22 @@ pub struct SystemConstants {
     pub point_size_xy: [f32; 2],
     /// ...which is clamped to (min, max) diameter (PA_SU_POINT_MINMAX).
     pub point_minmax: [f32; 2],
-    /// The renderer's resolution scale (render targets at this multiple of
-    /// the game's size): pixel positions (vPos) are divided by it.
-    pub res_scale: f32,
+    /// The renderer's scale per axis (render targets at this multiple of
+    /// the game's size: the resolution scale, x also times the 21:9
+    /// widening): pixel positions (vPos) are divided by it.
+    pub res_scale: [f32; 2],
     /// Bit i: texture fetch slot i is bound at `res_scale` times its size
     /// (unnormalised coordinates, offsets and weights count game texels).
     pub scaled_textures: u32,
-    pub _pad2: [f32; 2],
+    /// With `ui_squeeze`: the frame's centre in game pixels. vPos x is
+    /// narrowed about it too, so a pixel shader's position tests (a
+    /// minimap's clip box) match the narrowed geometry.
+    pub ui_centre: f32,
+    /// 2D UI in a 21:9 frame, x = 0: off. Clip-space x is narrowed by x (the
+    /// widening) about the centre of z and w, the frame's left and right
+    /// edges in NDC; with FLAG_UI_EDGES, vertices within y of an edge keep
+    /// their place.
+    pub ui_squeeze: [f32; 4],
 }
 
 /// Zero everywhere except the output transform: no exponent bias, no clamp.
@@ -204,9 +213,10 @@ impl Default for SystemConstants {
             color_clamp: [[-f32::MAX, f32::MAX, -f32::MAX, f32::MAX]; 4],
             point_size_xy: [1.0; 2],
             point_minmax: [0.0, f32::MAX],
-            res_scale: 1.0,
+            res_scale: [1.0; 2],
             scaled_textures: 0,
-            _pad2: [0.0; 2],
+            ui_centre: 0.0,
+            ui_squeeze: [0.0; 4],
         }
     }
 }
@@ -218,3 +228,11 @@ pub const FLAG_W_IS_RCP: u32 = 1;
 /// swizzle in the image view and leaves those modes to the shader). Off:
 /// the renderer handles them (or ignores them).
 pub const FLAG_TEXTURE_SIGNS: u32 = translate::FLAG_TEXTURE_SIGNS;
+/// VS, with `SystemConstants::ui_squeeze`: vertices on (within a few pixels
+/// of) the frame's left or right edge stay there, so full-width layers such
+/// as fades cover a 21:9 frame. Vertices further out are narrowed like the
+/// rest (a minimap's track runs far off-screen).
+pub const FLAG_UI_EDGES: u32 = 4;
+/// PS: write opaque black to oC0 and kill nothing (the pillarbox under an
+/// opaque 2D draw in a 21:9 frame).
+pub const FLAG_UI_FILL: u32 = 8;

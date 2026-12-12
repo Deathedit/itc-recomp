@@ -997,7 +997,7 @@ fn param_gen_and_inputs() {
     let t = translate(&p, Stage::Pixel, &opts).unwrap();
     assert!(t.wgsl.contains("@location(2) i2: vec4<f32>"), "{}", t.wgsl);
     assert!(t.wgsl.contains(
-        "r5 = vec4<f32>(frag_pos.x / sys.res_scale * select(-1.0, 1.0, front_facing), frag_pos.y / sys.res_scale, vec2<f32>(0.0));"
+        "r5 = vec4<f32>(vpos_x(frag_pos.x) * select(-1.0, 1.0, front_facing), frag_pos.y / sys.res_scale.y, vec2<f32>(0.0));"
     ));
     assert_eq!(t.info.interpolators, 3);
     spirv_val(&t.spirv, &t.wgsl);
@@ -1008,7 +1008,7 @@ fn param_gen_and_inputs() {
     };
     let t = translate(&p, Stage::Pixel, &opts).unwrap();
     assert!(t.wgsl.contains("@location(17) point_coord: vec2<f32>"), "{}", t.wgsl);
-    assert!(t.wgsl.contains("frag_pos.y / sys.res_scale, point_coord);"), "{}", t.wgsl);
+    assert!(t.wgsl.contains("frag_pos.y / sys.res_scale.y, point_coord);"), "{}", t.wgsl);
     spirv_val(&t.spirv, &t.wgsl);
 }
 
@@ -1178,13 +1178,14 @@ fn structured_fuzz_always_valid() {
     assert!(ops_seen.len() > 100, "{}", ops_seen.len());
 }
 
-/// The shaders' `SystemConstants` and the Rust struct agree: 176 bytes,
-/// the resolution scale fields last.
+/// The shaders' `SystemConstants` and the Rust struct agree: 192 bytes,
+/// the scale fields and the 21:9 UI squeeze last.
 #[test]
 fn system_constants_layout() {
-    assert_eq!(std::mem::size_of::<crate::SystemConstants>(), 176);
+    assert_eq!(std::mem::size_of::<crate::SystemConstants>(), 192);
+    assert_eq!(std::mem::offset_of!(crate::SystemConstants, ui_squeeze), 176);
     assert_eq!(std::mem::offset_of!(crate::SystemConstants, res_scale), 160);
-    assert_eq!(std::mem::offset_of!(crate::SystemConstants, scaled_textures), 164);
+    assert_eq!(std::mem::offset_of!(crate::SystemConstants, scaled_textures), 168);
     let d = crate::SystemConstants::default();
-    assert_eq!((d.res_scale, d.scaled_textures), (1.0, 0));
+    assert_eq!((d.res_scale, d.scaled_textures), ([1.0, 1.0], 0));
 }

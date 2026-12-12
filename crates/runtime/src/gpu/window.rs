@@ -234,6 +234,7 @@ impl Window {
                 self.rendered.push(self.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?);
             }
             self.extent = extent;
+            super::vk::set_window_size(extent.width, extent.height);
             self.format = format.format;
             self.dirty = true;
             if let Some(o) = self.overlay.as_mut() {

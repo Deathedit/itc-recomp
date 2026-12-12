@@ -70,24 +70,24 @@ fn panel_navigation_changes_settings() {
     assert!(is_open());
     assert!(o.build(1920, 1080));
     o.focus = [0, 0];
-    // Down to "Show stats" (row 6), right twice: Off -> Compact -> Full.
-    for _ in 0..6 {
+    // Down to "Show stats" (row 7), right twice: Off -> Compact -> Full.
+    for _ in 0..7 {
         o.move_focus(1);
     }
-    assert_eq!(o.focus[0], 6);
+    assert_eq!(o.focus[0], 7);
     o.change(1);
     assert_eq!(o.settings.show_stats, StatsMode::Compact);
     o.change(1);
     assert_eq!(o.settings.show_stats, StatsMode::Full);
     o.change(1);
     assert_eq!(o.settings.show_stats, StatsMode::Full);
-    // Master volume (row 8): left lowers by 5.
+    // Master volume (row 9): left lowers by 5.
     o.move_focus(2);
     o.change(-1);
     assert_eq!(o.settings.master_volume, 95);
     // A click on the "Compact" segment of Show stats.
     assert!(o.build(1920, 1080));
-    let (r, _) = *o.hits.iter().find(|(_, h)| *h == Hit::Seg(6, 1)).expect("Show stats segment drawn");
+    let (r, _) = *o.hits.iter().find(|(_, h)| *h == Hit::Seg(7, 1)).expect("Show stats segment drawn");
     o.click(r.x + 2.0, r.y + 2.0);
     assert_eq!(o.settings.show_stats, StatsMode::Compact);
     // Frame limit (row 2): all four rates, and no further.
@@ -98,6 +98,13 @@ fn panel_navigation_changes_settings() {
     }
     o.change(-1);
     assert_eq!(o.settings.frame_limit, FrameLimit::F120);
+    // Aspect ratio (row 5): 16:9 (default), 21:9.
+    o.focus = [5, 0];
+    assert_eq!(o.settings.aspect, super::settings::Aspect::Standard);
+    o.change(1);
+    assert_eq!(o.settings.aspect, super::settings::Aspect::Wide);
+    o.change(-1);
+    assert_eq!(o.settings.aspect, super::settings::Aspect::Standard);
     // Menu limit (row 3): 30 (default), 60.
     o.focus = [3, 0];
     assert_eq!(o.settings.menu_limit, super::settings::MenuLimit::F30);
@@ -310,4 +317,16 @@ fn f1_repeat_toggles_once() {
     assert!(key(Key::Escape, true) && is_open(), "a repeated Escape doesn't close it either");
     assert!(key(Key::F1, false));
     assert!(!is_open());
+}
+
+/// The aspect ratio is saved as "16:9"/"21:9"; files from before it load as 16:9.
+#[test]
+fn aspect_setting_file() {
+    use super::settings::{Aspect, Settings};
+    let s = Settings { aspect: Aspect::Wide, ..Settings::default() };
+    let text = toml::to_string(&s).unwrap();
+    assert!(text.contains("aspect = \"21:9\""), "{text}");
+    assert_eq!(toml::from_str::<Settings>(&text).unwrap().aspect, Aspect::Wide);
+    let old = text.lines().filter(|l| !l.starts_with("aspect")).collect::<Vec<_>>().join("\n");
+    assert_eq!(toml::from_str::<Settings>(&old).unwrap().aspect, Aspect::Standard);
 }

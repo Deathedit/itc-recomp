@@ -54,6 +54,7 @@ impl Renderer {
     /// Records and submits the copy of a front buffer whose bytes the shadow
     /// holds. None: the caller reads it from guest memory.
     pub(super) fn present_from_shadow(&mut self, f: &FrontBuffer) -> Result<Option<GpuFrame>> {
+        self.present_rt = self.resolve_src.get(&(f.base & 0x1FFF_FFFF)).map(|&k| (k, f.width));
         if !self.lazy_resolves() || f.base & 3 != 0 {
             return Ok(None);
         }
@@ -66,16 +67,16 @@ impl Renderer {
         }
         // At a resolution scale, the front buffer's scaled surface when it
         // has one (the frame at the scaled size).
-        let scaled = (self.scale > 1)
+        let scaled = (!self.scale.is_one())
             .then(|| self.scaled_surface(f.base))
             .flatten()
             .filter(|s| s.pitch == f.pitch && s.log_bpp == 2 && s.tiled == f.tiled && f.height <= s.rows && f.width <= s.pitch)
             .map(|s| (s.buffer, s.scale));
         let (src, q, src_word) = match scaled {
             Some((buffer, q)) => (Some(buffer), q, 0),
-            None => (None, 1, f.base / 4),
+            None => (None, Scale::ONE, f.base / 4),
         };
-        let (width, height) = (f.width * q, f.height * q);
+        let (width, height) = (q.w(f.width), q.h(f.height));
         let words = (width * height) as usize;
         let Some(slot) = self.present_slot(words)? else {
             return Ok(None);
@@ -87,7 +88,7 @@ impl Renderer {
         unsafe { self.gpu.device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, self.resolve_cs.as_ref().unwrap().untile_pipeline) };
         let params = UntileParams {
             src_word,
-            pitch: f.pitch * q,
+            pitch: q.w(f.pitch),
             width,
             height,
             tiled: f.tiled as u32,

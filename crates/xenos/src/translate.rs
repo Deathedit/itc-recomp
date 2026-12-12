@@ -970,7 +970,8 @@ impl<'a> Gen<'a> {
             self.line(&format!("let td = {cty}(textureDimensions({tex}));"));
             // In the game's texels (unnormalised coordinates, offsets,
             // weights): a texture at the resolution scale is that many times td.
-            self.line(&format!("let tdl = td / tex_scale({slot}u);"));
+            let ts = if cty == "vec3<f32>" { format!("vec3<f32>(tex_scale({slot}u), 1.0)") } else { format!("tex_scale({slot}u)") };
+            self.line(&format!("let tdl = td / {ts};"));
             if f.tf_denorm() {
                 if dim == 0 {
                     self.line("tc.x = tc.x / tdl.x;");
@@ -1469,7 +1470,7 @@ impl<'a> Gen<'a> {
                 };
                 let _ = writeln!(
                     l,
-                    "    {} = vec4<f32>(frag_pos.x / sys.res_scale * select(-1.0, 1.0, front_facing), frag_pos.y / sys.res_scale, {zw});",
+                    "    {} = vec4<f32>(vpos_x(frag_pos.x) * select(-1.0, 1.0, front_facing), frag_pos.y / sys.res_scale.y, {zw});",
                     r((p as u32).min(63), self.reg_array)
                 );
             }
@@ -1529,6 +1530,9 @@ impl<'a> Gen<'a> {
             if ct_written & 1 != 0 {
                 w += ALPHA_TEST;
             }
+            if ct_written & 1 != 0 {
+                let _ = writeln!(w, "    if ((sys.flags & {}u) != 0u) {{ killed = false; oc0 = vec4<f32>(0.0, 0.0, 0.0, 1.0); }}", crate::FLAG_UI_FILL);
+            }
             w += "    if (killed) { discard; }\n";
             if has_out {
                 w += "    var out: PsOut;\n";
@@ -1573,6 +1577,12 @@ impl<'a> Gen<'a> {
                 crate::FLAG_W_IS_RCP
             );
             w += "    out.pos = vec4<f32>(p.xyz * sys.ndc_scale.xyz + sys.ndc_offset.xyz * p.w, p.w);\n";
+            // 2D UI in a 21:9 frame: narrowed to 16:9 about the centre.
+            let _ = writeln!(
+                w,
+                "    if (sys.ui_squeeze.x != 0.0) {{\n        let ux = out.pos.x / out.pos.w;\n        let edge = abs(ux - sys.ui_squeeze.z) <= sys.ui_squeeze.y || abs(ux - sys.ui_squeeze.w) <= sys.ui_squeeze.y;\n        if ((sys.flags & {}u) == 0u || !edge) {{\n            let uc = (sys.ui_squeeze.z + sys.ui_squeeze.w) * 0.5;\n            out.pos.x = (uc + (ux - uc) / sys.ui_squeeze.x) * out.pos.w;\n        }}\n    }}",
+                crate::FLAG_UI_EDGES
+            );
             for i in 0..16 {
                 let _ = writeln!(w, "    out.o{i} = o{i};");
             }
@@ -1626,9 +1636,10 @@ struct SystemConstants {
     color_clamp: array<vec4<f32>, 4>,
     point_size_xy: vec2<f32>,
     point_minmax: vec2<f32>,
-    res_scale: f32,
+    res_scale: vec2<f32>,
     scaled_textures: u32,
-    pad2: vec2<f32>,
+    ui_centre: f32,
+    ui_squeeze: vec4<f32>,
 }
 
 @group(0) @binding(0) var<storage, read> mem: array<u32>;
@@ -1637,10 +1648,18 @@ struct SystemConstants {
 @group(0) @binding(3) var<uniform> fk: array<vec4<u32>, 48>;
 @group(0) @binding(4) var<uniform> sys: SystemConstants;
 
-// Texture slots bound at the resolution scale: their sizes in the game's
-// texels are the image's over this.
-fn tex_scale(slot: u32) -> f32 {
-    return select(1.0, sys.res_scale, ((sys.scaled_textures >> slot) & 1u) != 0u);
+// Texture slots bound at the render scale: their sizes in the game's
+// texels are the image's over this (per axis: x is wider in 21:9 frames).
+fn tex_scale(slot: u32) -> vec2<f32> {
+    return select(vec2<f32>(1.0), sys.res_scale, ((sys.scaled_textures >> slot) & 1u) != 0u);
+}
+
+// A pixel's x in the game's pixels (vPos); narrowed about the frame's centre
+// like the geometry in 2D UI draws of a 21:9 frame.
+fn vpos_x(x: f32) -> f32 {
+    let gx = x / sys.res_scale.x;
+    if (sys.ui_squeeze.x == 0.0) { return gx; }
+    return sys.ui_centre + (gx - sys.ui_centre) * sys.ui_squeeze.x;
 }
 "#;
 

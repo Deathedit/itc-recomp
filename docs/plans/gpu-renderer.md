@@ -161,10 +161,32 @@ draws are counted and skipped and resolves fill their destination with the last 
   boundary: the GPU is waited for and every target, scaled surface and scaled texture is dropped (the
   game redraws them; no glitched frame seen). Surfaces another base overlaps are dropped; unused ones
   are freed after 600 frames.
+- **21:9 gameplay** (overlay "Aspect ratio" 16:9 / 21:9, `ITC_ASPECT=16:9|21:9|<ratio>`; needs the
+  mirror). Only gameplay frames (scene 826032DC == 1: races and free roam) are wide; menus, loading,
+  movies and the HUD stay 16:9. The scale is per axis (`Scale { x32, y }`: x in 32nds): a wide frame
+  draws every render target `a` times wider in x, a = the window's aspect over 16:9, clamped to
+  42/32..43/32 (21:9 = 2.33:1 to 2.4:1; headless 42/32). The resolution scale machinery does the rest
+  per axis (viewport, scissor, clears, resolves averaging fractional column blocks into the 1x shadow,
+  scaled surfaces and textures, `res_scale` and vPos), so guest memory still holds a 16:9 image (the
+  wide one squeezed) and the swap presents the scaled surface: 1680x720 at 1x. The frame decides at
+  each swap (`wide_wanted`), so a switch lands at a scene change, behind a loading screen.
+  - **Camera** (`game/widescreen.rs`, hook on `sub_825932E8`, the projection build): for the main
+    camera objects 826BAC00 / 826BAE50 its aspect argument is multiplied by `a` for the call, so the
+    race shows more of the world at the sides at the same vertical view. Shadow, reflection and
+    other cameras keep theirs. No pop-in seen at the edges (the game culls with the same matrix).
+  - **2D UI**: draws into the target resolved into the presented front buffer that sample no scaled
+    texture at least half the frame wide (the scene composite) are narrowed by `1/a` about the
+    frame's centre in the vertex shader (`SystemConstants::ui_squeeze`), with vPos narrowed alike
+    (`ui_centre`) and the scissor's inner edges too. HUD parts drawn to textures first (the minimap,
+    320 wide) are narrower than half the frame, so they count as UI. Translucent draws keep vertices
+    within 4 game pixels of the frame's edges in place (`FLAG_UI_EDGES`: fades and the pause menu's
+    band cover the whole frame). Opaque draws are drawn twice: first a black copy with the edge rule
+    (`FLAG_UI_FILL`: the pillarbox), then narrowed.
 
 ## Environment
 - `ITC_DUMP_SHADERS=dir`: `vs_/ps_<hash>.bin` (host-order u32 microcode) and the translated `.wgsl`.
-- `ITC_LOG_DRAWS=N`: the register state of the first N draws/resolves.
+- `ITC_LOG_DRAWS=[frame:]N`: the register state of the first N draws/resolves (from presented frame
+  `frame` on).
 - `ITC_TEST_SHADERS=1`: built-in shaders instead of translation (clears from vertex data; other draws
   as a quad sampling texture slot 0); `ITC_TEST_COLOR=r,g,b,a` paints rectangle lists.
 - `ITC_VK_VALIDATION=1`: Khronos validation layer. `ITC_NO_RENDERER`, `ITC_NO_HOST_IMPORT`,
@@ -247,6 +269,10 @@ CP per-draw work (2026-12-12, notes.md "Renderer performance, round 3"), race fr
 - **First-use stalls** (up to 276 ms with a cold driver cache): graphics pipeline libraries, a
   persistent pipeline cache and a shader pack built from the game's archives. Plan:
   `docs/plans/pipeline-libraries.md`.
+- 21:9: elements the game anchors to 3D points (none seen in the first race) are narrowed like the
+  rest of the UI; 2D drawn into other targets and then composited with the scene (none seen) would
+  be wide. Live switching from the overlay mid-race uses the resolution scale's switch but hasn't
+  been run in a window yet; free roam not checked.
 - Resolution scale: 8/16 bpp resolve destinations have no scaled surface (sampled at 1x); textures
   with mips, packed mips, cubes, arrays or blocks other than 1x1 over a resolved range load at 1x;
   a texture fetched at an offset into a surface (not its base) loads at 1x.

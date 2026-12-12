@@ -80,9 +80,11 @@ We port the logic to Rust; we don't link or run it.
   0 otherwise, as before).
 
 ## Additions from the renderer stream: resolution scale (2026-12-12)
-- `SystemConstants` grows to 176 bytes: after `point_minmax`, `res_scale: f32` (the renderer's
-  resolution scale, 1.0 by default), `scaled_textures: u32` (bit i: texture fetch slot i is bound at
-  `res_scale` times its size) and `_pad2: [f32; 2]`.
+- `SystemConstants` grows to 192 bytes: after `point_minmax`, `res_scale: [f32; 2]` (the renderer's
+  scale per axis, x also times the 21:9 widening; 1.0 by default), `scaled_textures: u32` (bit i:
+  texture fetch slot i is bound at `res_scale` times its size), `ui_centre: f32` and
+  `ui_squeeze: [f32; 4]` (2D UI narrowed to 16:9 in 21:9 frames, with `FLAG_UI_EDGES` = 4 and
+  `FLAG_UI_FILL` = 8; see `crates/xenos/src/lib.rs`).
 - The translator divides `textureDimensions` by `tex_scale(slot)` (`res_scale` for scaled slots, else
   1) where it means game texels: unnormalised coordinates, texel offsets and getWeights (`tdl`). The
   point-filter snap and getCompTexLOD keep the image's size. vPos (param_gen x/y) is divided by

@@ -1,9 +1,10 @@
-//! Resolution scale above 1x: render targets are `scale` times the game's
-//! size (`RenderTarget::scale`). A resolve still writes the 1x texels into
+//! Resolution scale above 1x, or a 21:9 frame: render targets are `scale`
+//! times the game's size (`RenderTarget::scale`, x and y apart). A resolve still writes the 1x texels into
 //! the shadow (each the average of its block), so everything that reads
-//! guest memory sees what it would at 1x. It also writes a **scaled
-//! surface**: the same destination laid out at `scale` times its pitch and
-//! rows, in its own device-local buffer. Textures that are exactly such a
+//! guest memory sees what it would at 1x (in a 21:9 frame, the picture
+//! squeezed into the game's width). It also writes a **scaled surface**:
+//! the same destination laid out at `scale` times its pitch and rows, in
+//! its own device-local buffer. Textures that are exactly such a
 //! destination, and the swap's front buffer, are loaded from it at the
 //! scaled size while the CPU hasn't written its memory since.
 
@@ -17,7 +18,7 @@ pub(super) struct ScaledSurface {
     pub(super) log_bpp: u32,
     pub(super) tiled: bool,
     pub(super) endian: u32,
-    pub(super) scale: u32,
+    pub(super) scale: Scale,
     /// The 1x guest range of the whole surface (physical).
     pub(super) start: u32,
     pub(super) end: u32,
@@ -35,6 +36,11 @@ pub(super) struct ScaledSurface {
 impl ScaledSurface {
     pub(super) fn memory(&self) -> vk::DeviceMemory {
         self.memory
+    }
+
+    /// Texels per row of the buffer.
+    pub(super) fn host_pitch(&self) -> u32 {
+        self.scale.w(self.pitch)
     }
 }
 
@@ -67,12 +73,14 @@ impl Renderer {
         }
         let buffer = self.scaled[&base].buffer;
         let mut sp = *p;
-        sp.src = [p.src[0] * q as i32, p.src[1] * q as i32];
-        sp.dst = [p.dst[0] * q, p.dst[1] * q];
-        sp.size = [p.size[0] * q, p.size[1] * q];
-        sp.pitch = p.pitch * q;
+        let (sx0, sx1) = q.cols(p.src[0], p.src[0] + p.size[0] as i32);
+        sp.src = [sx0, p.src[1] * q.y as i32];
+        sp.dst = [q.col(p.dst[0] as i32) as u32, p.dst[1] * q.y];
+        sp.size = [(sx1 - sx0) as u32, q.h(p.size[1])];
+        sp.pitch = q.w(p.pitch);
         sp.dest_word = 0;
         sp.res = 1;
+        sp.res_x = 1.0;
         self.dispatch_resolve(&sp, buffer, src_key, depth, samples)?;
         // CPU writes from now on make it stale.
         let g = watch::snapshot();
@@ -94,7 +102,7 @@ impl Renderer {
         let q = self.scale;
         let (start, end, _) = resolve::dest_span(base, pitch, rows, tiled, 1 << log_bpp, (0, 0, pitch, rows));
         let overlapping: Vec<u32> = self.scaled.iter().filter(|(b, s)| **b != base && s.start < end && start < s.end).map(|(b, _)| *b).collect();
-        let size = (pitch * q).next_multiple_of(32) as u64 * (rows * q) as u64 * (1u64 << log_bpp);
+        let size = q.w(pitch).next_multiple_of(32) as u64 * q.h(rows) as u64 * (1u64 << log_bpp);
         let (buffer, memory) = self.gpu.device_buffer(size, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)?;
         self.begin()?;
         self.end_pass();
@@ -121,7 +129,7 @@ impl Renderer {
         if !self.logged.contains("scaled surfaces") {
             self.log_once("scaled surfaces".into());
         }
-        tracing::debug!("[vk] scaled surface {base:08X}: {pitch}x{rows} at {q}x, {} bpp, {} KiB", 8 << log_bpp, size >> 10);
+        tracing::debug!("[vk] scaled surface {base:08X}: {pitch}x{rows} at {q}, {} bpp, {} KiB", 8 << log_bpp, size >> 10);
         Ok(())
     }
 
@@ -169,7 +177,7 @@ impl Renderer {
                 d.free_memory(memory, None);
             }
         }
-        let keys: Vec<TexKey> = self.textures.keys().filter(|k| k.scale > 1).copied().collect();
+        let keys: Vec<TexKey> = self.textures.keys().filter(|k| !k.scale.is_one()).copied().collect();
         for k in keys {
             let t = self.textures.remove(&k).unwrap();
             unsafe {
@@ -197,12 +205,12 @@ impl Renderer {
         if s.pitch != t.pitch || s.tiled != t.tiled || s.endian != t.endian || (1u32 << s.log_bpp) != i.bpb || t.width > s.pitch || t.height > s.rows {
             return Ok(None);
         }
-        let (buffer, version) = (s.buffer, s.version);
+        let (buffer, version, host_pitch) = (s.buffer, s.version, s.host_pitch());
         let mut st = *t;
         st.base = 0;
-        st.width *= q;
-        st.height *= q;
-        st.pitch *= q;
+        st.width = q.w(t.width);
+        st.height = q.h(t.height);
+        st.pitch = host_pitch;
         let Ok(sl) = texture::layout(&st) else { return Ok(None) };
         if !self.gpu_untile_ok_scaled(&sl) {
             return Ok(None);

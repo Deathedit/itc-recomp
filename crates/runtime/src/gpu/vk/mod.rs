@@ -87,6 +87,57 @@ fn msaa_switch_schedule(frame: u64) {
 static RES_SETTING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 pub const MAX_SCALE: u32 = 4;
 
+/// Host pixels per game pixel. `y` is the resolution scale; `x` is that
+/// times the 21:9 widening of gameplay frames, in 32nds so keys compare
+/// exactly. Positions map to `floor(x * scale)`, sizes round up.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) struct Scale {
+    x32: u32,
+    pub(super) y: u32,
+}
+
+impl Scale {
+    pub(super) const ONE: Scale = Scale { x32: 32, y: 1 };
+
+    /// Resolution scale `res`, x widened by `wide32` / 32.
+    fn new(res: u32, wide32: u32) -> Scale {
+        Scale { x32: res * wide32, y: res }
+    }
+
+    pub(super) fn is_one(self) -> bool {
+        self == Self::ONE
+    }
+
+    pub(super) fn x(self) -> f32 {
+        self.x32 as f32 / 32.0
+    }
+
+    /// Host columns for `w` game columns.
+    pub(super) fn w(self, w: u32) -> u32 {
+        (w as u64 * self.x32 as u64).div_ceil(32) as u32
+    }
+
+    /// The host column game column `x` starts at.
+    pub(super) fn col(self, x: i32) -> i32 {
+        (x as i64 * self.x32 as i64).div_euclid(32) as i32
+    }
+
+    /// The host column range for game columns `x0..x1` (start down, end up).
+    pub(super) fn cols(self, x0: i32, x1: i32) -> (i32, i32) {
+        (self.col(x0), (x1 as i64 * self.x32 as i64 + 31).div_euclid(32) as i32)
+    }
+
+    pub(super) fn h(self, h: u32) -> u32 {
+        h * self.y
+    }
+}
+
+impl std::fmt::Display for Scale {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        if self.x32 == 32 * self.y { write!(f, "{}x", self.y) } else { write!(f, "{}x{}", self.x(), self.y) }
+    }
+}
+
 pub fn set_resolution_setting(scale: u32) {
     RES_SETTING.store(scale.clamp(1, MAX_SCALE), Ordering::Relaxed);
 }
@@ -107,6 +158,63 @@ fn res_wanted() -> u32 {
         return 1;
     }
     s
+}
+
+/// The overlay's Settings > Aspect ratio: 21:9 widens gameplay frames
+/// (races and free roam; menus, movies and the 2D UI stay 16:9) to the
+/// window's ultrawide shape. Applied at the next frame boundary.
+static WIDE_SETTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The widening for the window, in 32nds of 16:9's width: 42 (21:9) to
+/// 43 (2.39:1, which also serves 2.37 and 2.4 within a few pixels).
+static WINDOW_WIDE32: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(42);
+
+pub fn set_aspect_setting(wide: bool) {
+    WIDE_SETTING.store(wide, Ordering::Relaxed);
+}
+
+/// The window's size (the presenter calls this when it changes).
+pub fn set_window_size(width: u32, height: u32) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let w32 = (width as f64 / height as f64 / (16.0 / 9.0) * 32.0).round() as u32;
+    WINDOW_WIDE32.store(w32.clamp(42, 43), Ordering::Relaxed);
+}
+
+/// `ITC_ASPECT=16:9|21:9|<ratio>` wins over the setting and the window
+/// (a ratio such as 2.39 widens to it, 1.78 to 2.67, for tests).
+fn aspect_env() -> Option<u32> {
+    static ENV: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
+        let v = std::env::var("ITC_ASPECT").ok()?;
+        let r = match v.trim() {
+            "16:9" => 16.0 / 9.0,
+            "21:9" => 21.0 / 9.0,
+            t => t.parse::<f64>().ok()?,
+        };
+        Some(((r / (16.0 / 9.0) * 32.0).round() as u32).clamp(32, 64))
+    })
+}
+
+/// The x widening (32nds) the next frame wants: above 32 only in gameplay,
+/// with the D3D mirror.
+fn wide_wanted() -> u32 {
+    let w = aspect_env().unwrap_or_else(|| if WIDE_SETTING.load(Ordering::Relaxed) { WINDOW_WIDE32.load(Ordering::Relaxed) } else { 32 });
+    if w == 32 || !crate::game::framerate::in_gameplay() {
+        return 32;
+    }
+    if !crate::d3d::mirror() {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| tracing::warn!("[vk] 21:9 needs the D3D mirror (ITC_D3D_MIRROR=0): staying at 16:9"));
+        return 32;
+    }
+    w
+}
+
+/// The widening gameplay frames get now (1: none); the camera follows it
+/// (`game::widescreen`).
+pub fn gameplay_widening() -> f32 {
+    wide_wanted() as f32 / 32.0
 }
 
 /// `ITC_RES_SWITCH=frame:scale,...`: sets the Resolution setting at those
@@ -169,8 +277,9 @@ struct RenderTarget {
     /// MSAA off).
     samples: u32,
     /// The image is `scale` times `width` x `height` (the resolution
-    /// scale); everything else counts in the game's pixels.
-    scale: u32,
+    /// scale, x wider in 21:9 frames); everything else counts in the game's
+    /// pixels.
+    scale: Scale,
     edram: edram::Use,
 }
 
@@ -238,8 +347,8 @@ struct TexKey {
     packed: bool,
     levels: u32,
     signed: bool,
-    /// 1, or the resolution scale of a texture loaded from a scaled surface.
-    scale: u32,
+    /// One, or the scale of a texture loaded from a scaled surface.
+    scale: Scale,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -313,7 +422,7 @@ struct Readback {
     format: vk::Format,
     /// Copied from a scaled target: `scale` x the size; each texel takes
     /// its block's first pixel.
-    scale: u32,
+    scale: Scale,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -480,8 +589,9 @@ struct ResolveParams {
     log_bpp: u32,
     /// Multisampled sources: host samples averaged (bit i = sample i).
     samples: u32,
-    /// Source pixels per destination texel per axis (the resolution scale).
+    /// Source pixels per destination texel: rows and columns (the scale).
     res: u32,
+    res_x: f32,
 }
 
 pub struct Renderer {
@@ -575,6 +685,15 @@ pub struct Renderer {
     scaled_version: u64,
     /// The current draw's texture fetch slots bound from scaled surfaces.
     scaled_slots: u32,
+    /// The widest of those, in the game's texels (a scene image: at least
+    /// half the frame; HUD parts drawn to textures, such as the minimap,
+    /// are narrower).
+    scaled_width: u32,
+    /// The render target resolved into each resolve destination last (by
+    /// destination base), and the one resolved into the presented front
+    /// buffer, with that frame's width: the 2D UI is drawn there.
+    resolve_src: HashMap<u32, RtKey>,
+    present_rt: Option<(RtKey, u32)>,
     hazards: hazards::Hazards,
     frame: u64,
     stats: Stats,
@@ -605,8 +724,8 @@ pub struct Renderer {
     msaa: bool,
     /// The device and the compute resolve can do multisampled targets.
     msaa_capable: bool,
-    /// The resolution scale render targets have now (`res_wanted`).
-    scale: u32,
+    /// The scale render targets have now (`scale_wanted`).
+    scale: Scale,
     /// EDRAM transfers across formats and sample counts (None: overlaps
     /// of different formats are only counted).
     transfer: Option<edram::Transfer>,
@@ -1115,6 +1234,9 @@ impl Renderer {
                 scaled_dead: Vec::new(),
                 scaled_version: 0,
                 scaled_slots: 0,
+                scaled_width: 0,
+                resolve_src: HashMap::default(),
+                present_rt: None,
                 index_cache: if index_cache::enabled() {
                     index_cache::IndexCache::new(&gpu).map_err(|e| tracing::warn!("[vk] no index cache: {e:#}")).ok()
                 } else {
@@ -1143,7 +1265,7 @@ impl Renderer {
                 prims: [[0; 2]; 32],
                 msaa,
                 msaa_capable,
-                scale: res_wanted(),
+                scale: Scale::new(res_wanted(), 32),
                 transfer,
                 overlaps_converted: 0,
                 overlay_timer: crate::overlay::vk::GpuTimer::new(&gpu.instance, gpu._physical, gpu.family, &gpu.device),
@@ -1451,16 +1573,18 @@ impl Renderer {
         for rb in std::mem::take(&mut self.readbacks) {
             let bpp = format_bytes(rb.format) as usize;
             let base = unsafe { self.readback.ptr.add(rb.offset as usize) };
-            let q = rb.scale.max(1) as i64;
-            let data = unsafe { std::slice::from_raw_parts(base, (rb.width as usize * rb.height as usize) * (q * q) as usize * bpp) };
+            let q = rb.scale;
             let (x0, y0, _, _) = rb.resolve.rect;
+            let (hx0, hx1) = q.cols(x0, x0 + rb.width as i32);
+            let row = (hx1 - hx0) as i64;
+            let data = unsafe { std::slice::from_raw_parts(base, row as usize * q.h(rb.height) as usize * bpp) };
             let (w, h) = (rb.width as i64, rb.height as i64);
             resolve::write_rect(&rb.resolve, |x, y| {
                 let (sx, sy) = (x as i64 - x0 as i64, y as i64 - y0 as i64);
                 if sx < 0 || sy < 0 || sx >= w || sy >= h {
                     return [0.0; 4];
                 }
-                let i = (sy * q * w * q + sx * q) as usize * bpp;
+                let i = (sy * q.y as i64 * row + (q.col(x as i32) - hx0) as i64) as usize * bpp;
                 decode_texel(rb.format, &data[i..i + bpp])
             });
         }
@@ -1496,7 +1620,7 @@ impl Renderer {
         for key in keys {
             let o = self.rts.remove(&key).unwrap();
             self.render_target(key)?;
-            if o.edram.rows > 0 && self.transfer.is_some() && self.scale == 1 {
+            if o.edram.rows > 0 && self.transfer.is_some() && self.scale.is_one() {
                 let (lo, hi) = edram::tile_range(&key, o.edram.rows);
                 let to = self.rts[&key].side();
                 if self.edram_transfer_sides(key, o.side(), key, to, lo, hi)? {
@@ -1536,7 +1660,7 @@ impl Renderer {
     /// at the new scale, created on its next use. Contents aren't carried
     /// over (one frame may show it). Runs at a frame boundary; waits once
     /// for the GPU before freeing the old images.
-    fn switch_scale(&mut self, scale: u32) -> Result<()> {
+    fn switch_scale(&mut self, scale: Scale) -> Result<()> {
         let t0 = std::time::Instant::now();
         self.begin()?;
         self.end_pass();
@@ -1562,7 +1686,7 @@ impl Renderer {
             }
         }
         tracing::info!(
-            "[vk] resolution {from}x -> {scale}x at frame {}: {} targets dropped in {:.1} ms",
+            "[vk] scale {from} -> {scale} at frame {}: {} targets dropped in {:.1} ms",
             self.frame,
             old.len(),
             t0.elapsed().as_secs_f64() * 1000.0
@@ -1575,8 +1699,8 @@ impl Renderer {
             let (w, h) = Self::rt_size(&key);
             let scale = self.scale;
             let max = self.gpu.limits.max_image_dimension2_d;
-            if w * scale > max || h * scale > max {
-                return Err(anyhow!("render target {key:X?} at {scale}x ({}x{}) is over the device's {max}", w * scale, h * scale));
+            if scale.w(w) > max || scale.h(h) > max {
+                return Err(anyhow!("render target {key:X?} at {scale} ({}x{}) is over the device's {max}", scale.w(w), scale.h(h)));
             }
             let (format, usage, aspect) = if key.is_depth() {
                 (
@@ -1591,7 +1715,7 @@ impl Renderer {
             let mutable = format == vk::Format::R8G8B8A8_UNORM;
             let flags = if mutable { vk::ImageCreateFlags::MUTABLE_FORMAT } else { vk::ImageCreateFlags::empty() };
             let samples = if self.msaa { 1 << key.msaa.min(2) } else { 1 };
-            let (image, memory, view) = self.gpu.image_aspect(format, w * scale, h * scale, samples, usage, aspect, flags)?;
+            let (image, memory, view) = self.gpu.image_aspect(format, scale.w(w), scale.h(h), samples, usage, aspect, flags)?;
             let sub_view = |format: vk::Format, aspect: vk::ImageAspectFlags| unsafe {
                 self.gpu.device.create_image_view(
                     &vk::ImageViewCreateInfo::default()
@@ -1626,7 +1750,7 @@ impl Renderer {
                 }
             }
             self.barrier();
-            tracing::info!("[vk] render target {key:X?}: {format:?} {w}x{h}, {samples} sample(s){}", if scale > 1 { format!(", at {scale}x") } else { String::new() });
+            tracing::info!("[vk] render target {key:X?}: {format:?} {w}x{h}, {samples} sample(s){}", if !scale.is_one() { format!(", at {scale}") } else { String::new() });
             self.rts.insert(
                 key,
                 RenderTarget {
@@ -1757,7 +1881,7 @@ impl Renderer {
             if let Some(k) = c {
                 let rt = &self.rts[k];
                 a = a.image_view(if key.gamma[i] && rt.srgb_view != vk::ImageView::null() { rt.srgb_view } else { rt.view });
-                (w, h) = (w.min(rt.width * rt.scale), h.min(rt.height * rt.scale));
+                (w, h) = (w.min(rt.scale.w(rt.width)), h.min(rt.scale.h(rt.height)));
             }
             colors.push(a);
         }
@@ -1769,7 +1893,7 @@ impl Renderer {
                 .image_layout(vk::ImageLayout::GENERAL)
                 .load_op(vk::AttachmentLoadOp::LOAD)
                 .store_op(vk::AttachmentStoreOp::STORE);
-            (w, h) = (w.min(rt.width * rt.scale), h.min(rt.height * rt.scale));
+            (w, h) = (w.min(rt.scale.w(rt.width)), h.min(rt.scale.h(rt.height)));
         }
         let mut info = vk::RenderingInfo::default()
             .render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: w, height: h } })
@@ -1909,12 +2033,13 @@ impl Renderer {
             packed: t.packed_mips,
             levels: layout.level_count(),
             signed,
-            scale: 1,
+            scale: Scale::ONE,
         };
-        if self.scale > 1
+        if !self.scale.is_one()
             && let Some(skey) = self.scaled_texture(&t, layout, key, signed)?
         {
             self.scaled_slots |= 1 << slot;
+            self.scaled_width = self.scaled_width.max(t.width);
             return self.texture_view(skey, &t);
         }
         let ranges: &[(u32, u32)] = &memo.1;
@@ -2338,6 +2463,16 @@ impl Renderer {
         }
     }
 
+    /// For a draw into `target` in a 21:9 frame, if it is 2D UI (into the
+    /// presented target, sampling no scaled texture at least half the
+    /// frame's width: the scene composite is not UI): (the widening, the
+    /// frame's centre column in game pixels).
+    fn ui_squeeze(&self, target: RtKey) -> Option<(f32, f32)> {
+        let a = self.scale.x() / self.scale.y as f32;
+        let (rt, width) = self.present_rt?;
+        (a != 1.0 && rt == target && self.scaled_width * 2 < width).then_some((a, width as f32 / 2.0))
+    }
+
     /// The viewport for a target of `tw` x `th`: 8192 square (a power of two,
     /// so pixels to NDC and back is exact up to the offset) when the device
     /// allows it, else the target size.
@@ -2345,7 +2480,7 @@ impl Renderer {
     fn viewport_size(&self, tw: u32, th: u32) -> (u32, u32) {
         const V: u32 = 8192;
         let l = &self.gpu.limits;
-        let vs = V * self.scale;
+        let vs = self.scale.w(V).max(self.scale.h(V));
         if l.max_viewport_dimensions[0] >= vs && l.max_viewport_dimensions[1] >= vs && l.viewport_bounds_range[1] >= vs as f32 && tw <= V && th <= V {
             (V, V)
         } else {
@@ -2516,6 +2651,7 @@ impl Renderer {
 
         // Vertex data (mirror path) and textures.
         self.scaled_slots = 0;
+        self.scaled_width = 0;
         // Reused across draws (no allocation per draw).
         let mut tex_bindings = std::mem::take(&mut self.scratch_bindings);
         tex_bindings.clear();
@@ -2589,24 +2725,39 @@ impl Renderer {
         let tc = fine_timers().then(std::time::Instant::now);
         let (vw, vh) = self.viewport_size(tw, th);
         let (ndc_scale, ndc_offset) = regs::ndc_transform(regs, vw, vh);
+        // A 21:9 frame: the 2D UI (draws into the presented target that
+        // sample no widened scene image) stays 16:9, narrowed about the frame's
+        // centre by the vertex shader. Translucent layers keep vertices at
+        // the frame's edges there (fades cover the frame); opaque ones are
+        // drawn over a black copy that does (pillarboxed loading screens).
+        let squeeze = self.ui_squeeze(first);
+        let opaque_ui = squeeze.is_some() && regs[regs::RB_BLENDCONTROL0 as usize] == 0x0001_0001;
+        let ui_squeeze = squeeze.map_or([0.0; 4], |(a, c)| {
+            let ndc = |x: f32| x * 2.0 / vw as f32 - 1.0;
+            // Edge vertices: within 4 guest pixels of the frame's edges.
+            [a, 8.0 / vw as f32, ndc(0.0), ndc(2.0 * c)]
+        });
         let cc = ColorControl::decode(regs[regs::RB_COLORCONTROL as usize]);
         let (point_xy, point_minmax) = draw::point_sizes(regs);
         let mut sys = xenos::SystemConstants {
             ndc_scale,
             ndc_offset,
-            flags: if shader_signs { xenos::FLAG_TEXTURE_SIGNS } else { 0 },
+            flags: if shader_signs { xenos::FLAG_TEXTURE_SIGNS } else { 0 } | if squeeze.is_some() && !opaque_ui { xenos::FLAG_UI_EDGES } else { 0 },
             alpha_func: if cc.alpha_test { cc.alpha_func } else { 7 },
             alpha_ref: regs::f(regs, regs::RB_ALPHA_REF),
             point_size: ((regs[regs::PA_SU_POINT_SIZE as usize] & 0xFFFF) as f32 / 8.0).max(1.0),
-            target_size: [vw as f32, vh as f32],
+            // Point sprites are sized against this: wider in x by the frame's
+            // x/y scale ratio, so they stay square in a 21:9 frame.
+            target_size: [vw as f32 * (self.scale.x() / self.scale.y as f32), vh as f32],
             _pad: [0.0; 2],
             color_exp_scale: exp_scale,
             color_clamp: clamps,
             point_size_xy: point_xy,
             point_minmax,
-            res_scale: self.scale as f32,
+            res_scale: [self.scale.x(), self.scale.y as f32],
+            ui_squeeze,
             scaled_textures: self.scaled_slots,
-            _pad2: [0.0; 2],
+            ui_centre: squeeze.map_or(0.0, |(_, c)| c),
         };
         if self.test_modules.is_some() {
             if textured_test {
@@ -2631,6 +2782,8 @@ impl Renderer {
             }
             test_floats = Some(floats);
         }
+        // The pillarbox pass under an opaque 2D draw (its system constants).
+        let fill_sys = opaque_ui.then(|| xenos::SystemConstants { flags: sys.flags | xenos::FLAG_UI_EDGES | xenos::FLAG_UI_FILL, ..sys });
         // The register file is host-order (little-endian) dwords: the blocks
         // are its bytes, not copies.
         let sys_bytes = unsafe { std::slice::from_raw_parts(&sys as *const _ as *const u8, std::mem::size_of::<xenos::SystemConstants>()) };
@@ -2645,7 +2798,7 @@ impl Renderer {
             index_cache::Indices::Ring(v) => unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) },
             index_cache::Indices::Cached { .. } => &[],
         };
-        let need = 4 * self.ubo_align + 8192 + 1024 + index_bytes.len() as u64 + 64;
+        let need = 5 * self.ubo_align + 8192 + 1024 + index_bytes.len() as u64 + 64;
         if self.ensure_ring(need)? {
             return self.try_draw(regs, shaders, packet);
         }
@@ -2745,11 +2898,22 @@ impl Renderer {
         }
         let (ax0, ay0, ax1, ay1, _) =
             regs::scissor(regs[regs::PA_SC_SCREEN_SCISSOR_TL as usize], regs[regs::PA_SC_SCREEN_SCISSOR_BR as usize]);
+        // Scissor edges inside the frame narrow with the UI; the frame's own
+        // edges stay (edge vertices and the pillarbox reach them).
+        let (x0, x1) = match squeeze {
+            Some((a, c)) => {
+                let w = 2.0 * c;
+                let x0 = if x0 as f32 <= 0.0 { x0 } else { ((x0 as f32 - c) / a + c).floor() as i32 };
+                let x1 = if x1 as f32 >= w { x1 } else { ((x1 as f32 - c) / a + c).ceil() as i32 };
+                (x0, x1)
+            }
+            None => (x0, x1),
+        };
         let (x0, y0) = (x0.max(ax0).clamp(0, tw as i32), y0.max(ay0).clamp(0, th as i32));
         let (x1, y1) = (x1.min(ax1).clamp(x0, tw as i32), y1.min(ay1).clamp(y0, th as i32));
         // The image's pixels from here on (the resolution scale).
         let sc_ = self.scale;
-        let (svw, svh) = (vw * sc_, vh * sc_);
+        let (svw, svh) = (sc_.w(vw), sc_.h(vh));
         if self.tracked_pass != Some(pass) {
             self.flush_tracked_pass();
             for k in pass.colors.into_iter().flatten().chain(pass.depth) {
@@ -2782,9 +2946,9 @@ impl Renderer {
         let back = if dc.backface_enable { sop(dc.stencil_func_bf, dc.stencil_fail_bf, dc.stencil_zpass_bf, dc.stencil_zfail_bf) } else { front };
         let has_depth = pass.depth.is_some();
         let (br, bm, bw) = if dc.backface_enable { (bref, bmask, bwmask) } else { (sref, smask, swmask) };
-        let (x0, y0, x1, y1) = (x0 * sc_ as i32, y0 * sc_ as i32, x1 * sc_ as i32, y1 * sc_ as i32);
+        let ((x0, x1), y0, y1) = (sc_.cols(x0, x1), y0 * sc_.y as i32, y1 * sc_.y as i32);
         // Depth slopes per (scaled) pixel are 1/scale as steep.
-        let bias_slope = bias_scale / 16.0 * sc_ as f32;
+        let bias_slope = bias_scale / 16.0 * sc_.y as f32;
         let state = DrawState {
             pipeline,
             sets: [self.set0, set1],
@@ -2856,6 +3020,16 @@ impl Renderer {
             }
             if changed(&|l| l.bias != state.bias) {
                 d.cmd_set_depth_bias(self.cmd, bias_offset * 16_777_216.0, 0.0, bias_slope);
+            }
+            if let Some(f) = fill_sys {
+                let bytes = std::slice::from_raw_parts(&f as *const _ as *const u8, std::mem::size_of::<xenos::SystemConstants>());
+                let o = self.ring.alloc(bytes.len() as u64, self.ubo_align).unwrap();
+                self.ring.write(o, bytes);
+                let mut fill_offsets = offsets;
+                fill_offsets[3] = o as u32;
+                d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &state.sets, &fill_offsets);
+                d.cmd_draw_indexed(self.cmd, index_count, 1, first_index, 0, 0);
+                d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &state.sets, &offsets);
             }
             d.cmd_draw_indexed(self.cmd, index_count, 1, first_index, 0, 0);
         }
@@ -2932,7 +3106,8 @@ impl Renderer {
                 scale: 2f32.powi(r.dest.exp_bias),
                 log_bpp,
                 samples: sample_mask,
-                res: self.rts[&src_key].scale,
+                res: self.rts[&src_key].scale.y,
+                res_x: self.rts[&src_key].scale.x(),
             };
             // The destination span in the shadow: what the dispatch won't
             // overwrite comes from guest memory first (unless a resolve this
@@ -2959,7 +3134,7 @@ impl Renderer {
                 self.barrier();
             }
             self.dispatch_resolve(&params, shadow, src_key, depth, samples)?;
-            if self.scale > 1 {
+            if !self.scale.is_one() {
                 self.scaled_resolve(&params, start, end, height, src_key, depth, samples)?;
             }
             watch::mark_written(start, end);
@@ -2970,6 +3145,7 @@ impl Renderer {
             if !known {
                 self.shadow_valid.push((start, end));
             }
+            self.resolve_src.insert(r.dest_base & 0x1FFF_FFFF, src_key);
             self.resolve_gen += 1;
             self.resolved.push((start, end, self.resolve_gen));
         } else if copy && !depth && samples > 1 {
@@ -2982,7 +3158,8 @@ impl Renderer {
             let h = h.min(ih.saturating_sub(sy as u32));
             let q = self.rts[&src_key].scale;
             let bpp = format_bytes(format) as u64;
-            let size = (w * q) as u64 * (h * q) as u64 * bpp;
+            let (hx0, hx1) = q.cols(sx, sx + w as i32);
+            let size = (hx1 - hx0) as u64 * q.h(h) as u64 * bpp;
             let offset = match self.readback.alloc(size, 16) {
                 Some(o) => o,
                 None => {
@@ -2995,8 +3172,8 @@ impl Renderer {
             let region = vk::BufferImageCopy::default()
                 .buffer_offset(offset)
                 .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
-                .image_offset(vk::Offset3D { x: sx * q as i32, y: sy * q as i32, z: 0 })
-                .image_extent(vk::Extent3D { width: w * q, height: h * q, depth: 1 });
+                .image_offset(vk::Offset3D { x: hx0, y: sy * q.y as i32, z: 0 })
+                .image_extent(vk::Extent3D { width: (hx1 - hx0) as u32, height: q.h(h), depth: 1 });
             unsafe { self.gpu.device.cmd_copy_image_to_buffer(self.cmd, image, vk::ImageLayout::GENERAL, self.readback.buffer, &[region]) };
             let mut rr = r;
             rr.rect = (x0, y0, x0 + w as i32, y0 + h as i32);
@@ -3005,6 +3182,7 @@ impl Renderer {
             let bpp = resolve::dest_bpp(r.dest.format).unwrap_or(4);
             let height = if r.dest_height != 0 { r.dest_height } else { y0 as u32 + h };
             let (_, end, _) = resolve::dest_span(start, r.dest_pitch.max(1), height.max(1), !r.dest.linear, bpp, (x0 as u32, y0 as u32, w, h));
+            self.resolve_src.insert(r.dest_base & 0x1FFF_FFFF, src_key);
             self.resolve_gen += 1;
             self.resolved.push((start, end, self.resolve_gen));
             watch::mark_written(start, end);
@@ -3104,7 +3282,8 @@ impl Renderer {
         self.rt_written(key, y1);
         let rt = &self.rts[&key];
         let q = rt.scale;
-        let area = vk::Rect2D { offset: vk::Offset2D { x: (x0 * q) as i32, y: (y0 * q) as i32 }, extent: vk::Extent2D { width: (x1 - x0) * q, height: (y1 - y0) * q } };
+        let (hx0, hx1) = q.cols(x0 as i32, x1 as i32);
+        let area = vk::Rect2D { offset: vk::Offset2D { x: hx0, y: (y0 * q.y) as i32 }, extent: vk::Extent2D { width: (hx1 - hx0) as u32, height: (y1 - y0) * q.y } };
         let attachment = vk::RenderingAttachmentInfo::default()
             .image_view(rt.view)
             .image_layout(vk::ImageLayout::GENERAL)
@@ -3290,10 +3469,10 @@ impl Backend for Renderer {
             }
         }
         res_switch_schedule(frame);
-        let want = res_wanted();
+        let want = Scale::new(res_wanted(), wide_wanted());
         if want != self.scale {
             if let Err(e) = self.switch_scale(want) {
-                self.log_once(format!("resolution switch failed: {e:#}"));
+                self.log_once(format!("scale switch failed: {e:#}"));
             }
         }
     }

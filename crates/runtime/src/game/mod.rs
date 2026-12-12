@@ -5,6 +5,7 @@
 pub mod frame_scan;
 pub mod framerate;
 pub mod watch_write;
+pub mod widescreen;
 
 use abi::PpcContext;
 use std::sync::OnceLock;

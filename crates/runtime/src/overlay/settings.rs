@@ -4,7 +4,7 @@
 //! scale, show stats, stats corner, master / music / effects volume (the
 //! audio mixer's master gain and XAudio's two voice categories), Frame limit
 //! and Menu limit (game::framerate, live), Resolution (the renderer's scale,
-//! live). Shown as "SOON" and only stored: controller mapping, keyboard
+//! live), Aspect ratio (21:9 gameplay, the renderer, live). Shown as "SOON" and only stored: controller mapping, keyboard
 //! bindings.
 
 use serde::{Deserialize, Serialize};
@@ -125,6 +125,19 @@ impl Resolution {
     }
 }
 
+/// Gameplay (races and free roam) at 16:9, or widened to the window's
+/// ultrawide shape (21:9 to 2.4:1); menus, movies and the 2D UI stay 16:9.
+/// Applied live by the renderer at the next frame boundary; `ITC_ASPECT` in
+/// the environment overrides it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Aspect {
+    #[default]
+    #[serde(rename = "16:9")]
+    Standard,
+    #[serde(rename = "21:9")]
+    Wide,
+}
+
 /// MSAA of the game's EDRAM render targets: 1x everywhere, or the sample
 /// counts the game asks for (2X/4X). Applied live by the renderer at the next
 /// frame boundary; `ITC_MSAA` in the environment overrides it.
@@ -145,6 +158,7 @@ pub struct Settings {
     pub frame_limit: FrameLimit,
     pub menu_limit: MenuLimit,
     pub msaa: Msaa,
+    pub aspect: Aspect,
     pub ui_scale: UiScale,
     pub show_stats: StatsMode,
     pub stats_corner: Corner,
@@ -162,6 +176,7 @@ impl Default for Settings {
             frame_limit: FrameLimit::default(),
             menu_limit: MenuLimit::default(),
             msaa: Msaa::default(),
+            aspect: Aspect::default(),
             ui_scale: UiScale::Auto,
             show_stats: StatsMode::Off,
             stats_corner: Corner::TopLeft,
@@ -230,6 +245,7 @@ impl Settings {
     /// `ITC_RES_SCALE` set in the environment wins).
     pub fn apply_resolution(&self) {
         crate::gpu::vk::set_resolution_setting(self.resolution.scale());
+        crate::gpu::vk::set_aspect_setting(self.aspect == Aspect::Wide);
     }
 }
 

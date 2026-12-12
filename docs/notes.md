@@ -823,6 +823,35 @@ as before, plus a scaled copy of each resolve destination that textures and the 
 - **Left:** see the renderer plan's Left (8/16 bpp destinations and mipmapped textures over resolved
   memory stay at 1x).
 
+## 21:9 gameplay (2026-12-12)
+The overlay's "Aspect ratio" row (16:9 / 21:9, `ITC_ASPECT`): races and free roam fill a 21:9 window
+(up to 2.4:1), with menus, loading screens, movies, the HUD and the pause menu kept 16:9. Design in
+`docs/plans/gpu-renderer.md` (21:9 gameplay): the resolution scale made per axis, a hook on the
+camera's projection build, and 2D UI narrowed to the centre 16:9.
+
+- **Finding the camera:** the scene's VS c0-c3 is the view-projection (c1.y 4.659 matched the
+  projection at 826BAC50). `ITC_WATCH_WRITE` on it led to `sub_820A3978` → `sub_82593500(cam, w, h)`,
+  which stores w/h at +0x178/+0x17C and the aspect at +0x188, then `sub_825932E8(cam, &fov, &aspect,
+  near, far)` builds the projection at +0x50 (row-major, reversed Z). Patching the matrix after the
+  fact doesn't hold (rebuilt every frame); the hook scales the aspect argument for the two main camera
+  objects (826BAC00, 826BAE50) during the call.
+- **UI rule:** in the race frame the scene is composited into the 1280x720 back buffer (VS 2d09c3,
+  PS 023bfd) and the HUD drawn over it (sprites, triangle lists for the speedometer, the minimap
+  drawn to a 320-wide target first, then composited). Draws there that sample no frame-sized scaled
+  texture are UI. The minimap needed the width test (a first rule "no scaled texture at all" left it
+  wide); fades and the pause menu's band need edge vertices kept (`FLAG_UI_EDGES`); a long line strip
+  running off-screen showed the edge band has to be narrow (4 game pixels).
+- **Checked:** 16:9 unchanged: attract race frames 2400-2520 byte-identical to the pre-UI build's
+  (121/121) once a perturbed run (`taskset`) got the same random variant. 21:9 at 1x (1680x720) and
+  2x (3360x1440): the attract race has a wider view with cars at the 16:9 size and no edge pop-in;
+  story first race: loading, countdown, HUD, minimap, pause menu (race wide behind it), race end
+  fade (full width), loading and garage at 1280x720; the HUD's centre 1280 columns match the 16:9
+  frame. Scale switches only at race start and end. Validation layer at 21:9: no messages. Tests
+  pass (xenos layout test at 192 bytes; overlay row and settings file tests).
+- **Cost** (attract race; the machine was slower that day, frame rates not comparable): GPU 1.49 →
+  2.01 ms at 1x, 4.20 → 5.50 ms at 2x (+31% pixels).
+- **Left:** see the renderer plan's Left (live overlay switch in a window, free roam).
+
 ## Renderer performance, round 3 (2026-12-12)
 At the 240 limit the attract race ran at ~186 frames/s although the GPU needed 1.4 ms and the CP
 1.6-3 ms a frame. The game's render thread (guest 8, 72% of a core) spent ~26% in D3D's fence
