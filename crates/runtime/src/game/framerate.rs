@@ -267,11 +267,34 @@ pub fn rate() -> u32 {
     RATE.load(Ordering::Relaxed)
 }
 
-/// The rate for `scene`: the chosen one in a race, else at most the menu cap.
-fn target(scene: u32) -> u32 {
+/// The rate for `scene`: the chosen one in a race while it runs, else at
+/// most the menu cap (menus, and a race standing still: pause).
+fn target(scene: u32, racing: bool) -> u32 {
     let chosen = CHOSEN.load(Ordering::Relaxed);
     let cap = MENU_CAP.load(Ordering::Relaxed);
-    if cap == 0 || scene == SCENE_RACE { chosen } else { chosen.min(cap) }
+    if cap == 0 || (scene == SCENE_RACE && racing) { chosen } else { chosen.min(cap) }
+}
+
+/// The race world's clock (f32 s, 826C2D80: the world step adds its dt every
+/// frame the race simulates). It stands still while the pause menu is open,
+/// and for half a second at each black cut of the race intro.
+const RACE_CLOCK: u32 = 0x826C_2D80;
+/// Frames the clock must stand still before a race counts as stopped.
+const STILL_FRAMES: u32 = 3;
+
+/// Main thread, at the frame tick: whether the race is simulating (its
+/// clock moved within the last `STILL_FRAMES` frames).
+fn race_running(scene: u32) -> bool {
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    static STILL: AtomicU32 = AtomicU32::new(0);
+    if scene != SCENE_RACE {
+        STILL.store(0, Ordering::Relaxed);
+        return true;
+    }
+    let clock = unsafe { crate::memory::ld32(RACE_CLOCK) };
+    let still = if LAST.swap(clock, Ordering::Relaxed) == clock { STILL.load(Ordering::Relaxed) + 1 } else { 0 };
+    STILL.store(still, Ordering::Relaxed);
+    still < STILL_FRAMES
 }
 
 /// The Menu limit: every scene but a race runs at most at `cap` frames/s
@@ -506,7 +529,8 @@ fn apply_pending() {
     if LAST_SCENE.swap(scene, Ordering::Relaxed) != scene {
         tracing::info!("[framerate] scene {scene} at game frame {}", GAME_FRAMES.load(Ordering::Relaxed));
     }
-    let rate = target(scene);
+    let running = race_running(scene);
+    let rate = target(scene, running);
     let old = self::rate();
     if rate != old {
         RATE.store(rate, Ordering::Release);
@@ -530,7 +554,8 @@ fn apply_pending() {
     }
     if rate != old {
         let mode = if variable() { ", a limit" } else { "" };
-        tracing::info!("[framerate] {old} -> {rate} frames/s (k = {}{mode}; {pads} pads)", self::k());
+        let why = if scene == SCENE_RACE && !running { ", race standing still" } else { "" };
+        tracing::info!("[framerate] {old} -> {rate} frames/s (k = {}{mode}{why}; {pads} pads)", self::k());
     }
 }
 

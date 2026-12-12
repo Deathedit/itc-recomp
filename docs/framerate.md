@@ -66,7 +66,12 @@ issues).
   RX-8 (the 30 script, which loops in the shop at 60 without the cap), and the race runs at the
   chosen rate; the race scene lasts as long as with no cap (60: 18.6 s both). Free roam after
   Course In is scene 1 (runs at the chosen rate).
-- Not capped: menus inside a race (pause, results) and the attract demo, which are scene 1.
+- **A race standing still** counts as a menu: once the race world's clock (826C2D80, advanced by
+  the world step every frame the race simulates) hasn't moved for 3 frames, the Menu limit applies,
+  until it moves again. That covers the pause menu (the clock stops for as long as it's open) and the
+  black cuts of the race intro (half a second each). The race behind the pause keeps its 21:9 width
+  (that follows the scene, not the rate).
+- Not capped: the results overlay and the attract demo while their race runs (scene 1).
 
 ## Mechanism (how sites are patched)
 
