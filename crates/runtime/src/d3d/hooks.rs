@@ -173,6 +173,18 @@ hooks! {
         // DestroyResource(resource)
         orig_sub_822A6210(ctx);
     }
+    orig_sub_822ADE30 => fn sub_822ADE30(ctx) {
+        // SetPending_RenderStates(device, mask, register, shadow)
+        super::state::render_state(ctx, orig_sub_822ADE30);
+    }
+    orig_sub_822AE070 => fn sub_822AE070(ctx) {
+        // SetPending_FetchConstants(device, mask)
+        super::state::fetch_constants(ctx, orig_sub_822AE070);
+    }
+    orig_sub_822AE1D0 => fn sub_822AE1D0(ctx) {
+        // SetPending_AluConstants(device, mask, register, shadow)
+        super::state::alu_constants(ctx, orig_sub_822AE1D0);
+    }
     orig_sub_822AED18 => fn sub_822AED18(ctx) {
         // SetPending_Shaders(device, pending) -> pending
         orig_sub_822AED18(ctx);
@@ -237,11 +249,13 @@ hooks! {
     }
     orig_sub_825BED08 => fn sub_825BED08(ctx) {
         // D3DDevice_BeginTiling(device, flags, count, rects, clear color, z, stencil)
+        tracing::debug!("[d3d] BeginTiling in frame {}: {} tiles, {}", trace::frame(), arg(ctx, 2), caller(ctx));
         if trace::on() {
             let (n, r) = (arg(ctx, 2), arg(ctx, 3));
             let rects: Vec<String> = (0..n.min(16)).map(|i| rect(r + 16 * i)).collect();
             trace::line(format_args!("BeginTiling flags {:X} tiles {} z {}", arg(ctx, 1), rects.join(" "), ctx.f[1]));
         }
+        super::tiling::begin(ctx);
         orig_sub_825BED08(ctx);
     }
     orig_sub_825BF200 => fn sub_825BF200(ctx) {

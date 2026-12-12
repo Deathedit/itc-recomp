@@ -1597,7 +1597,12 @@ impl Renderer {
         let samples_y = if key.msaa >= 1 { 2 } else { 1 };
         let wide = !key.is_depth() && regs::color_format::is_64bpp(key.format & 0xFF);
         let tiles_per_row = ((key.pitch * samples_x).div_ceil(80) * if wide { 2 } else { 1 }).max(1);
-        let rows = (2048u32.saturating_sub(key.base) / tiles_per_row) * (16 / samples_y);
+        let mut rows = (2048u32.saturating_sub(key.base) / tiles_per_row) * (16 / samples_y);
+        if crate::d3d::mirror() {
+            // Surfaces are independent images, not EDRAM: at least the
+            // screen's height, so a pass D3D would tile fits whole.
+            rows = rows.max(crate::d3d::SCREEN_ROWS);
+        }
         (key.pitch.clamp(1, 8192), rows.clamp(16, 4096))
     }
 

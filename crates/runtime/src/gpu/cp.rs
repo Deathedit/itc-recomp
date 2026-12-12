@@ -236,6 +236,19 @@ impl Reader {
         self.pos = (self.pos + 1) % self.size;
         v
     }
+    /// `out.len()` dwords at once (wrapping at the buffer's end).
+    fn read_into(&mut self, out: &mut [u32]) {
+        let mut done = 0;
+        while done < out.len() {
+            let run = (out.len() - done).min((self.size - self.pos) as usize);
+            let src = crate::memory::host(self.base.wrapping_add(self.pos * 4)) as *const u32;
+            for (k, d) in out[done..done + run].iter_mut().enumerate() {
+                *d = u32::from_be(unsafe { src.add(k).read_unaligned() });
+            }
+            done += run;
+            self.pos = (self.pos + run as u32) % self.size;
+        }
+    }
     fn skip(&mut self, n: u32) {
         self.pos = (self.pos + n) % self.size;
     }
@@ -431,10 +444,13 @@ impl Cp {
             0 => {
                 let count = ((packet >> 16) & 0x3FFF) + 1;
                 let base = packet & 0x7FFF;
-                let one = (packet >> 15) & 1 != 0;
-                for i in 0..count {
-                    let v = r.read();
-                    self.write_register(host, if one { base } else { base + i }, v);
+                if (packet >> 15) & 1 != 0 {
+                    for _ in 0..count {
+                        let v = r.read();
+                        self.write_register(host, base, v);
+                    }
+                } else {
+                    self.set_registers(host, r, base, count);
                 }
             }
             1 => {
@@ -730,9 +746,7 @@ impl Cp {
     /// `n` dwords from the packet into registers from `base`.
     fn set_registers(&mut self, host: &mut dyn Host, r: &mut Reader, base: u32, n: u32) {
         if Self::constant_range(base, n) {
-            for d in &mut self.regs[base as usize..][..n as usize] {
-                *d = r.read();
-            }
+            r.read_into(&mut self.regs[base as usize..][..n as usize]);
             self.bump_consts(base, base + n);
             return;
         }

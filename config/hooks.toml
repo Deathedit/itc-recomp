@@ -18,6 +18,9 @@ hooks = [
     0x822A5D08, # D3DDevice_CreateTexture
     0x822A5E28, # D3DDevice_CreateSurface
     0x822A6210, # DestroyResource
+    0x822ADE30, # SetPending_RenderStates
+    0x822AE070, # SetPending_FetchConstants
+    0x822AE1D0, # SetPending_AluConstants
     0x822AED18, # SetPending_Shaders
     0x822AFA58, # D3DDevice_Resolve
     0x825BD8F0, # D3DDevice_BeginVertices

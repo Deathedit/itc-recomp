@@ -262,10 +262,10 @@ CP per-draw work (2026-12-12, notes.md "Renderer performance, round 3"), race fr
      resolved texture per frame; ~1-2 ms at 4x by estimate).
   3. An optional lower resolution for offscreen passes at 3x/4x (the two 1024x1024 shadow maps and
      the environment map are 4096x4096 at 4x): a quality trade-off, as a setting.
-  4. D3D mirror step 6 (`d3d-mirror.md`): draws from the device state instead of PM4, which removes
-     most of the CP's decoding and D3D's own PM4 building on the render thread.
-  CP leftovers measured in notes.md ("Renderer performance, round 3"): PM4 decoding, texture
-  lookups per draw, set 1, byte compares of IM_LOAD shaders.
+  D3D mirror steps 6 and 7 are done (`d3d-mirror.md`): the state copy is native and the hub's
+  tiled pass is drawn once. CP leftovers (notes.md "Renderer performance, round 3" and
+  `d3d-mirror.md` results): the driver (~28% of the CP), texture lookups per draw, set 1, byte
+  compares of IM_LOAD shaders; on the render thread, D3D's fence spin (CBlocker::Check).
 - **First-use stalls** (up to 276 ms with a cold driver cache): graphics pipeline libraries, a
   persistent pipeline cache and a shader pack built from the game's archives. Plan:
   `docs/plans/pipeline-libraries.md`.

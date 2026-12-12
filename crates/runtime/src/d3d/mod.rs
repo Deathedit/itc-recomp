@@ -5,6 +5,8 @@
 
 pub mod guest;
 mod hooks;
+pub mod state;
+pub mod tiling;
 pub mod trace;
 
 /// Whether the renderer relies on what the game's D3D means instead of what
@@ -25,3 +27,7 @@ pub fn short_idle() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| mirror() && !std::env::var("ITC_D3D_FULL_IDLE").is_ok_and(|v| v != "0"))
 }
+
+/// The game's front buffer height: with the mirror, no render target is
+/// shorter (a tiled pass then fits in one image).
+pub const SCREEN_ROWS: u32 = 720;

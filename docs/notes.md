@@ -909,3 +909,19 @@ a frame; ~215 calls return at once). A frame over 4.17 ms waits for a second vbl
 - **Left:** the CP's own PM4 decoding (`execute_buffer` ~14%), texture lookups per draw (~9%),
   set 1 (~3%) and shader loads from memory (byte compare per IM_LOAD, ~3%). D3D mirror step 6
   removes the decoding.
+
+## D3D mirror steps 6 and 7 (2026-12-12)
+- **Step 6: the state copy in Rust** (`d3d/state.rs`). D3D's SetPending helpers walk the dirty bits
+  of the device's register shadow and write one type-0 packet per run; they were ~13% of the render
+  thread at 240. They now run natively, writing the same bytes (checked on 25 M flushes, attract and
+  story), and the CP applies type-0 runs in bulk. Keeping the data in the ring, not in a side queue,
+  keeps D3D's tiled replay, predication and kick-off cadence as they were. Frame rate unchanged
+  (the CP's draw work limits), details in `docs/plans/d3d-mirror.md` "Results, steps 6 and 7".
+- **Step 7: the hub's tiled pass as one tile** (`d3d/tiling.rs`). Tiling is only the hub's 3D
+  scene (scene 2, every frame), not the races. One tile halves its draws (835 → 393 in the car shop)
+  and cuts the CP's time 2-3x; at 2x and up the shop's car is now rendered at the chosen scale (the
+  bands loaded at 1x). Targets with the mirror are at least 720 rows.
+- **Profiling here:** `perf record -F 1500` with no call graphs (`-g` is refused: paranoid 2 and no
+  kernel callchains), launched as the game's parent with `-D` for the start delay; attaching with
+  `-p` fails. `perf report --comm guest-8` / `--comm gpu-cp` splits the render thread and the CP.
+

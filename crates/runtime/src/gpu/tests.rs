@@ -82,6 +82,21 @@ fn ring_wraps() {
 }
 
 #[test]
+fn constant_runs_wrap_and_bump_their_block_once() {
+    // Float constants across the ring's end, then a fetch constant run.
+    let r = ring(16);
+    put(r, &[0; 11]);
+    put(r + 11 * 4, &[type0(0x4010, 6), 1, 2, 3, 4]);
+    put(r, &[5, 6, type0(0x4806, 2), 7, 8]);
+    let mut cp = Cp::new();
+    let mut h = TestHost::default();
+    assert_eq!(cp.execute_ring(&mut h, physical(r), 16, 11, 5), 5);
+    assert_eq!(&cp.regs[0x4010..0x4016], &[1, 2, 3, 4, 5, 6]);
+    assert_eq!(&cp.regs[0x4806..0x4808], &[7, 8]);
+    assert_eq!(cp.const_gens.0, [1, 1, 0]);
+}
+
+#[test]
 fn indirect_buffer_mem_write_and_event_write_shd() {
     let r = ring(64);
     let ib = heap::physical().alloc(64 * 4, 0x100);

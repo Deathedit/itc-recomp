@@ -32,8 +32,20 @@ another surface left there; the overlaps only matter to a renderer that emulates
 4. [x] Swap untiles on the GPU (`vk/present.rs`); the CP doesn't wait, the presenter does.
 5. [x] BlockUntilIdle returns once the CP has read the commands (`gpu::wait_consumed`), not when the
        GPU has drawn them. `ITC_D3D_FULL_IDLE=1` waits as D3D does.
-6. [ ] Draws from the device state instead of PM4 (SetPending_*, ring, CP decoding).
-7. [ ] BeginTiling/EndTiling as one full-size pass (the story races).
+6. [x] State from the device natively (`d3d/state.rs`): SetPending_AluConstants, _RenderStates and
+       _FetchConstants (822AE1D0, 822ADE30, 822AE070) copy the changed runs of the device's register
+       shadow into the ring in Rust, byte for byte what D3D's code writes, and the CP takes type-0
+       runs in bulk (`Cp::set_registers`, `Reader::read_into`). The data stays in the ring, so tiled
+       replays, predication and ordering need nothing new. A run that doesn't fit before the ring's
+       limit goes to D3D's own code from there on (it kicks off and splits). The draw packet, shader
+       loads (IM_LOAD) and clip planes stay D3D's. `ITC_D3D_DIRECT=0` keeps D3D's code;
+       `ITC_D3D_DIRECT_CHECK=1` runs both and compares the bytes.
+7. [x] Tiled passes as one tile (`d3d/tiling.rs`): only the hub (scene 2: car shop, garage, the
+       screens after a race) tiles, every frame, from 825909C8: a 1280x720 4X 64 bpp target in three
+       bands of 256/256/208 rows (no race does). BeginTiling gets one tile, the union of the game's,
+       so D3D records and replays the pass once and EndTiling resolves it in one go. With the mirror
+       a target is an image of at least `SCREEN_ROWS` (720) rows, not the EDRAM's capacity (256 rows
+       for this one). `ITC_D3D_TILING=1` keeps the game's tiles.
 
 ## What the short idle relies on
 After the CP has caught up, the GPU still reads vertex buffers straight from guest memory. (Indices,
@@ -71,3 +83,33 @@ the reference run.
 
 Every 100th frame from 300 to 3100 (29 dumps): the mirror with the full and the short idle and one
 mirror-off run are byte-identical; the other mirror-off run matches up to frame 2000.
+
+## Results, steps 6 and 7 (2026-12-12)
+- **Step 6, the same bytes:** `ITC_D3D_DIRECT_CHECK=1` compared 16.7 M flushes in the attract demo
+  and 8.4 M in the story through the first race (shop, intro, race, hub): 0 differences. Attract race
+  frames 2400-2520 (`ITC_FRAME_CLOCK=1`): 121/121 byte-identical to a main run of the same random
+  variant; another run matched every frame at an offset.
+- **Step 6, the time** (attract race at 240, `perf` per thread): the SetPending helpers were ~13% of
+  the render thread and leave its profile (what's left is a memmove); the CP's `execute_buffer` went
+  from ~13% to ~6% of the CP. The frame rate doesn't move: 233-238 frames/s at the 240 limit before
+  and after, and on 3 cores (`taskset -c 0-2`) 175-183 before, 166-185 after; CP busy per race frame
+  2.35-2.47 ms before, 2.36-2.42 after. The state copy wasn't what limits the frame; the CP's draw
+  work (driver ~28% of the CP, texture lookups, shader byte compares) and D3D's fence spin are.
+- **Step 7** (car shop, frames 1450-1560, `ITC_FRAME_CLOCK=1`):
+
+  | | tiled (D3D) | one tile |
+  |---|---|---|
+  | draws per frame | 835 | 393 |
+  | CP busy, 1x | 2.3-3.3 ms | 0.9-1.6 ms |
+  | GPU, 1x | 1.10 ms | 0.80 ms |
+  | CP busy, 4x | 9.8 ms | 3.5 ms |
+  | GPU, 4x | 9.2 ms | 9.3 ms |
+
+  At 2x and up the tiled scene was drawn at 1x: each band resolved to an offset into the texture,
+  which loads at 1x (gpu-renderer.md "Left"). One tile resolves to the texture's base, so the shop's
+  car is now at the chosen scale.
+- **Step 7, pixels:** the first band (no window offset) is byte-identical; the other two differ by
+  float rounding of the moved vertices (shop frame 1530: 637 values by 1, 40 by 2-4, 4 edge pixels by
+  17-29). Memory: the hub's target grows from 256 to 720 rows (10 → 29 MB at 1x, ~250 → ~700 MB
+  with depth at 4x).
+
