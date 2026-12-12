@@ -10,7 +10,8 @@
 //! - VRAM: VK_EXT_memory_budget's usage of the largest device-local heap
 //!   over its size (the heap size alone without the extension);
 //! - draws, resolves, pipelines and textures cached: the renderer's
-//!   counters at the end of each frame (the `[vk] frame N` line).
+//!   counters at the end of each frame (the `[vk] frame N` line);
+//! - game speed: game time stepped over wall time (`framerate::game_speed`).
 //! Text values are averaged over 500 ms; the graph has a bar per frame.
 
 use std::collections::VecDeque;
@@ -18,7 +19,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
-/// The frame rate the game runs at (30, or the Frame limit it started with).
+/// The frame rate the game is limited to (30, the Frame limit or the Menu
+/// limit); below it the game still runs at normal speed down to 30.
 pub fn target_fps() -> f32 {
     crate::game::framerate::rate() as f32
 }
@@ -99,6 +101,8 @@ pub struct View {
     pub pipelines: u64,
     pub textures: u64,
     pub vulkan: Option<(u32, u32)>,
+    /// Game time over wall time (1.0: normal speed; below 30 frames/s less).
+    pub speed: f32,
 }
 
 pub struct Sampler {
@@ -143,6 +147,7 @@ impl Sampler {
             let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
             v.cpu = ((cpu.saturating_sub(self.cpu)) as f64 / (dt * 1e9 * cores) * 100.0).clamp(0.0, 100.0) as f32;
             v.gpu = ((gpu_ns.saturating_sub(self.gpu_ns)) as f64 / (dt * 1e9) * 100.0).clamp(0.0, 100.0) as f32;
+            v.speed = crate::game::framerate::game_speed();
             let rf = r_frames - self.r_frames;
             if rf > 0 {
                 v.draws = (r_draws - self.r_draws) / rf;

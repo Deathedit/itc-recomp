@@ -29,4 +29,6 @@ hooks = [
     0x825BF200, # D3DDevice_EndTiling
     # The game: the camera's projection build (21:9, game/widescreen.rs).
     0x825932E8,
+    # The game: its wait after each Swap (the frame limiter, game/framerate.rs).
+    0x8258DAA8,
 ]

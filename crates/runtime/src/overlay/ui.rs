@@ -221,7 +221,10 @@ pub fn draw_stats(p: &mut Painter, l: &Layout, mode: StatsMode, corner: Corner, 
     let b = super::text::baseline(Font::Mono500, l.f(13.0), y(0.0), l.px(15.0));
     p.text_right(x1, b, Font::Mono500, l.f(13.0), 0.0, TEXT, &format!("{ms} ms"));
     let b = super::text::baseline(Font::Sans400, l.f(11.0), y(17.0), l.px(13.0));
-    p.text_right(x1, b, Font::Sans400, l.f(11.0), 0.0, TEXT2, &format!("1% low {:.0} · target {:.1}", v.low1, target_ms));
+    // The game's speed in place of the target while it runs slow (below 30
+    // frames/s): the limiter keeps it at 1.00x above.
+    let second = if v.speed < 0.98 { format!("speed {:.2}x", v.speed) } else { format!("target {target_ms:.1}") };
+    p.text_right(x1, b, Font::Sans400, l.f(11.0), 0.0, TEXT2, &format!("1% low {:.0} · {second}", v.low1));
     // The frame graph: 55 bars, 0 to twice the target, a target line.
     let g = Rect::new(x0, y(40.0), inner, l.px(36.0));
     p.fill(g, Color::white(0.03));

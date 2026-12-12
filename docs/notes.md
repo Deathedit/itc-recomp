@@ -823,6 +823,31 @@ as before, plus a scaled copy of each resolve destination that textures and the 
 - **Left:** see the renderer plan's Left (8/16 bpp destinations and mipmapped textures over resolved
   memory stay at 1x).
 
+## Frame limiter (2026-12-12)
+The Frame limit is now a limit: below it the game runs at normal speed at the rate reached (down
+to 30), instead of in slow motion. Design in `docs/framerate.md` (Status): a host limiter in place of
+the game's vblank wait (hook on `sub_8258DAA8`), and a step k from each frame's measured length.
+The car's step fields, which the car init sets once, are rewritten per frame by a new site in the
+per-car loop (820C3030). Two physics steps share a frame between 30 and 60.
+
+- **Speed** (race clock 826C2D80 over wall time, race frames only; this machine was slow that
+  day):
+
+  | case | before | after |
+  |---|---|---|
+  | limit 240, ~227-236 frames/s reached | 0.958x | 0.990x (story race 1.02x) |
+  | limit 120 at 4x scale, GPU-bound ~61 frames/s | 0.503x | 0.996x |
+  | limit 60 at 4x and 2.4:1, ~45 frames/s (two steps a frame) | — | 0.993x |
+  | live 240 → 60 → 240 mid-race | — | 1.000x, car speed continuous |
+- **Physics:** at ~45 frames/s against a fixed 60, car 0 keeps the same line (0.1-0.5 m off). It drifts
+  0.5 s behind between 10 and 20 s of race clock, then holds; fixed 60 vs 30 already showed +0.37 s.
+- **Unchanged:** `ITC_FRAME_CLOCK` runs (fixed step) are byte-identical to the previous main build
+  (attract frames 2400-2520, 121/121, once a perturbed run hit the same random version). The scripted
+  story at 240 reaches its scenes at the same game frames (275, 1158, 2080, 3163) and finishes the
+  first race. Tests pass (rules checked for any k).
+- **Left:** the battle race still ends early above 30 (Known issues in framerate.md). Fades and pad
+  repeat take the k of the moment they start.
+
 ## 21:9 gameplay (2026-12-12)
 The overlay's "Aspect ratio" row (16:9 / 21:9, `ITC_ASPECT`): races and free roam fill a 21:9 window
 (up to 2.4:1), with menus, loading screens, movies, the HUD and the pause menu kept 16:9. Design in

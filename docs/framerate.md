@@ -11,7 +11,23 @@ the evidence, and the measurements, so someone else can pick the work up from he
 |---|---|---|
 | 30 | default | unchanged: no site is patched; the hook returns at once for every site but the frame tick |
 | 60 | overlay Frame limit "60", `frame_limit = "60"`, `ITC_FRAMERATE=60` | experimental: physics right, races render at 60, menus mostly; see Known issues |
-| 120, 240 | overlay Frame limit "120"/"240", `frame_limit = "120"`/`"240"`, `ITC_FRAMERATE` | physics right in the attract race (8 s measured). With the D3D mirror the attract race runs at about 111 fps at 120 and 116 at 240, so below the rate it runs in slow motion |
+| 120, 240 | overlay Frame limit "120"/"240", `frame_limit = "120"`/`"240"`, `ITC_FRAMERATE` | physics right in the attract race (8 s measured) |
+
+**The rate is a limit (2026-12-12).** Above 30 the game runs at normal speed at whatever rate the
+machine reaches up to the limit, down to 30 frames/s; below 30 it slows down as on the console.
+- **Pacing:** a host limiter (`framerate::pace`, in a hook on the game's post-Swap wait `sub_8258DAA8`)
+  holds each frame to at least 1/limit s from the last one. The game's own vblank wait
+  (gfx+0x130) is set to 0, so a late frame goes on at once instead of waiting for the next vblank.
+  No debt is kept after a late frame.
+- **Variable step:** at each frame tick, k is the last frame's measured length,
+  k = 1 / (30·dt), clamped to [1, limit/30]. The data words are rewritten when k moves by more than
+  0.1%, and the pad repeat when its rounded counts change.
+- **Car physics:** the per-car loop rewrites each car's step fields for the current k every frame
+  (rule `car`). Two steps share a frame below k = 2 (rules `steps`, `step`).
+- **Fixed step:** `ITC_FIXED_STEP=1` and `ITC_FRAME_CLOCK` (tests) keep k = limit/30 and the game's
+  vblank wait, byte-identical to before.
+- **Stats:** Full stats show "speed 0.83x" (game time over wall time) in place of the target while
+  the game runs slow.
 
 The rate can change while the game runs. A new Frame limit, from the overlay or
 `ITC_FRAMERATE_SWITCH`, takes effect at the game's next frame tick (82107930, main thread):
@@ -25,7 +41,8 @@ in the attract race, switched mid-race:
 - 30: 1.00x;
 - 30 -> 60: 1.00x;
 - 60 -> 120: 0.90-0.97x, at 108-120 frames/s;
-- 30 -> 240: 0.42-0.50x, at 100-120 frames/s (the renderer can't keep up);
+- 30 -> 240: 0.42-0.50x, at 100-120 frames/s (the renderer can't keep up; before the limiter
+  above, which makes this 1.00x);
 - 240 -> 30 and 30 -> 60: 1.00x again.
 
 State the game computed before a switch keeps the old scale until it is recomputed (a countdown in
@@ -42,7 +59,8 @@ issues).
   at 240 they hold 160/32 frames. A switch rewrites them in every pad the constructor hook saw
   (checked by vtable, 8206CC00 or its subclass 8206C0C4).
 - **Script clock:** once a rate above 30 is chosen, `--autopress`/`--replay` count game time in
-  1/240 s (each game frame at the rate it ran at), so a script stays aligned across switches.
+  1/240000 s (each game frame at its step: exact at the fixed rates), so a script stays aligned
+  across switches and variable frames.
 - **Checked** (story, `throttle_first_race.txt`, menus at 30): at 120 and 240 the scenes change at
   the same game frames as at 30 (title 275, hub 1158, movie 2080, race 3163), the script buys the
   RX-8 (the 30 script, which loops in the shop at 60 without the cap), and the race runs at the
@@ -74,14 +92,19 @@ issues).
     - `pow`: x^(1/k)
     - `lerp`: 1-(1-x)^(1/k)
     - `interval`: 1 above 30
-    - `step` / `step_mul`: x/(k/2) and x·(k/2) above 60, else x (the car physics step, see below)
+    - `steps`: x below k = 2, x/2 from 2 up (the car physics steps per frame)
+    - `step` / `step_mul`: x·2/(k·steps) and x·k·steps/2 (the car physics step, see below): steps
+      times the step is the frame, any k ≥ 1
+    - `car`: r3 is a car; its step fields are rewritten for k (no rescale of the instruction)
     - `frame`: no rescale; marks the game's frame tick
 
     Integers round to nearest, and a non-zero value stays non-zero.
 - At 30 nothing is patched and no hook is installed: the generated calls go to an empty default. The
   exception is a debug tool (probe, write watch, frame scan) that wants the frame tick.
-- **Pacing:** above 30 the vblank thread runs at `rate` Hz (60 Hz at 30), and the presentation interval
-  patch makes a frame one vblank. `ITC_VBLANK_HZ` still overrides the vblank rate (debug).
+- **Pacing:** above 30 the vblank thread runs at `rate` Hz (60 Hz at 30). With the limiter (the
+  default above 30) the game's vblank wait is 0 and `pace` holds the frames; with a fixed step the
+  presentation interval patch makes a frame one vblank. `ITC_VBLANK_HZ` still overrides the vblank
+  rate (debug).
 - **Scripts:** `--autopress` and `--record`/`--replay` count frames at 30 frames/s whatever the rate
   (`framerate::script_frame`). Above 30 this is game frames × 30 / rate.
   - Movies (scene 3 at 826032DC) count the vblanks that go by instead, because they play at their own
@@ -143,10 +166,14 @@ D3D's own throttle (822A0718) is inactive: device+0x33B8 (D3DRS_PRESENTINTERVAL)
   is step for step what it is at 30.
 - **At 120/240:** a frame is shorter than a step, so the step shrinks to the frame. The steps per frame
   stay 1. The 10 substeps stay, so a substep is a tenth of the step.
+- **Between 30 and 60** (the variable step): two steps share the frame, each shorter than 1/60.
+- **The car's fields** are set once by its init, so the per-car loop (820C3030) rewrites them for the
+  current k every frame. Before, a rate change mid-race left existing cars at the old step.
 
 | site | what | rule |
 |---|---|---|
-| 820C3060 `li r29,2` | physics steps per frame | div (2 → 1 at 60+) |
+| 820C3060 `li r29,2` | physics steps per frame | steps (2 below k = 2, else 1) |
+| 820C3030 `mr r31,r3` (entry of sub_820C3020, r3 = car) | car+0x930/0x934/0x938/0x93C for k, per frame | car |
 | 820B10DC `lfs 1/60` (820029E8) | car+0x930 step dt | step |
 | 820B1104 `lfs 60.0` (82002978) | car+0x934/0x938 (1/dt) | step_mul |
 | 820B112C `lfs 1/600` (820029E4) | car+0x93C substep dt | step |
@@ -254,8 +281,8 @@ The offsets are constant after the first seconds: B launches slightly slower (sp
 - **Battle races end early above 30:** the first story race (an SP battle) lasts 23 s at 30,
   18.6 s at 60 and 10.3 s at 120, with or without the menu limit: the battle gauge (or something
   it reads) still moves per frame. Not found yet.
-- **Race speed:** fixed: the race renders at 60 (above). A frame that misses its vblank still
-  costs a whole one (33 ms): ~2 per 1000 race frames in the story race, from texture upload bursts.
+- **Race speed:** fixed: the race renders at 60 (above), and with the limiter a slow frame no longer
+  costs a whole vblank or slows the game (see Status).
 - **Car shop list:** one Down moves the cursor once while held, then jumps ~5 rows on release
   (frames 2376-2396 of the scripted run). It isn't the pad repeat: the same happens with the repeat
   sites skipped. Not found yet. Nothing in the frame scans moves at a constant step during it, except

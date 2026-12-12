@@ -67,7 +67,7 @@ small marked hooks elsewhere (`// overlay hook`).
 |---|---|
 | Resolution | 1x/2x/3x/4x: the renderer's internal scale, live (`ITC_RES_SCALE`) |
 | VSync | the window's present mode: FIFO, or mailbox / immediate when off (swapchain recreated) |
-| Frame limit | fixed: "30 (game)" only. The game steps a fixed amount per frame (D3D interval 2 plus its own two-vblank wait), so a higher rate runs it faster; notes "Frame rate". `ITC_VBLANK_HZ` is a debug fast-forward |
+| Frame limit | 30 / 60 / 120 / 240: races run up to that rate at normal speed (a limit: below it the step follows the frames, down to 30); docs/framerate.md. `ITC_FIXED_STEP=1` keeps the old fixed step; `ITC_VBLANK_HZ` is a debug fast-forward |
 | MSAA | Off (1x) / Game (2X/4X, default): `gpu::vk::set_msaa_setting`, applied live at the next frame boundary (`Renderer::switch_msaa`: MSAA targets recreated, contents moved as EDRAM words, ~2 ms); `ITC_MSAA` (0 = 1x, else game) overrides; notes "MSAA setting" |
 | Aspect ratio | 16:9 (default) / 21:9: gameplay only (races, free roam) fills the window up to 2.4:1; menus and the HUD stay 16:9. `gpu::vk::set_aspect_setting`, applied at the next frame boundary; `ITC_ASPECT` overrides; gpu-renderer "21:9 gameplay" |
 | UI scale | `uiScale` |
@@ -113,6 +113,7 @@ small marked hooks elsewhere (`// overlay hook`).
 | value | source |
 |---|---|
 | fps, ms, 1 % low, graph | interval between the game's swaps (`gpu::present` → `stats::frame_presented`); 1 % low = 99th percentile frame time of the last 300 |
+| speed (Full) | game time stepped over wall time (`framerate::game_speed`); shown in place of "target" when under 0.98x (the game below 30 frames/s, or a fixed step below its rate) |
 | CPU | process user + system time over wall time × cores: `/proc/self/stat` (Linux), `GetProcessTimes` (Windows) |
 | GPU | busy time per renderer batch from `vkCmdWriteTimestamp` at the start and end of each command buffer (`GpuTimer`, read without waiting once the timeline passes it, overlaps counted once) over wall time |
 | RAM | RSS `/proc/self/statm` over `MemTotal` (Linux); working set (`GetProcessMemoryInfo`) over `GlobalMemoryStatusEx` (Windows) |

@@ -2,6 +2,14 @@
 //! "Frame rate"; docs/framerate.md), so running it at `rate` frames/s at
 //! normal speed means scaling every per-frame quantity by k = rate / 30.
 //!
+//! The rate is a limit (the target): above 30, `pace` holds each frame to at
+//! least 1 / target s in place of the game's vblank wait, and k is the last
+//! frame's measured length (k = 1 / (30 * dt), between 1 and target / 30), so
+//! a machine that doesn't reach the target runs the game at normal speed at
+//! the rate it does reach. Below 30 frames/s k stays 1: slow motion, as on the
+//! console. `ITC_FIXED_STEP=1` and `ITC_FRAME_CLOCK` (tests) keep k at
+//! target / 30 and the game's own vblank pacing.
+//!
 //! The sites are listed in `config/framerate.toml` (embedded here):
 //! - `[[insn]]`: an instruction whose result is rescaled right after it runs.
 //!   The recompiler emits `abi::insn_hook(ctx, addr)` after each one, and
@@ -18,8 +26,10 @@
 //! - `pow`: x^(1/k) (per-frame multipliers: decay, friction);
 //! - `lerp`: 1 - (1 - x)^(1/k) (per-frame blend factors);
 //! - `interval`: the presentation interval, 1 above 30;
-//! - `step` / `step_mul`: the car physics step (1/60 s) and its rate, x / (k/2)
-//!   and x * (k/2) above 60 (at 60 one step per frame already fits);
+//! - `steps`: the car physics steps per frame, 2 below k = 2, else 1;
+//! - `step` / `step_mul`: the car physics step (1/60 s) and its rate,
+//!   x * 2 / (k * steps) and its inverse (steps times the step is the frame);
+//! - `car`: rewrites a car's step fields for k (per car, per frame);
 //! - integers round to nearest (and a non-zero count stays at least 1).
 //!
 //! The rate starts as `ITC_FRAMERATE` or the overlay's Frame limit
@@ -32,7 +42,8 @@ use abi::PpcContext;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 const TABLE: &str = include_str!("../../../../config/framerate.toml");
 
@@ -41,15 +52,23 @@ pub const BASE: u32 = 30;
 pub const RATES: [u32; 4] = [30, 60, 120, 240];
 
 static RATE: AtomicU32 = AtomicU32::new(BASE);
+/// The step k (f64 bits): target / 30, or the last frame's length (`pace`).
+static STEP_K: AtomicU64 = AtomicU64::new(0x3FF0_0000_0000_0000);
+/// The last frame's length in seconds (f64 bits; 0: none yet), from `pace`.
+static FRAME_DT: AtomicU64 = AtomicU64::new(0);
+/// Game time stepped, µs (each frame's 1 / (30 k)), for `game_speed`.
+static GAME_TIME_US: AtomicU64 = AtomicU64::new(0);
 /// Game frames seen by the frame tick (only counted while a debug tool needs it).
 static GAME_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// The scripts' clock, in 1/240 s: a game frame at the rate it ran at, but
+/// The scripts' clock, in 1/240000 s: a game frame at the rate it ran at, but
 /// during a movie (scene 3, which plays at its own 30 frames/s on wall time)
 /// the vblanks that went by. See `script_frame`.
 static SCRIPT_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The game has run above 30 at some point (then scripts use SCRIPT_CLOCK).
 static EVER_ABOVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-const CLOCK_HZ: u64 = 240;
+/// Exact for the fixed rates (8000, 4000, 2000, 1000 a frame); a variable
+/// frame rounds to 1/240000 s.
+const CLOCK_HZ: u64 = 240_000;
 static SCRIPT_VBLANK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The scene the game is in (826032DC): 1 = a race, 2 = the Quest Mode hub,
 /// 3 = a movie, 4 = the title and main menu.
@@ -93,9 +112,10 @@ fn tick_script_clock() {
     let step = if movie && last != 0 {
         vb.saturating_sub(last).clamp(1, 8) * CLOCK_HZ / vblank_hz()
     } else {
-        CLOCK_HZ / rate() as u64
+        (CLOCK_HZ as f64 / (BASE as f64 * k())).round() as u64
     };
     SCRIPT_CLOCK.fetch_add(step, Ordering::Relaxed);
+    GAME_TIME_US.fetch_add((1e6 / (BASE as f64 * k())).round() as u64, Ordering::Relaxed);
     // The chosen rate too: menus capped at 30 still use this clock, so it
     // doesn't jump when the first race starts.
     if rate() != BASE || CHOSEN.load(Ordering::Relaxed) != BASE {
@@ -166,11 +186,17 @@ pub enum Rule {
     Pow,
     Lerp,
     Interval,
-    /// The car physics step (1/60 s, two per frame at 30): x / (k / 2) once
-    /// one step per frame isn't enough (above 60), else x.
+    /// The car physics steps per frame (`li r29,2`): x below k = 2 (two
+    /// steps share a frame up to 1/30 s), x / 2 from k = 2 up.
+    Steps,
+    /// The car physics step (1/60 s, two per frame at 30): x * 2 / (k *
+    /// steps), so the steps fill the frame (x at 30 and 60, x / 2 at 120).
     Step,
-    /// x * (k / 2) above 60 (the step rate, 1 / step).
+    /// The step rate, 1 / step: x * k * steps / 2.
     StepMul,
+    /// No rescale of the instruction: r3 is a car, whose step fields (set
+    /// once by its init) are rewritten for k (`set_car_step`).
+    Car,
     /// No rescale: the game's frame tick (scene manager, main thread), used
     /// by the frame probe.
     Frame,
@@ -185,7 +211,9 @@ impl Rule {
             "pow" => Rule::Pow,
             "lerp" => Rule::Lerp,
             "interval" => Rule::Interval,
+            "steps" => Rule::Steps,
             "step" => Rule::Step,
+            "car" => Rule::Car,
             "step_mul" => Rule::StepMul,
             "frame" => Rule::Frame,
             _ => return None,
@@ -206,9 +234,10 @@ impl Rule {
                     x
                 }
             }
-            Rule::Step => x / (k / 2.0).max(1.0),
-            Rule::StepMul => x * (k / 2.0).max(1.0),
-            Rule::Frame => x,
+            Rule::Steps => x * steps(k) / 2.0,
+            Rule::Step => x * 2.0 / (k * steps(k)),
+            Rule::StepMul => x * k * steps(k) / 2.0,
+            Rule::Car | Rule::Frame => x,
         }
     }
 
@@ -216,6 +245,11 @@ impl Rule {
         let y = self.apply_f(x as f64, k).round() as i64;
         if x != 0 && y == 0 { x.signum() } else { y }
     }
+}
+
+/// Car physics steps per frame at step k: two below k = 2, else one.
+fn steps(k: f64) -> f64 {
+    if k < 2.0 { 2.0 } else { 1.0 }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -255,8 +289,32 @@ pub fn menu_cap_from_env(setting: u32) -> u32 {
     }
 }
 
+/// The step: how many of its 1/30 s frames the game's current frame is.
 pub fn k() -> f64 {
-    rate() as f64 / BASE as f64
+    f64::from_bits(STEP_K.load(Ordering::Relaxed))
+}
+
+/// Above 30, unless fixed (`ITC_FIXED_STEP`, `ITC_FRAME_CLOCK`): the limiter
+/// paces and k follows the frames' length.
+pub fn variable() -> bool {
+    static FIXED: OnceLock<bool> = OnceLock::new();
+    let fixed = *FIXED.get_or_init(|| std::env::var("ITC_FIXED_STEP").is_ok_and(|v| v != "0") || crate::loader::frame_clock());
+    rate() > BASE && !fixed
+}
+
+/// Game time over wall time (1.0: normal speed) since the last call; the
+/// stats panel's "game speed".
+pub fn game_speed() -> f32 {
+    static LAST: std::sync::Mutex<Option<(Instant, u64)>> = std::sync::Mutex::new(None);
+    let now = Instant::now();
+    let t = GAME_TIME_US.load(Ordering::Relaxed);
+    let mut last = LAST.lock().unwrap();
+    let speed = match *last {
+        Some((at, t0)) if now > at => (t - t0) as f64 / 1e6 / (now - at).as_secs_f64(),
+        _ => 1.0,
+    };
+    *last = Some((now, t));
+    speed as f32
 }
 
 /// Frames per second → the vblank rate our vblank thread runs at: 60 at the
@@ -283,6 +341,7 @@ pub fn init(setting: u32, menu_cap: u32) {
         None => setting,
     };
     RATE.store(rate, Ordering::Relaxed);
+    STEP_K.store((rate as f64 / BASE as f64).to_bits(), Ordering::Relaxed);
     CHOSEN.store(rate, Ordering::Relaxed);
     let probing = probe::init() | super::watch_write::init() | super::frame_scan::init();
     let table: Table = match toml::from_str(TABLE) {
@@ -290,12 +349,14 @@ pub fn init(setting: u32, menu_cap: u32) {
         Err(e) => {
             tracing::error!("[framerate] config/framerate.toml: {e}; staying at {BASE}");
             RATE.store(BASE, Ordering::Relaxed);
+            STEP_K.store(1f64.to_bits(), Ordering::Relaxed);
             return;
         }
     };
     if rate != BASE && std::env::var_os("ITC_NO_GAME_FIXES").is_some() {
         tracing::warn!("[framerate] ITC_NO_GAME_FIXES also leaves out the frame-rate patches");
         RATE.store(BASE, Ordering::Relaxed);
+        STEP_K.store(1f64.to_bits(), Ordering::Relaxed);
     }
     if std::env::var_os("ITC_NO_GAME_FIXES").is_some() {
         if probing {
@@ -355,7 +416,7 @@ pub fn init(setting: u32, menu_cap: u32) {
                 continue;
             }
         };
-        if reg.is_none() && kind(word).is_none() {
+        if reg.is_none() && rule != Rule::Car && kind(word).is_none() {
             tracing::warn!("[framerate] insn {:08X}: {word:08X} isn't an instruction the hook can rescale", i.addr);
             continue;
         }
@@ -365,11 +426,12 @@ pub fn init(setting: u32, menu_cap: u32) {
     let _ = SITES.set(sites);
     abi::set_insn_hook(insn_hook);
     let rate = self::rate();
-    let patched = apply_data(rate);
+    let patched = apply_data(k());
     if rate == BASE {
         tracing::info!("[framerate] {BASE} frames/s (the game's own rate); {n} sites ready for another");
     } else {
-        tracing::info!("[framerate] {rate} frames/s (k = {}): {patched} data words rescaled, {n} instruction sites", k());
+        let mode = if variable() { "a limit: the step follows the frames below it" } else { "fixed step" };
+        tracing::info!("[framerate] {rate} frames/s (k = {}, {mode}): {patched} data words rescaled, {n} instruction sites", k());
     }
 }
 
@@ -384,16 +446,24 @@ pub fn set_rate(rate: u32) -> bool {
     true
 }
 
-/// Pads seen by the constructor, given the repeat timing for `k`.
+/// Pads seen by the constructor, given the repeat timing for `k` (only
+/// when the rounded counts change: the variable step moves k every frame).
 fn rescale_pads(k: f64) -> usize {
+    static LAST: std::sync::Mutex<(u32, u32, usize)> = std::sync::Mutex::new((20, 4, 0));
+    let (delay, period) = (Rule::Mul.apply_i(20, k) as u32, Rule::Mul.apply_i(4, k) as u32);
     let pads = PADS.lock().unwrap();
+    let mut last = LAST.lock().unwrap();
+    if *last == (delay, period, pads.len()) {
+        return 0;
+    }
+    *last = (delay, period, pads.len());
     let mut n = 0;
     for &p in pads.iter() {
         // Still a pad (not freed and reused)?
         if crate::memory::readable(p) && PAD_VTABLES.contains(&unsafe { crate::memory::ld32(p) }) {
             unsafe {
-                crate::memory::st32(p + 0x114, Rule::Mul.apply_i(20, k) as u32);
-                crate::memory::st32(p + 0x118, Rule::Mul.apply_i(4, k) as u32);
+                crate::memory::st32(p + 0x114, delay);
+                crate::memory::st32(p + 0x118, period);
             }
             n += 1;
         }
@@ -437,26 +507,88 @@ fn apply_pending() {
         tracing::info!("[framerate] scene {scene} at game frame {}", GAME_FRAMES.load(Ordering::Relaxed));
     }
     let rate = target(scene);
-    if rate == self::rate() {
-        return;
-    }
     let old = self::rate();
-    RATE.store(rate, Ordering::Release);
-    apply_data(rate);
-    let gfx = GFX.load(Ordering::Acquire);
-    if gfx != 0 {
-        // The game's vblank wait: 2 at 30, 1 above (what its init stores for
-        // the interval the site sets). D3D's own PresentationInterval is
-        // immediate (0x80000000) at every rate, so it stays.
-        unsafe { crate::memory::st32(gfx + 0x130, Rule::Interval.apply_i(2, k()) as u32) };
+    if rate != old {
+        RATE.store(rate, Ordering::Release);
+        FRAME_DT.store(0, Ordering::Relaxed);
+        let gfx = GFX.load(Ordering::Acquire);
+        if gfx != 0 {
+            unsafe { crate::memory::st32(gfx + 0x130, vblank_wait()) };
+        }
     }
-    let pads = rescale_pads(k());
-    tracing::info!("[framerate] {old} -> {rate} frames/s (k = {}; {pads} pads)", k());
+    // The step for this frame: the last frame's length while the target is
+    // a limit, else the target.
+    let full = rate as f64 / BASE as f64;
+    let dt = f64::from_bits(FRAME_DT.load(Ordering::Relaxed));
+    let k = if variable() && dt > 0.0 { (1.0 / (BASE as f64 * dt)).clamp(1.0, full) } else { full };
+    let was = self::k();
+    let mut pads = 0;
+    if k != was && ((k - was).abs() > was * 1e-3 || rate != old) {
+        STEP_K.store(k.to_bits(), Ordering::Relaxed);
+        apply_data(k);
+        pads = rescale_pads(k);
+    }
+    if rate != old {
+        let mode = if variable() { ", a limit" } else { "" };
+        tracing::info!("[framerate] {old} -> {rate} frames/s (k = {}{mode}; {pads} pads)", self::k());
+    }
 }
 
-/// Writes every data site for `rate` from its original value; how many.
-fn apply_data(rate: u32) -> usize {
-    let k = rate as f64 / BASE as f64;
+/// The game's vblank wait (gfx+0x130) for the target: 2 at 30, 1 above
+/// (what its init stores for the interval the site sets); 0 (none) while
+/// `pace` limits instead. D3D's own PresentationInterval is immediate
+/// (0x80000000) at every rate, so it stays.
+fn vblank_wait() -> u32 {
+    if variable() { 0 } else { Rule::Interval.apply_i(2, rate() as f64 / BASE as f64) as u32 }
+}
+
+unsafe extern "C-unwind" {
+    fn orig_sub_8258DAA8(ctx: &mut PpcContext);
+}
+
+/// The game's wait after each Swap (8258DAA8, r3 = its graphics wrapper):
+/// D3D's throttle, then until the vblank counter reaches gfx+0x130 and moves
+/// once more, so a late frame waits for the next vblank. While the target is
+/// a limit the wait is 0 and this holds the frame to 1 / target s from the
+/// last one instead (a late frame goes on at once, no debt kept), and the
+/// frame's length sets the next step.
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn sub_8258DAA8(ctx: &mut PpcContext) {
+    if variable() {
+        unsafe { crate::memory::st32(ctx.r[3] as u32 + 0x130, 0) };
+        pace(rate());
+    }
+    unsafe { orig_sub_8258DAA8(ctx) };
+}
+
+/// Sleeps until 1 / `target` s after the last frame's end, then records the
+/// frame's length (the next frame's step).
+fn pace(target: u32) {
+    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if let Some(l) = *last {
+        let deadline = l + Duration::from_nanos(1_000_000_000 / target as u64);
+        // Sleep to within a millisecond, then yield: sleep overshoots by up
+        // to ~0.1 ms, which at 240 is 2-3% of a frame.
+        let now = Instant::now();
+        if deadline > now + Duration::from_millis(1) {
+            std::thread::sleep(deadline - now - Duration::from_millis(1));
+        }
+        while Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+    }
+    let now = Instant::now();
+    // A gap over 1/4 s is a pause in pacing (fixed at 30 meanwhile, or a
+    // load): no step from it.
+    let dt = last.map_or(0.0, |l| (now - l).as_secs_f64());
+    FRAME_DT.store(if dt < 0.25 { dt } else { 0.0 }.to_bits(), Ordering::Relaxed);
+    *last = Some(now);
+}
+
+/// Writes every data site for step `k` from its original value; how many.
+fn apply_data(k: f64) -> usize {
     let data = DATA.lock().unwrap();
     for (a, ty, rule, orig) in data.iter() {
         unsafe {
@@ -465,7 +597,7 @@ fn apply_data(rate: u32) -> usize {
             } else {
                 write_data(*a, ty, *orig as u32);
             }
-            if rate != BASE {
+            if k != 1.0 {
                 patch_data(*a, ty, *rule, k);
             }
         }
@@ -570,10 +702,13 @@ unsafe extern "C-unwind" fn insn_hook(ctx: &mut PpcContext, addr: u32) {
         }
     }
     let rate = rate();
-    if rate == BASE || rate < site.min_rate {
+    let k = k();
+    if rate == BASE || BASE as f64 * k < site.min_rate as f64 {
         return;
     }
-    let k = k();
+    if site.rule == Rule::Car {
+        return unsafe { set_car_step(ctx.r[3] as u32, k) };
+    }
     if let Some(r) = site.reg {
         let r = r as usize;
         if r < 32 {
@@ -615,6 +750,24 @@ unsafe extern "C-unwind" fn insn_hook(ctx: &mut PpcContext, addr: u32) {
         Kind::LoadF32 => ctx.f[d] = site.rule.apply_f(ctx.f[d], k) as f32 as f64,
         Kind::LoadF64 => ctx.f[d] = site.rule.apply_f(ctx.f[d], k),
         Kind::LoadI32 => ctx.r[d] = site.rule.apply_i(ctx.r[d] as u32 as i32 as i64, k) as u32 as u64,
+    }
+}
+
+/// The car's step fields for step `k`, as its init (sub_820B0EE8) would
+/// store them through the `step`/`step_mul` sites: +0x930 the step dt
+/// (820029E8, 1/60), +0x934 and +0x938 its rate (82002978, 60.0), +0x93C the
+/// substep dt (820029E4, 1/600).
+unsafe fn set_car_step(car: u32, k: f64) {
+    use crate::memory::{ld32, st32};
+    let f = |a: u32| f32::from_bits(unsafe { ld32(a) }) as f64;
+    let dt = Rule::Step.apply_f(f(0x8200_29E8), k) as f32;
+    let hz = Rule::StepMul.apply_f(f(0x8200_2978), k) as f32;
+    let sub = Rule::Step.apply_f(f(0x8200_29E4), k) as f32;
+    unsafe {
+        st32(car + 0x930, dt.to_bits());
+        st32(car + 0x934, hz.to_bits());
+        st32(car + 0x938, hz.to_bits());
+        st32(car + 0x93C, sub.to_bits());
     }
 }
 
@@ -741,9 +894,24 @@ mod tests {
         assert_eq!(Rule::Step.apply_f(1.0 / 60.0, 2.0), 1.0 / 60.0);
         assert_eq!(Rule::Step.apply_f(1.0 / 60.0, 4.0), 1.0 / 120.0);
         assert_eq!(Rule::StepMul.apply_f(60.0, 8.0), 240.0);
-        // Two steps per frame at 30, one above.
-        assert_eq!(Rule::Div.apply_i(2, 2.0), 1);
-        assert_eq!(Rule::Div.apply_i(2, 4.0), 1);
+        // Two steps per frame at 30, one from 60.
+        assert_eq!(Rule::Steps.apply_i(2, 1.0), 2);
+        assert_eq!(Rule::Steps.apply_i(2, 2.0), 1);
+        assert_eq!(Rule::Steps.apply_i(2, 4.0), 1);
+        // Any k (the variable step): the steps fill the frame, 1 / (30 k).
+        for k in [1.0, 1.25, 1.5, 1.99, 2.0, 3.7, 4.0, 8.0] {
+            let n = Rule::Steps.apply_i(2, k) as f64;
+            let step = Rule::Step.apply_f(1.0 / 60.0, k);
+            assert!((n * step - 1.0 / (30.0 * k)).abs() < 1e-12, "k {k}: {n} x {step}");
+            assert!((Rule::StepMul.apply_f(60.0, k) * step - 1.0).abs() < 1e-12, "k {k}");
+            assert!(step <= 1.0 / 60.0 + 1e-12, "k {k}: no step longer than the game's");
+        }
+        // At the fixed rates these are the old rules (div for the count,
+        // x / max(k/2, 1) for the step), so fixed runs don't change.
+        for k in [1.0, 2.0, 4.0, 8.0] {
+            assert_eq!(Rule::Steps.apply_i(2, k), Rule::Div.apply_i(2, k));
+            assert_eq!(Rule::Step.apply_f(1.0 / 60.0, k), 1.0 / 60.0 / (k / 2.0).max(1.0));
+        }
     }
 
     #[test]
@@ -752,6 +920,7 @@ mod tests {
         for i in &t.insn {
             assert!(Rule::parse(&i.rule).is_some(), "{:08X}: rule {}", i.addr, i.rule);
         }
+        assert!(t.insn.iter().any(|i| i.addr == 0x820C_3030 && i.rule == "car"));
         for d in &t.data {
             assert!(Rule::parse(&d.rule).is_some(), "{:08X}: rule {}", d.addr, d.rule);
         }

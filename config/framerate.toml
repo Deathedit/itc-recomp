@@ -47,10 +47,20 @@ rule = "div"
 # sub_820C3020 (per car, per frame): `li r29,2`, the number of physics steps
 # per frame. Each step reads the car's input (820BFD30), runs 820B6498 (dt
 # 1/60 from car+0x930, car+0x940 = 10 substeps of 1/600) and 820C1D78. At 60
-# one step per frame gives the same steps as at 30.
+# one step per frame gives the same steps as at 30. Rule steps: 2 below k = 2
+# (frames longer than 1/60 s: two shorter steps), 1 from k = 2 up.
 [[insn]]
 addr = 0x820C3060
-rule = "div"
+rule = "steps"
+
+# 820C3030 (`mr r31,r3`, the same function's entry, r3 = the car): the car's
+# step fields (+0x930 dt, +0x934/+0x938 1/dt, +0x93C substep), which the car
+# init below sets once, are rewritten for the current k every frame, so a
+# change of rate (and the variable step below the Frame limit) reaches cars
+# that already exist.
+[[insn]]
+addr = 0x820C3030
+rule = "car"
 # 820B90B8 (sub_820B8D30, physics world init): stores 1/30 (820029EC) into
 # the world's +4 (its default dt).
 [[insn]]
@@ -121,11 +131,13 @@ reg = 3
 addr = 0x82222330
 rule = "mul"
 
-# ---- car physics step above 60 ----
-# At 60 one 1/60 s step per frame (820C3060 above) is the 30 fps physics step
-# for step. At 120/240 a frame is shorter than a step, so the step itself
-# shrinks to the frame (rule step: x / (k/2); step_mul: x * (k/2)); the 10
-# substeps (car+0x940) stay, so a substep is a tenth of the step.
+# ---- car physics step ----
+# The steps per frame (820C3060 above) times the step make the frame: rule
+# step is x * 2 / (k * steps), step_mul its inverse. At 30 and 60 that is the
+# game's 1/60 s; at 120/240 a frame is shorter than a step, so the step
+# shrinks to the frame; between 30 and 60 (the variable step) two steps share
+# the frame. The 10 substeps (car+0x940) stay, so a substep is a tenth of
+# the step.
 
 # 820B10DC (car init, sub_820B0EE8): car+0x930 = 1/60 (820029E8), the step dt.
 [[insn]]
