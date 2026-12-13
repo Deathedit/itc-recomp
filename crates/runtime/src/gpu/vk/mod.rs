@@ -2136,8 +2136,8 @@ impl Renderer {
 
     /// Waits for resolves still on the GPU (or still to be converted on the
     /// CPU) that write [a, b): the CPU is about to read that memory.
-    fn wait_resolves(&mut self, a: u32, b: u32) -> Result<()> {
-        self.materialize(a, b)?;
+    fn wait_resolves(&mut self, a: u32, b: u32, why: lazy::Reader) -> Result<()> {
+        self.materialize(a, b, why)?;
         let value = self.pending.iter().filter(|&&(s, e, _)| s < b && a < e).map(|p| p.2).max();
         if value.is_none() && !self.readback_overlaps(a, b) {
             return Ok(());
@@ -2279,7 +2279,7 @@ impl Renderer {
                 }
             } else {
                 for &(a, b) in ranges {
-                    self.wait_resolves(a, b)?;
+                    self.wait_resolves(a, b, lazy::Reader::CpuTexture)?;
                 }
                 // CPU writes since the last watched check (a GPU untile's
                 // content is stale then: don't adopt the bytes as its hash).
@@ -3352,7 +3352,7 @@ impl Renderer {
             let known = self.shadow_valid.iter().any(|&(s, e)| s <= start && end <= e) || self.lazy_covers(start, end);
             if !known {
                 // Guest memory is read below: bring it up to date.
-                self.materialize(start, end)?;
+                self.materialize(start, end, lazy::Reader::PartialResolve)?;
             }
             let regions: Vec<vk::BufferCopy> = keep
                 .iter()
@@ -3609,7 +3609,7 @@ impl Backend for Renderer {
     }
 
     fn make_visible(&mut self, start: u32, end: u32) {
-        if let Err(e) = self.materialize(start, end) {
+        if let Err(e) = self.materialize(start, end, lazy::Reader::Present) {
             self.log_once(format!("writing resolved memory failed: {e:#}"));
         }
     }

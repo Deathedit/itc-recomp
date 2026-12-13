@@ -1123,3 +1123,16 @@ that wait on the Present before it (`ITC_FRAMES_AHEAD`, default 2; 1 = the game'
   frames at 2x 21:9 look right.
 - The ~0.35 ms of idle left isn't frame latency (3 ahead doesn't move it).
 
+
+## Partial resolves no longer make ranges eager (2026-12-13)
+Race 2 at 2x 21:9 spent 0.83 ms a frame in "Lazy" (16 copies of resolved textures from the shadow to
+guest memory over PCIe); race 1 had none. When race 2 loaded, new resolve targets reused memory of
+old lazy ranges. A resolve over part of its destination fills the rest of the shadow from guest
+memory, so it materializes the lazy ranges it touches first, and `materialize` put every range it
+wrote on the eager list, as if the CPU read it. The new resolves overlapping those (start, end)
+pairs were then copied every frame. Only the GPU reads in that case: `materialize` now takes a
+`lazy::Reader`, and `PartialResolve` copies once without making the range eager (the debug line
+says which reader made a range eager).
+- Race 2 frames/s, 3 interleaved runs: 174 185 201 → 206 209 204 (race 1 unchanged, 199-207).
+  GPU busy in race 2 4.32 → 3.59 ms a frame; no range goes eager in the attract run.
+- Checks: story menu frames 2380-2440 byte-identical; race 2 frames look right; no faults.

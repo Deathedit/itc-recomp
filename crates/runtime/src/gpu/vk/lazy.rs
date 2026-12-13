@@ -70,6 +70,22 @@ pub fn requested() -> bool {
     PENDING.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Who needs a lazy range in guest memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reader {
+    /// D3D locking the texture.
+    Lock,
+    /// A texture the GPU path can't load, read from guest memory.
+    CpuTexture,
+    /// A swap whose front buffer isn't presented from the GPU.
+    Present,
+    /// A resolve over part of the range keeping the rest: guest memory
+    /// fills the rest of the shadow. Only the GPU reads it, so the range
+    /// isn't made eager (it was, and the 8 resolved textures whose memory
+    /// race 2 reused were copied over PCIe every frame, ~0.8 ms at 2x).
+    PartialResolve,
+}
+
 impl Renderer {
     /// Whether resolves may stay on the GPU.
     pub(super) fn lazy_resolves(&self) -> bool {
@@ -103,7 +119,7 @@ impl Renderer {
 
     /// Records the copies that bring guest memory up to date over every lazy
     /// range that touches [start, end), leaving pages the CPU wrote since.
-    pub(super) fn materialize(&mut self, start: u32, end: u32) -> Result<()> {
+    pub(super) fn materialize(&mut self, start: u32, end: u32, why: Reader) -> Result<()> {
         if !self.lazy_overlaps(start, end) {
             return Ok(());
         }
@@ -132,8 +148,8 @@ impl Renderer {
                 self.pending.push((r.start, r.end, self.submitted + 1));
             }
             self.lazy.written += 1;
-            if !self.lazy.eager.contains(&(r.start, r.end)) {
-                tracing::debug!("[vk] resolved texture {:08X}-{:08X} is read outside the GPU: copied from now on", r.start, r.end);
+            if why != Reader::PartialResolve && !self.lazy.eager.contains(&(r.start, r.end)) {
+                tracing::debug!("[vk] resolved texture {:08X}-{:08X} is read outside the GPU ({why:?}, {start:08X}-{end:08X}): copied from now on", r.start, r.end);
                 self.lazy.eager.push((r.start, r.end));
             }
         }
@@ -170,7 +186,7 @@ impl Renderer {
         };
         let mut result = Ok(());
         for (a, b) in requests {
-            result = result.and(self.wait_resolves(a, b));
+            result = result.and(self.wait_resolves(a, b, Reader::Lock));
         }
         SHARED.lock().unwrap().served = asked;
         SERVED.notify_all();
