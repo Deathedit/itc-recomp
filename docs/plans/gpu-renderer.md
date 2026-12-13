@@ -218,6 +218,8 @@ draws are counted and skipped and resolves fill their destination with the last 
   draw cost ~5% of the CP).
 - `ITC_RES_SCALE=1..4`: the resolution scale at startup (overrides the setting).
   `ITC_RES_SWITCH=frame:scale,...`: switch at those frames (tests the live change).
+- `ITC_FRAMES_AHEAD=N` (default 2, 1-4): frames the game may record ahead of the GPU (D3D's own
+  limit is 1; `d3d/hooks.rs` `frames_ahead`).
 - `ITC_GPU_PASSES=N`: GPU time per pass and per kind of copy (timestamp queries), averaged over N
   frames, in `itc.log`: render passes by their first target (pitch, format, MSAA), resolves, scaled
   surface copies, texture loads, present, clears, EDRAM copies; plus the GPU's idle time between

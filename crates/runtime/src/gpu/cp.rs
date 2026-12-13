@@ -161,6 +161,10 @@ pub trait Backend {
     fn serve_requests(&mut self) {}
     /// Called at each XE_SWAP after `flush` (per-frame summaries).
     fn end_frame(&mut self, _frame: u64) {}
+    /// Batches submitted that the GPU hasn't finished (timelines and logs).
+    fn gpu_pending(&self) -> u64 {
+        0
+    }
     /// Totals for the logs.
     fn summary(&self) -> String {
         String::new()
@@ -210,6 +214,8 @@ pub struct Cp {
     /// Per-frame CP timing: the running ring segment's start, busy time
     /// (executing packets) and time spent in WAIT_REG_MEM this frame.
     seg_start: Option<Instant>,
+    /// When the last ring segment ended (`ITC_CP_TIMELINE`: the wait before the next).
+    seg_end: Option<Instant>,
     busy: Duration,
     waited: Duration,
     /// The last frame's busy time (ms).
@@ -295,6 +301,7 @@ impl Cp {
             wait_limit: None,
             gpu_fences: 0,
             seg_start: None,
+            seg_end: None,
             busy: Duration::ZERO,
             waited: Duration::ZERO,
             last_busy_ms: 0.0,
@@ -397,6 +404,8 @@ impl Cp {
         let mut r = Reader { base: physical_to_guest(physical(ring)), size: dwords, pos: read, end: write };
         let t0 = Instant::now();
         self.seg_start = Some(t0);
+        let waited = self.seg_end.map_or(0.0, |e| (t0 - e).as_secs_f64() * 1000.0);
+        let pending0 = self.backend.as_ref().map_or(0, |b| b.gpu_pending());
         let (draws0, frame0) = (self.draws, self.frames);
         self.execute_buffer(host, &mut r);
         if let Some(s) = self.seg_start.take() {
@@ -404,13 +413,16 @@ impl Cp {
         }
         if timeline_frames().is_some_and(|r| r.contains(&self.frames)) {
             tracing::info!(
-                "[gpu] timeline: segment {} dwords, {} draws, {:.2} ms{}",
+                "[gpu] timeline: waited {:.2} ms (GPU {} batches behind), segment {} dwords, {} draws, {:.2} ms{}",
+                waited,
+                pending0,
                 (write + dwords - read) % dwords,
                 self.draws - draws0,
                 t0.elapsed().as_secs_f64() * 1000.0,
                 if self.frames != frame0 { " (swap)" } else { "" }
             );
         }
+        self.seg_end = Some(Instant::now());
         write
     }
 

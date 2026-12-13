@@ -54,9 +54,32 @@ fn texture(p: u32) -> String {
     })
 }
 
+/// Frames in flight. StartNewSegment (8229EC00) blocks on the last
+/// Present's fence (dev+0x34E4) before the first new segment after a
+/// Present, so the GPU finishes frame N before the game records most of
+/// frame N+1 and idles while the game starts it (~0.9 ms a race frame at
+/// 2x). Waiting on the Present before it instead lets the game record frame
+/// N+1 while the GPU draws frame N: 2 by default (notes.md "Two frames in
+/// flight"), `ITC_FRAMES_AHEAD=1` the game's own limit, up to 4.
+fn frames_ahead(ctx: &mut PpcContext) {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static PREV: std::sync::Mutex<std::collections::VecDeque<u32>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+    let n = *N.get_or_init(|| std::env::var("ITC_FRAMES_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(2).clamp(1, 4));
+    if n == 1 || ctx.lr as u32 != 0x8229_ED40 {
+        return;
+    }
+    let fence = arg(ctx, 1);
+    if fence != 0 {
+        let mut q = PREV.lock().unwrap();
+        q.push_back(fence);
+        ctx.r[4] = if q.len() >= n { q.pop_front().unwrap() as u64 } else { 0 };
+    }
+}
+
 hooks! {
     orig_sub_8229E908 => fn sub_8229E908(ctx) {
         // CDevice::BlockOnFence(this, fence, type, resource)
+        frames_ahead(ctx);
         if trace::on() {
             let t0 = std::time::Instant::now();
             let (fence, kind, res, from) = (arg(ctx, 1), arg(ctx, 2), arg(ctx, 3), caller(ctx));

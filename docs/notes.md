@@ -1104,3 +1104,22 @@ draws 26 / 186 ms → 10 / 47 ms with a warm driver cache, 73 / 2812 ms → 8 / 
 "Done: persistent caches". The SPIR-V post-pass now hands out ids deterministically (two id orders
 were possible for shaders with several textures). Off: `ITC_SHADER_CACHE=0`; `=verify` checks cached
 translations against fresh ones.
+
+## Two frames in flight (2026-12-13)
+At 2x 21:9 (attract race, 240 limit) the GPU idled 0.8-1.0 ms a frame between batches. Keeping a
+batch queued ahead (submitting while the GPU still had one) doubled the batches and changed nothing:
+the CP had no work at those moments. The ring timeline (`ITC_CP_TIMELINE`, which now logs the wait
+before each segment and how many batches the GPU was behind) showed why: after each swap the CP
+waited 1.4-2.3 ms for the next segment, which arrived with the GPU idle. D3D's StartNewSegment
+(8229EC00) blocks on the Present it just issued (dev+0x34E4, `BlockOnFence` from 8229ED40), so the
+GPU finished frame N before the game recorded most of frame N+1. The `BlockOnFence` hook now makes
+that wait on the Present before it (`ITC_FRAMES_AHEAD`, default 2; 1 = the game's own limit).
+- Race frames/s, 3 interleaved runs each (race 1, race 2): 1 ahead 195-197, 162-171; 2 ahead
+  200-203, 176-191; 3 ahead 201-205, 176-197 (no better than 2). GPU idle 0.82-1.01 → 0.34-0.36 ms
+  a frame. Race 1 is partly at the 240 limit.
+- Costs at most one frame of latency while the GPU limits (~5 ms here); at the frame limit the
+  limiter paces the game and nothing more queues.
+- Checks: story menu frames 2380-2440 byte-identical (frame clock); same warnings, no faults; race
+  frames at 2x 21:9 look right.
+- The ~0.35 ms of idle left isn't frame latency (3 ahead doesn't move it).
+

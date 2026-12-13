@@ -3548,6 +3548,10 @@ impl Renderer {
 }
 
 impl Backend for Renderer {
+    fn gpu_pending(&self) -> u64 {
+        self.submitted - self.completed().min(self.submitted)
+    }
+
     fn draw(&mut self, regs: &[u32], gens: crate::gpu::cp::ConstGens, shaders: &ShaderState, packet: &draw::DrawPacket) -> bool {
         // Clock reads per draw only with ITC_RENDER_TIMERS (~5% of the CP).
         let t0 = fine_timers().then(std::time::Instant::now);
