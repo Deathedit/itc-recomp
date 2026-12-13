@@ -29,6 +29,10 @@ pub struct Emitter<'a> {
     /// Instructions followed by `abi::insn_hook(ctx, addr)` (the frame-rate
     /// patch sites of config/framerate.toml). Only non-branch instructions.
     pub insn_hooks: BTreeSet<u32>,
+    /// Registers in locals (`locals.rs`), for functions whose address is
+    /// in `locals_range` (`--locals-range`, for bisecting; else all).
+    pub register_locals: analyse::config::RegisterLocals,
+    pub locals_range: (u32, u32),
 }
 
 /// What a function needs from outside its own body.
@@ -69,6 +73,8 @@ impl<'a> Emitter<'a> {
             noreturn: Vec::new(),
             trivial: false,
             insn_hooks: BTreeSet::new(),
+            register_locals: analyse::config::RegisterLocals::Off,
+            locals_range: (0, u32::MAX),
         }
     }
 
@@ -134,6 +140,14 @@ impl<'a> Emitter<'a> {
                 st.line("}");
             }
             body = std::mem::take(&mut st.out);
+            use analyse::config::RegisterLocals;
+            if self.register_locals != RegisterLocals::Off
+                && !sj
+                && (self.locals_range.0..=self.locals_range.1).contains(&f.addr)
+                && let Some(b) = crate::locals::localize(&body, self.register_locals == RegisterLocals::Leaf)
+            {
+                body = b;
+            }
         }
 
         let mut code = String::new();

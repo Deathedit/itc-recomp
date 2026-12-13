@@ -4,6 +4,7 @@
 
 pub mod emit;
 pub mod func;
+pub mod locals;
 pub mod output;
 pub mod vmx;
 

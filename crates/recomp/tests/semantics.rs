@@ -606,6 +606,9 @@ fn semantics() {
     assert!(an.label_failures.is_empty(), "{:?}", an.label_failures);
     let hooks = BTreeSet::new();
     let mut e = Emitter::new(&an, &hooks);
+    // Registers in locals in every function the pass handles (the game's
+    // default, `leaf`, is a subset; `off` is the emitter output unchanged).
+    e.register_locals = analyse::config::RegisterLocals::All;
     let mut src = String::from(itc_recomp::PRELUDE);
     for f in &an.functions {
         src.push_str(&e.function(f).code);

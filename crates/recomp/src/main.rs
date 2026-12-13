@@ -1,10 +1,14 @@
 //! itc-recomp [config/itc.toml] [--xex PATH] [--out DIR] [--analyse-only] [--trivial]
+//!            [--register-locals off|leaf|all] [--locals-range LO-HI]
 //!
 //! Analyses default.xex and writes the guest crates to generated/ (only
 //! files whose bytes changed), plus generated/report.txt,
 //! generated/symbols.tsv, generated/shards.txt and config/switch_tables.toml.
 //! `--trivial` (compile-time spike) emits every non-branch instruction as
 //! one trivial statement.
+//! `--register-locals` overrides `register_locals` in the config (which
+//! functions keep guest registers in Rust locals); `--locals-range` limits
+//! that to functions at hex addresses LO..=HI (for bisecting a miscompile).
 
 use analyse::{Analysis, Config, config::Hooks};
 use anyhow::{Context, Result};
@@ -73,6 +77,17 @@ fn main() -> Result<()> {
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(10);
         let chunk = n.div_ceil(threads);
         let trivial = flag("--trivial");
+        let register_locals = match opt("--register-locals") {
+            Some(m) => m.parse().map_err(anyhow::Error::msg)?,
+            None => cfg.register_locals,
+        };
+        let locals_range = match opt("--locals-range") {
+            Some(r) => {
+                let (a, b) = r.split_once('-').context("--locals-range LO-HI (hex)")?;
+                (u32::from_str_radix(a, 16)?, u32::from_str_radix(b, 16)?)
+            }
+            None => (0, u32::MAX),
+        };
         let results: Vec<(Vec<FnOut>, BTreeMap<String, usize>, Vec<(u32, u32)>, Vec<(u32, u32)>)> = std::thread::scope(|sc| {
             let hs: Vec<_> = an
                 .functions
@@ -85,6 +100,8 @@ fn main() -> Result<()> {
                         let mut e = Emitter::new(an, hooks);
                         e.trivial = trivial;
                         e.insn_hooks = insn_hooks.clone();
+                        e.register_locals = register_locals;
+                        e.locals_range = locals_range;
                         let v: Vec<FnOut> = fs.iter().map(|f| e.function(f)).collect();
                         (v, e.untranslated, e.unresolved, e.noreturn)
                     })

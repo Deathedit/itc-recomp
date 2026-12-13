@@ -5,6 +5,9 @@ out = "generated"
 # a function goes to guest-big (see docs/notes.md, "Recompiler").
 shard_insns = 30000
 big_function_insns = 4000
+# Guest registers in Rust locals: "leaf" (functions without calls; the
+# default), "all" or "off" (crates/recomp/src/locals.rs).
+register_locals = "leaf"
 
 # Data inside the code pages (never decoded): [{ start, end }].
 # 0x825B8AF4: a pointer (0x825B8B20) after the blr of sub_825B8A50 (gap discovery would make it a function).

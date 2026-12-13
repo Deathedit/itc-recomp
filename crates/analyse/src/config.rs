@@ -39,6 +39,36 @@ pub struct Config {
     pub helpers: Option<Helpers>,
     #[serde(default)]
     pub setjmp: Option<SetJmp>,
+    /// Guest registers in Rust locals inside functions, synced with the
+    /// context at calls and returns (`crates/recomp/src/locals.rs`).
+    #[serde(default)]
+    pub register_locals: RegisterLocals,
+}
+
+/// Which functions keep guest registers in locals.
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RegisterLocals {
+    /// None: every register access goes through the context.
+    Off,
+    /// Functions that make no calls (the default: about 11% less guest CPU
+    /// on the main thread; with calls, the syncs cost more than they save).
+    #[default]
+    Leaf,
+    /// Every function the pass can handle.
+    All,
+}
+
+impl std::str::FromStr for RegisterLocals {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "off" => Ok(Self::Off),
+            "leaf" => Ok(Self::Leaf),
+            "all" => Ok(Self::All),
+            _ => Err(format!("register locals: off, leaf or all, not {s:?}")),
+        }
+    }
 }
 
 fn one() -> u32 {

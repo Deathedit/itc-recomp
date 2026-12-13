@@ -163,6 +163,13 @@ pub fn report_fault(f: &crate::platform::Fault) {
         f.host,
         f.pc
     );
+    // The pc as an offset in its module, for `llvm-symbolizer --obj=target/release/itc`
+    // (generated code keeps guest registers in locals, so the context, and
+    // the back chain below, are only as fresh as the last call or return).
+    let mut info: libc::Dl_info = unsafe { core::mem::zeroed() };
+    if f.pc != 0 && unsafe { libc::dladdr(f.pc as *const libc::c_void, &mut info) } != 0 && !info.dli_fbase.is_null() {
+        let _ = writeln!(s, "[fault] host pc is module offset {:#x}", f.pc - info.dli_fbase as usize);
+    }
     crate::platform::raw_stderr(&s);
     tracing::error!("{}", s.trim());
     if tid != 0 {

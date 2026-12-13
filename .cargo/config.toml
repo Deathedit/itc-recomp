@@ -2,5 +2,8 @@
 rustflags = ["-C", "target-cpu=x86-64-v3"]
 
 [target.x86_64-unknown-linux-gnu]
+# -disable-early-taildup: LLVM's early tail duplication miscompiles some
+# guest functions once their registers are locals (a value lost on one path
+# of the `loop { match l }` dispatch; docs/notes.md, 2026-12-13).
 linker = "clang"
-rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "llvm-args=-enable-dfa-jump-thread", "-C", "link-arg=-fuse-ld=lld"]
+rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "llvm-args=-enable-dfa-jump-thread", "-C", "llvm-args=-disable-early-taildup", "-C", "link-arg=-fuse-ld=lld"]

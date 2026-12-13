@@ -978,6 +978,7 @@ a frame; ~215 calls return at once). A frame over 4.17 ms waits for a second vbl
   never used on this host: the target section's take precedence.
 - Next, recompiler work: guest registers in locals instead of the context (est. 15-30%), guest
   memory through one fixed base, structured control flow instead of `loop { match }`, then PGO.
+  (Registers in locals: below, 2026-12-13; 11% on guest-main for leaf functions only.)
 
 ## Scaled textures by a compute shader (2026-12-13)
 - Profile at the user's settings (2x, 21:9 so 2.625x2, 240 limit; attract race frames 8101-8400,
@@ -1021,3 +1022,45 @@ a frame; ~215 calls return at once). A frame over 4.17 ms waits for a second vbl
 - Checks: validation silent (windowed, title to race), tests pass, window dumps (`ITC_DUMP_WINDOW`)
   of menus and the 21:9 race look right, headless frame dumps match the earlier ones but for the
   stats overlay.
+
+## CPU: guest registers in locals (2026-12-13)
+- `crates/recomp/src/locals.rs` rewrites an emitted function so that the registers it uses
+  (`ctx.r[N]`, `f`, `v`, `cr`, `lr`, `ctr`, `xer.so`/`ca`) are Rust locals. They are loaded on entry,
+  stored back before calls and returns (only the ones the function writes) and reloaded after
+  calls (all of them: no reliance on the ABI's nonvolatile registers). Functions that pass `ctx`
+  anywhere else (mfcr, lwarx/stwcx, mtmsrd, mtcrf, setjmp frames) are left alone.
+  `register_locals` in config/itc.toml picks `leaf` (default), `all` or `off`; `off` gives
+  exactly the old output. `itc-recomp --register-locals MODE` overrides it, and `--locals-range
+  LO-HI` limits it to a function address range (for bisecting).
+- **Measured** (attract race frames between the 2.625x2 scale switches, 70 s headless runs, three
+  interleaved per build, per-thread CPU from /proc):
+
+  | build | guest-main ms/frame (all cores) | guest-main ms/frame (3 cores) |
+  |---|---|---|
+  | main | 1.86-1.90 | 1.78-1.89 |
+  | `all` (15,798 functions) | 2.04-2.12 | 1.94-2.13 |
+  | `leaf` (3,297 functions without calls) | 1.66-1.69 | 1.61-1.68 |
+
+  `all` is ~5% slower than main, its binary is 30% bigger (92 vs 70 MB) and the guest crates
+  take 2.7x longer to build: the stores and reloads at every one of the 72k call sites cost more
+  than the context traffic they remove, and LLVM spills the locals of the big `loop { match }`
+  functions anyway. `leaf` is 11% less guest-main CPU with a slightly smaller binary. The render
+  thread (guest-8, mostly runtime code) and frames/s (GPU-bound) don't change.
+- **LLVM miscompile.** With `all`, the game faulted 0.1 s in: bisecting by function range found
+  `sub_823BB048`. Rewritten alone it stored 0 where its source stores a pointer loaded from the
+  stack (on one path of its dispatch loop), and `sub_823BD5B0` later read that 0. A standalone
+  copy of the function with stub callees reproduced it at opt-level 2 (not 0/1, not with
+  `-C no-prepopulate-passes`), and `-opt-bisect-limit` named the machine pass:
+  early tail duplication. The target rustflags now pass `-disable-early-taildup`; on main's code
+  it makes no measurable difference.
+- **Caveat:** between syncs the context is stale, so a fault's back chain, `ITC_SAMPLE` and the
+  `--seconds` thread dump see a localized function's registers as of its entry. With `leaf`
+  that's only leaf functions, which rarely move r1 or LR. The fault report now also prints the
+  host pc as an offset into the binary (`llvm-symbolizer --obj=target/release/itc OFFSET`).
+- **Checks:** recomp unit tests, the semantic tests with `all`, the runtime/abi/xenos tests; menu
+  frames 2390-2430 byte-identical to main at the frame clock; race frames 2400-7400 identical,
+  later ones differ only by the race's random colour filter; `throttle_first_race.txt` wins the
+  race and reaches the garage (frame 4500).
+- Next on the CPU side: fewer syncs at calls (reload only volatile registers, keep nonvolatile
+  ones in locals; needs care with setjmp/longjmp and the unwinder), guest memory through one fixed
+  base, structured control flow.
