@@ -117,6 +117,8 @@ emission ~230 ms; output is deterministic and files are written only when their 
 Runtime linked against `generated/guest-index` (47 shards + guest-big, release build 38 s incl. runtime).
 Build: `cargo run --release -p itc-recomp -- config/itc.toml` once (generated/ is git-ignored), then
 `cargo build --release -p itc-runtime`; run `target/release/itc game [--headless] [--seconds N]`.
+Optional, for first runs without shader stalls: `cargo run --release -p itc-tools --bin
+itc-shaderpack -- game` once (writes `generated/shaders.pack`, `docs/plans/pipeline-libraries.md`).
 
 - **I1** reached: CRT init and main run; 14 guest threads (worker pool started at 825BA558 → 8258DE50,
   GPU thread 822B69A8, 8245BE08/8245BED0, movie decoder threads 824908A0/824908D0/82490900).

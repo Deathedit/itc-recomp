@@ -162,7 +162,14 @@ pub(super) struct Prebuild {
 }
 
 impl Prebuild {
-    pub(super) fn start(device: ash::Device, layout: vk::PipelineLayout, gs: vk::ShaderModule, cache: vk::PipelineCache, jobs: Vec<Job>) -> Prebuild {
+    pub(super) fn start(
+        device: ash::Device,
+        layout: vk::PipelineLayout,
+        gs: vk::ShaderModule,
+        cache: vk::PipelineCache,
+        libraries: Option<Arc<super::library::Libraries>>,
+        jobs: Vec<Job>,
+    ) -> Prebuild {
         let built = Arc::new(Mutex::new(HashMap::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
@@ -180,7 +187,10 @@ impl Prebuild {
                         let module = |c: &Compiled| device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&c.spirv), None);
                         let vs = module(&j.vs)?;
                         let ps = module(&j.ps).inspect_err(|_| device.destroy_shader_module(vs, None))?;
-                        let p = create_graphics_pipeline(&device, layout, gs, cache, &j.key, vs, ps);
+                        let p = match &libraries {
+                            Some(l) => l.link(&j.key, vs, ps, super::library::optimise()),
+                            None => create_graphics_pipeline(&device, layout, gs, cache, &j.key, vs, ps),
+                        };
                         device.destroy_shader_module(vs, None);
                         device.destroy_shader_module(ps, None);
                         p.map_err(|e| anyhow::anyhow!("{e:#}"))

@@ -189,6 +189,18 @@ impl TranslationCache {
         self.done.get(key).cloned().flatten()
     }
 
+    /// A translation made elsewhere (the shader pack's workers), kept and
+    /// written to the disk cache unless one is already here.
+    pub fn insert(&mut self, key: ShaderKey, c: Arc<Compiled>) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.done.entry(key) {
+            if let Some(f) = self.disk.as_mut() {
+                f.append(&key, &c);
+            }
+            self.translated += 1;
+            e.insert(Some(c));
+        }
+    }
+
     pub fn get(&mut self, m: &Microcode, opts: xenos::Options) -> Option<Arc<Compiled>> {
         let key = ShaderKey { hash: m.hash, stage: m.stage, opts };
         if let Some(r) = self.done.get(&key) {

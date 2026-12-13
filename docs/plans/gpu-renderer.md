@@ -194,6 +194,9 @@ draws are counted and skipped and resolves fill their destination with the last 
 
 ## Environment
 - `ITC_DUMP_SHADERS=dir`: `vs_/ps_<hash>.bin` (host-order u32 microcode) and the translated `.wgsl`.
+- `ITC_PIPELINE_LIBRARIES=0`: whole pipelines, not linked from cached parts (`vk/library.rs`).
+  `ITC_PIPELINE_OPTIMIZE=0`: no background optimised links of fast-linked pipelines.
+  `ITC_SHADER_PACK=0|path`: no shader pack / another one than `generated/shaders.pack` (`vk/pack.rs`).
 - `ITC_SHADER_CACHE=0`: no `user/cache` (translated shaders, recorded pipelines, Vulkan pipeline
   cache; `gpu/cache.rs`, `vk/prebuild.rs`). `=verify`: each cached translation is checked against a
   fresh one the first time it's used (logs "verified" / "differs").
@@ -296,9 +299,10 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
   leftovers (notes.md "Renderer performance, round 3" and `d3d-mirror.md` results): the driver
   (~28% of the CP), texture lookups per draw, set 1, byte compares of IM_LOAD shaders, malloc/free
   (~5%).
-- **First-use stalls on a first run** (none from the second run on, `user/cache`): graphics
-  pipeline libraries and a shader pack built from the game's archives. Plan:
-  `docs/plans/pipeline-libraries.md`.
+- **First-use stalls on a first run** (none from the second run on, `user/cache`): with libraries
+  and the shader pack, a cold story run stalls 0.8 s in all (worst 39 ms); left are
+  pre-rasterization parts for the game's patched vertex shaders and the runtime-compiled HLSL
+  shaders (`docs/plans/pipeline-libraries.md` step 5).
 - 21:9: elements the game anchors to 3D points (none seen in the first race) are narrowed like the
   rest of the UI; 2D drawn into other targets that isn't a screen-space image pasted at most half
   the target's size (the cockpit mirror, "Pasted images" above) would be wide (none seen). Live

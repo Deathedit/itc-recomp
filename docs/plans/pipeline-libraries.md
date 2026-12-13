@@ -1,8 +1,65 @@
 # Pipeline libraries and a shader pack: no first-use stalls
 
-Status (2026-12-13): the persistent caches (the first half of step 2, done first: "Done:
-persistent caches" below) are in. Libraries, the pack and background compiles of new pipelines are
-not started.
+Status (2026-12-13): the persistent caches, pipeline libraries (step 1), the shader pack of pixel
+shaders (steps 3-4) and background optimised links (step 6) are in ("Done" sections below). Left:
+patched vertex shaders (step 5), now the largest first-run cost, and the ~11 runtime-compiled HLSL
+shaders.
+
+## Done: libraries, the shader pack, optimised links (2026-12-13)
+Order changed from the steps below: the per-part timing showed the driver's cost is compiling each
+new shader once, not combinations, so libraries alone only trim it and the pack does the rest.
+- **Libraries** (`vk/library.rs`): the four parts, each cached by what it depends on (topology; VS
+  and rect list; PS and samples; formats, masks, blend, samples), fast-linked. Used when the device
+  has `VK_EXT_graphics_pipeline_library` with fast linking (RTX 5080, driver 615.78: yes);
+  `ITC_PIPELINE_LIBRARIES=0` creates whole pipelines from the same state helpers. Parts and links go
+  through the one `VkPipelineCache`. Cold first run, attract 50 s: vertex input and output parts
+  and the 81 links together under 1 ms; the 52 fragment parts 1,593 ms (worst 221) and 34
+  pre-rasterization parts 531 ms (worst 37) are the driver compiling our shaders.
+- **Optimised links** (`library::Optimizer`): fast-linked pipelines measured about a tenth more GPU
+  time (2x 21:9 race, GPU busy 3.18-3.67 ms against 3.00-3.05), so each one is linked again with
+  link-time optimisation on a thread of its own and swapped in at the end of a frame (the old one
+  destroyed when the batch recording at the swap is done); parts keep their link-time information.
+  The startup prebuild links optimised directly (81 recorded pipelines in 0.6 s, in the background;
+  the second run's stalls stay at 9 packets, 44 ms, none of them draws). `ITC_PIPELINE_OPTIMIZE=0`
+  off. 55 of the attract mode's pipelines were swapped within 45 s.
+- **`itc-shaderpack`** (`crates/tools/src/bin/itc-shaderpack/`, run once after building:
+  `target/release/itc-shaderpack game`): decodes the 9,221 UCL streams of `BUILD*.DAT` (NRV2B,
+  `ucl.rs`, unit-tested) on every core and finds the D3DX containers in them and in
+  `DATA/SHADERS`: 39,480 containers, 53 unique vertex and 170 unique pixel shaders, in 2.6 s.
+  Writes `generated/shaders.pack` (`xenos::pack`, 201 KiB): microcode plus options, not SPIR-V, so
+  translator changes don't make it stale. A pixel shader's interpolator count is SQ_PROGRAM_CNTL's
+  VS export count, i.e. its paired vertex shader's exports (at least 1): checked on 72 recorded
+  pairs, all matching. In the archives a material's vertex shader comes right before its pixel
+  shader (same stream or the one before); the 55 unpaired ones (mostly loose post-processing
+  shaders, drawn with a shared screen VS) get the smallest loose-VS count covering their reads.
+- **Runtime** (`vk/pack.rs`): 1-4 worker threads translate the pack's pixel shaders and build their
+  single-sampled fragment parts (every recorded pipeline is single-sampled) at startup: 171 in
+  2.5 s in the background, during the logos. Translations reach `TranslationCache` before the next
+  draw translates and go to `user/cache/shaders.bin`. The pack's vertex shaders are skipped: the
+  game patches every vertex shader's fetches at load (`PatchVertexShaderToMatchVertexDeclaration`),
+  so 0 of the 37 drawn in the story run matched. `ITC_SHADER_PACK=0` off, `=path` another pack;
+  without a pack the game runs as before (logged once).
+
+| cold first run (NVIDIA cache off, fresh `user/`) | slow draws (>= 4 ms) | total | worst |
+|---|---|---|---|
+| attract 50 s, whole pipelines | 68-69 | 2,734 ms | 270 ms |
+| attract 50 s, libraries | 53-54 | 2,233-2,305 ms | 272-281 ms |
+| attract 50 s, libraries and pack | 58 | 727 ms | 38 ms |
+| story to the first race, whole pipelines | 89 | 3,023 ms | 266 ms |
+| story to the first race, libraries and pack | 60 | 787 ms | 39 ms |
+
+- With the pack, the CP's fragment parts fell from 1,566 to 67 ms and pixel translations from 76 to
+  6 ms; what's left is pre-rasterization parts for patched vertex shaders (34, 518 ms, worst 36).
+  Story run: the pack had 36 of the 48 pixel shaders drawn (the rest: the runtime-compiled HLSL
+  ones and option variants such as dropped outputs or point coordinates).
+- Checks: validation clean (libraries, pack, optimised links); story menu frames 2380-3160
+  byte-identical with whole pipelines. Race frames differ by timing only (the whole-pipeline run's
+  3 s of stalls move the loading fade and intro camera; by frame 4000 under 1% of pixels differ),
+  checked by eye.
+- Frame rate (2x 21:9 at 240, `u-warm` cache, 3 interleaved runs each): whole pipelines GPU busy
+  2.96/3.08/3.08 ms, races at the cap in 97-99% of frames (p99 4.6-5.3 ms); libraries with
+  optimised links 3.02/3.09/3.11 ms, 98-99% (p99 4.4-5.0 ms), 86-89 pipelines swapped per run. The
+  same within noise.
 
 ## Done: persistent caches (2026-12-13)
 Measured before (attract mode, 50 s, fresh `user/`): with NVIDIA's disk cache warm, pipelines cost
@@ -143,16 +200,11 @@ to decide after steps 1-3 with measurements:
 The HLSL shaders (~12) are always recorded: they only exist after the game compiles them.
 
 ## Steps (each checked before the next)
-1. **Libraries, on demand**: `vk/library.rs`, fast link, fallback switch. No pack, no threads.
-   Frames must be identical to the monolithic path; compare cold and warm stall counts.
-2. **Workers, persistent cache, recorded list**: done for monolithic pipelines (above, files in
-   `user/cache/`); left: library keys in the record, a pool instead of one thread.
-3. **UCL decoder and harvest tool**: `itc-shaderpack` extracting containers, with a report of what
-   it found (counts per archive, matches with a recorded run).
-4. **Pack translation and loading**: options from the container, SPIR-V in the pack, fragment
-   libraries for every pixel shader at startup.
-5. **Vertex shaders**: decide between recording and fetch layout as data (section 4).
-6. **Optional optimised links** in the background, if fast-linked pipelines measure slower.
+Done: 1 (libraries), 3 (decoder and tool), 4 (pack, as microcode translated at startup), 6
+(optimised links), and 2 as far as needed (prebuild links through the libraries; the pack has its
+own pool). Left:
+5. **Vertex shaders**: decide between recording and fetch layout as data (section 4). Now the
+   largest first-run cost: 34 pre-rasterization parts, 518 ms, worst 36 ms (cold, attract).
 
 ## Checking
 - **Stalls**: `ITC_CP_SLOW=4` in the attract mode and the story to the first race, with

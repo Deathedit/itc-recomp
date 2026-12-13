@@ -11,6 +11,7 @@
 use anyhow::Result;
 
 pub mod container;
+pub mod pack;
 
 /// A hash of this crate's sources and the lockfile: translations made by
 /// another version may differ (keys of on-disk shader caches).

@@ -18,6 +18,8 @@ pub mod passes;
 mod device;
 mod edram;
 mod prebuild;
+mod library;
+mod pack;
 pub mod hazards;
 pub mod index_cache;
 pub mod lazy;
@@ -440,6 +442,8 @@ struct Stats {
     skipped_other: u64,
     noop: u64,
     pipelines: u64,
+    /// Fast-linked pipelines replaced by their optimised link.
+    optimised: u64,
     textures_uploaded: u64,
     resolves: u64,
     submits: u64,
@@ -686,6 +690,19 @@ pub struct Renderer {
     /// Pipelines seen, recorded for the next run's prebuild.
     pipeline_file: Option<prebuild::PipelineFile>,
     prebuild: Option<prebuild::Prebuild>,
+    /// Pipeline parts to link pipelines from (`library.rs`); None: whole
+    /// pipelines.
+    libraries: Option<std::sync::Arc<library::Libraries>>,
+    /// The shader pack's workers (`pack.rs`), its keys, and how many
+    /// shaders draws used that it had / didn't have (vertex, pixel).
+    pack: Option<pack::PackBuild>,
+    /// Optimised links of fast-linked pipelines (`library::Optimizer`),
+    /// and the pipelines they replaced, destroyed once the batch at the
+    /// swap is done.
+    optimizer: Option<library::Optimizer>,
+    replaced: Vec<(u64, vk::Pipeline)>,
+    pack_keys: HashSet<ShaderKey>,
+    pack_used: [[u32; 2]; 2],
     /// New data in the Vulkan pipeline cache since it was saved, and when.
     pipeline_cache_dirty: bool,
     pipeline_cache_saved: std::time::Instant,
@@ -830,54 +847,16 @@ unsafe fn create_graphics_pipeline(
     if key.topology == Topology::RectList {
         stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::GEOMETRY).module(gs).name(c"main"));
     }
-    let (topology, restart) = match key.topology {
-        Topology::PointList => (vk::PrimitiveTopology::POINT_LIST, false),
-        Topology::LineList => (vk::PrimitiveTopology::LINE_LIST, false),
-        Topology::LineStrip => (vk::PrimitiveTopology::LINE_STRIP, true),
-        Topology::TriangleList | Topology::RectList => (vk::PrimitiveTopology::TRIANGLE_LIST, false),
-        Topology::TriangleStrip => (vk::PrimitiveTopology::TRIANGLE_STRIP, true),
-    };
+    let (topology, restart) = library::topology(key.topology);
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
     let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology).primitive_restart_enable(restart);
     let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-    let rs = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).line_width(1.0).depth_bias_enable(true);
+    let rs = library::rasterization();
     let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::from_raw(key.samples.max(1)));
     let ds = vk::PipelineDepthStencilStateCreateInfo::default();
-    let attachments: Vec<_> = (0..4)
-        .map(|i| {
-            let b = BlendControl::decode(key.blend[i]);
-            let mask = vk::ColorComponentFlags::from_raw(key.masks[i] & 0xF);
-            let a = vk::PipelineColorBlendAttachmentState::default().color_write_mask(mask);
-            if b.is_disabled() || key.colors[i] == vk::Format::UNDEFINED {
-                a
-            } else {
-                a.blend_enable(true)
-                    .src_color_blend_factor(blend_factor(b.color_src))
-                    .dst_color_blend_factor(blend_factor(b.color_dst))
-                    .color_blend_op(blend_op(b.color_op))
-                    .src_alpha_blend_factor(blend_factor(b.alpha_src))
-                    .dst_alpha_blend_factor(blend_factor(b.alpha_dst))
-                    .alpha_blend_op(blend_op(b.alpha_op))
-            }
-        })
-        .collect();
+    let attachments = library::blend_attachments(key);
     let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
-    let dynamic = [
-        vk::DynamicState::VIEWPORT,
-        vk::DynamicState::SCISSOR,
-        vk::DynamicState::BLEND_CONSTANTS,
-        vk::DynamicState::STENCIL_COMPARE_MASK,
-        vk::DynamicState::STENCIL_WRITE_MASK,
-        vk::DynamicState::STENCIL_REFERENCE,
-        vk::DynamicState::CULL_MODE,
-        vk::DynamicState::FRONT_FACE,
-        vk::DynamicState::DEPTH_TEST_ENABLE,
-        vk::DynamicState::DEPTH_WRITE_ENABLE,
-        vk::DynamicState::DEPTH_COMPARE_OP,
-        vk::DynamicState::STENCIL_TEST_ENABLE,
-        vk::DynamicState::STENCIL_OP,
-        vk::DynamicState::DEPTH_BIAS,
-    ];
+    let dynamic: Vec<vk::DynamicState> = library::PRE_RASTER_DYNAMIC.into_iter().chain(library::FRAGMENT_DYNAMIC).chain(library::OUTPUT_DYNAMIC).collect();
     let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
     let has_stencil = key.depth != vk::Format::UNDEFINED;
     let mut rendering = vk::PipelineRenderingCreateInfo::default()
@@ -1376,9 +1355,18 @@ impl Renderer {
             if cache_dir.is_some() {
                 tracing::info!("[cache] {} translated shaders loaded; {} recorded pipelines, {} to prebuild", translations.loaded, recorded.len(), jobs.len());
             }
-            let prebuild = (!jobs.is_empty()).then(|| prebuild::Prebuild::start(d.clone(), layout, gs, gpu.pipeline_cache, jobs));
+            let libraries = gpu.pipeline_libraries.then(|| std::sync::Arc::new(library::Libraries::new(d.clone(), layout, gs, gpu.pipeline_cache)));
+            let prebuild = (!jobs.is_empty()).then(|| prebuild::Prebuild::start(d.clone(), layout, gs, gpu.pipeline_cache, libraries.clone(), jobs));
+            let mut pack_keys = HashSet::default();
+            let pack = libraries.as_ref().zip(pack::load()).map(|(l, shaders)| {
+                let items = pack::items(shaders, |k| translations.cached(k));
+                pack_keys.extend(items.iter().map(|i| i.key));
+                let cached = items.iter().filter(|i| i.cached.is_some()).count();
+                tracing::info!("[cache] shader pack: {} shaders ({cached} already translated)", items.len());
+                pack::PackBuild::start(d.clone(), l.clone(), items)
+            });
             tracing::info!(
-                "[vk] renderer on {}: resolves {}; guest physical memory {}; MSAA {}",
+                "[vk] renderer on {}: resolves {}; guest physical memory {}; MSAA {}; pipelines {}",
                 gpu.name,
                 if resolve_cs.is_some() { "by compute shader into guest memory" } else { "read back and converted on the CPU" },
                 if imported { "imported with VK_EXT_external_memory_host (zero copy)" } else { "mirrored in a host-visible buffer (ranges copied per draw)" },
@@ -1386,7 +1374,8 @@ impl Renderer {
                     (true, _) => "2x/4x targets multisampled",
                     (false, true) => "off (2x/4x targets drawn at 1x; the setting or ITC_MSAA)",
                     (false, false) => "unavailable (2x/4x targets drawn at 1x)",
-                }
+                },
+                if libraries.is_some() { "linked from libraries" } else { "created whole" }
             );
             Ok(Renderer {
                 resolve_cs,
@@ -1428,6 +1417,12 @@ impl Renderer {
                 cache_dir,
                 pipeline_file,
                 prebuild,
+                optimizer: libraries.as_ref().filter(|_| library::optimise()).map(|l| library::Optimizer::start(l.clone())),
+                libraries,
+                pack,
+                replaced: Vec::new(),
+                pack_keys,
+                pack_used: [[0; 2]; 2],
                 pipeline_cache_dirty: false,
                 pipeline_cache_saved: std::time::Instant::now(),
                 pipeline_cache_saving: None,
@@ -1557,6 +1552,13 @@ impl Renderer {
             self.ring.tail = b.ring_end;
         }
         self.pending.retain(|p| p.2 > done);
+        let d = &self.gpu.device;
+        self.replaced.retain(|&(v, p)| {
+            if v <= done {
+                unsafe { d.destroy_pipeline(p, None) };
+            }
+            v > done
+        });
         if hazards::on() {
             self.hazard_check(done);
         }
@@ -2039,6 +2041,16 @@ impl Renderer {
         }
         let m = self.gpu.shader_module(spirv)?;
         self.modules.insert((id, pixel), m);
+        if let ShaderId::Xenos(hash, opts) = id
+            && self.pack.is_some()
+        {
+            let stage = if pixel { xenos::Stage::Pixel } else { xenos::Stage::Vertex };
+            let had = self.pack_keys.contains(&ShaderKey { hash, stage, opts });
+            self.pack_used[pixel as usize][had as usize] += 1;
+            if !had {
+                tracing::debug!("[cache] {stage:?} shader {hash:016x} {opts:?} not in the shader pack");
+            }
+        }
         Ok(m)
     }
 
@@ -2052,8 +2064,18 @@ impl Renderer {
             return Ok(p);
         }
         let t = std::time::Instant::now();
-        let p = unsafe { create_graphics_pipeline(&self.gpu.device, self.layout, self.gs, self.gpu.pipeline_cache, &key, vs, ps)? };
-        tracing::debug!("[vk] pipeline {:?}/{:?}: {:.2} ms", key.vs, key.ps, t.elapsed().as_secs_f64() * 1000.0);
+        let p = match &self.libraries {
+            Some(l) => {
+                let p = l.link(&key, vs, ps, false)?;
+                if let Some(o) = &self.optimizer {
+                    o.request(key, vs, ps);
+                }
+                p
+            }
+            None => unsafe { create_graphics_pipeline(&self.gpu.device, self.layout, self.gs, self.gpu.pipeline_cache, &key, vs, ps)? },
+        };
+        let parts = self.libraries.as_ref().map_or(String::new(), |l| format!(" (parts so far {:?})", l.counts()));
+        tracing::debug!("[vk] pipeline {:?}/{:?}: {:.2} ms{parts}", key.vs, key.ps, t.elapsed().as_secs_f64() * 1000.0);
         self.stats.pipelines += 1;
         self.frame_stats.pipelines += 1;
         self.pipelines.insert(key, p);
@@ -2782,6 +2804,11 @@ impl Renderer {
         let memo = match self.shader_memo.take() {
             Some(m) if m.key == key => m,
             _ => {
+                if let Some(p) = &self.pack {
+                    for (k, c) in p.take() {
+                        self.translations.insert(k, c);
+                    }
+                }
                 let vs_c = self.translations.get(vs_m, vs_opts);
                 let ps_c = self.translations.get(ps_m, ps_opts);
                 let (Some(vs_c), Some(ps_c)) = (vs_c, ps_c) else {
@@ -3707,6 +3734,14 @@ impl Backend for Renderer {
         if let Some(t) = self.pass_timer.as_mut() {
             t.frame(frame);
         }
+        if let Some(o) = &self.optimizer {
+            for (key, p) in o.take() {
+                if let Some(old) = self.pipelines.insert(key, p) {
+                    self.replaced.push((self.submitted + 1, old));
+                }
+                self.stats.optimised += 1;
+            }
+        }
         self.save_pipeline_cache(false);
         if frame % 600 == 0
             && let Some(c) = &self.index_cache
@@ -3803,14 +3838,17 @@ impl Backend for Renderer {
 impl Renderer {
     pub fn stats_line(&self) -> String {
         let s = self.stats;
+        let [[vm, vh], [pm, ph]] = self.pack_used;
+        let pack = if self.pack.is_some() { format!("; shader pack had {vh} of {} vertex and {ph} of {} pixel shaders drawn", vh + vm, ph + pm) } else { String::new() };
         format!(
-            "{} drawn, {} skipped for shaders, {} skipped otherwise, {} no-op, {} resolves, {} pipelines, {} texture uploads, {} submits; {} shaders translated, {} failed; EDRAM overlaps: {} copied, {} converted, {} not converted ({} checks, {} ms)",
+            "{} drawn, {} skipped for shaders, {} skipped otherwise, {} no-op, {} resolves, {} pipelines ({} optimised in the background), {} texture uploads, {} submits; {} shaders translated, {} failed; EDRAM overlaps: {} copied, {} converted, {} not converted ({} checks, {} ms){pack}",
             s.drawn,
             s.skipped_shader,
             s.skipped_other,
             s.noop,
             s.resolves,
             s.pipelines,
+            s.optimised,
             s.textures_uploaded,
             s.submits,
             self.translations.translated,
@@ -3830,6 +3868,11 @@ impl Drop for Renderer {
             b.finish(&self.gpu.device);
             self.pipeline_cache_dirty = true;
         }
+        if let Some(mut p) = self.pack.take() {
+            p.finish();
+            self.pipeline_cache_dirty = true;
+        }
+        let late = self.optimizer.as_mut().map(|o| o.finish()).unwrap_or_default();
         self.save_pipeline_cache(true);
         if let Some(t) = self.pipeline_cache_saving.take() {
             let _ = t.join();
@@ -3843,8 +3886,14 @@ impl Drop for Renderer {
             if let Some(t) = self.pass_timer.take() {
                 t.destroy(d);
             }
-            for (_, p) in self.pipelines.drain() {
+            for (_, p) in self.pipelines.drain().chain(late) {
                 d.destroy_pipeline(p, None);
+            }
+            for (_, p) in self.replaced.drain(..) {
+                d.destroy_pipeline(p, None);
+            }
+            if let Some(l) = self.libraries.take() {
+                l.destroy();
             }
             for (_, m) in self.modules.drain() {
                 d.destroy_shader_module(m, None);

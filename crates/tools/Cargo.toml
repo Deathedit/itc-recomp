@@ -1,6 +1,6 @@
 [package]
 name = "itc-tools"
-description = "Command-line tools: itc-dump (XEX info and image.bin)."
+description = "Command-line tools: itc-dump (XEX info and image.bin), itc-shaderpack (the game's shaders for first-run prebuilding)."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -8,4 +8,5 @@ publish.workspace = true
 
 [dependencies]
 xex.workspace = true
+xenos.workspace = true
 anyhow.workspace = true

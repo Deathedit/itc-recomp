@@ -26,6 +26,10 @@ pub struct Gpu {
     /// The device and driver UUIDs: another device may import our memory
     /// only if both match.
     pub uuids: ([u8; 16], [u8; 16]),
+    /// VK_EXT_graphics_pipeline_library with fast linking: pipelines are
+    /// linked from cached parts (`vk::library`). `ITC_PIPELINE_LIBRARIES=0`
+    /// off.
+    pub pipeline_libraries: bool,
 }
 
 pub const PHYSICAL_SIZE: u64 = 512 << 20;
@@ -74,6 +78,20 @@ impl Gpu {
             if fd_ext {
                 dev_exts.push(ash::khr::external_memory_fd::NAME.as_ptr());
             }
+            let gpl_ext = has(ash::ext::graphics_pipeline_library::NAME) && has(ash::khr::pipeline_library::NAME);
+            let pipeline_libraries = gpl_ext && std::env::var("ITC_PIPELINE_LIBRARIES").map_or(true, |v| v != "0") && {
+                let mut gf = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut gf);
+                instance.get_physical_device_features2(physical, &mut f2);
+                let mut gp = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut gp);
+                instance.get_physical_device_properties2(physical, &mut p2);
+                gf.graphics_pipeline_library == vk::TRUE && gp.graphics_pipeline_library_fast_linking == vk::TRUE
+            };
+            if pipeline_libraries {
+                dev_exts.push(ash::khr::pipeline_library::NAME.as_ptr());
+                dev_exts.push(ash::ext::graphics_pipeline_library::NAME.as_ptr());
+            }
             let supported = instance.get_physical_device_features(physical);
             let features = vk::PhysicalDeviceFeatures::default()
                 .geometry_shader(supported.geometry_shader == vk::TRUE)
@@ -88,20 +106,19 @@ impl Gpu {
             }
             let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
+            let mut fgpl = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default().graphics_pipeline_library(true);
             let priorities = [1.0f32];
             let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
-            let device = instance
-                .create_device(
-                    physical,
-                    &vk::DeviceCreateInfo::default()
-                        .queue_create_infos(&queues)
-                        .enabled_extension_names(&dev_exts)
-                        .enabled_features(&features)
-                        .push_next(&mut f12)
-                        .push_next(&mut f13),
-                    None,
-                )
-                .context("vkCreateDevice (renderer)")?;
+            let mut info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queues)
+                .enabled_extension_names(&dev_exts)
+                .enabled_features(&features)
+                .push_next(&mut f12)
+                .push_next(&mut f13);
+            if pipeline_libraries {
+                info = info.push_next(&mut fgpl);
+            }
+            let device = instance.create_device(physical, &info, None).context("vkCreateDevice (renderer)")?;
             let queue = device.get_device_queue(family, 0);
             let memory = instance.get_physical_device_memory_properties(physical);
             let fp = instance.get_physical_device_format_properties(physical, vk::Format::D24_UNORM_S8_UINT);
@@ -136,6 +153,7 @@ impl Gpu {
                 host_memory,
                 memory_fd,
                 uuids,
+                pipeline_libraries,
             })
         }
     }
