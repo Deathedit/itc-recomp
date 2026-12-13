@@ -876,6 +876,12 @@ camera's projection build, and 2D UI narrowed to the centre 16:9.
 - **Cost** (attract race; the machine was slower that day, frame rates not comparable): GPU 1.49 →
   2.01 ms at 1x, 4.20 → 5.50 ms at 2x (+31% pixels).
 - **Left:** see the renderer plan's Left (live overlay switch in a window, free roam).
+- **Cockpit mirror (2026-12-13):** the rear-view mirror came out 21:9 wide, past its frame: it's
+  rendered to a 512x128 target and pasted onto the scene as a screen-space quad, which the wide scene
+  stretched. Such pasted images (viewport transform off, at most half the target wide, under half
+  its height) now stay 16:9 like the UI (renderer plan, "Pasted images"). Checked in the first race
+  cycling views with Y: the mirror sits in its frame and shows the same view as at 16:9; nothing
+  else in the race matched the rule.
 
 ## Renderer performance, round 3 (2026-12-12)
 At the 240 limit the attract race ran at ~186 frames/s although the GPU needed 1.4 ms and the CP

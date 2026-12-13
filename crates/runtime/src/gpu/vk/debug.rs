@@ -39,10 +39,11 @@ impl Renderer {
     pub(super) fn trace_draw(&mut self, regs: &[u32], shaders: &ShaderState, pass: &PassKey, uses: &[xenos::TextureUse], prim: u32, count: usize) {
         self.trace_seq += 1;
         let mut line = format!(
-            "[trace] #{} draw vs {:016x} ps {:016x} prim {prim} n {count}",
+            "[trace] #{} draw vs {:016x} ps {:016x} prim {prim} n {count} vte {:03x}",
             self.trace_seq,
             shaders.vs.as_ref().map_or(0, |m| m.hash),
-            shaders.ps.as_ref().map_or(0, |m| m.hash)
+            shaders.ps.as_ref().map_or(0, |m| m.hash),
+            regs[regs::PA_CL_VTE_CNTL as usize]
         );
         for (i, c) in pass.colors.iter().enumerate() {
             if let Some(k) = c {

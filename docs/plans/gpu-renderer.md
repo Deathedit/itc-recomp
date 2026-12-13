@@ -182,6 +182,13 @@ draws are counted and skipped and resolves fill their destination with the last 
     within 4 game pixels of the frame's edges in place (`FLAG_UI_EDGES`: fades and the pause menu's
     band cover the whole frame). Opaque draws are drawn twice: first a black copy with the edge rule
     (`FLAG_UI_FILL`: the pillarbox), then narrowed.
+  - **Pasted images**: the cockpit view's rear-view mirror is rendered to its own 512x128 target and
+    pasted onto the 1024x576 scene as a screen-space quad (VS 2d09c3, viewport transform off), so in
+    a wide scene it came out `a` times wide, past its 3D frame. Screen-space draws into other targets
+    that sample a scaled image at most half the target's width (window scissor) and under half its
+    height are narrowed about the target's centre too, without the edge rule or the pillarbox.
+    Post-processing passes sample images of the target's size or half of it and stay wide. In the
+    first race only the mirror matches (logged once: "16:9 image in a wide target").
 
 ## Environment
 - `ITC_DUMP_SHADERS=dir`: `vs_/ps_<hash>.bin` (host-order u32 microcode) and the translated `.wgsl`.

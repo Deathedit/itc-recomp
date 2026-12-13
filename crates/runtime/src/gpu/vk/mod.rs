@@ -707,6 +707,8 @@ pub struct Renderer {
     /// half the frame; HUD parts drawn to textures, such as the minimap,
     /// are narrower).
     scaled_width: u32,
+    /// The tallest of those.
+    scaled_height: u32,
     /// The render target resolved into each resolve destination last (by
     /// destination base), and the one resolved into the presented front
     /// buffer, with that frame's width: the 2D UI is drawn there.
@@ -1281,6 +1283,7 @@ impl Renderer {
                 scaled_store,
                 scaled_slots: 0,
                 scaled_width: 0,
+                scaled_height: 0,
                 resolve_src: HashMap::default(),
                 present_rt: None,
                 index_cache: if index_cache::enabled() {
@@ -2133,6 +2136,7 @@ impl Renderer {
         {
             self.scaled_slots |= 1 << slot;
             self.scaled_width = self.scaled_width.max(t.width);
+            self.scaled_height = self.scaled_height.max(t.height);
             return self.texture_view(skey, &t);
         }
         let ranges: &[(u32, u32)] = &memo.1;
@@ -2580,14 +2584,31 @@ impl Renderer {
         }
     }
 
-    /// For a draw into `target` in a 21:9 frame, if it is 2D UI (into the
-    /// presented target, sampling no scaled texture at least half the
-    /// frame's width: the scene composite is not UI): (the widening, the
-    /// frame's centre column in game pixels).
-    fn ui_squeeze(&self, target: RtKey) -> Option<(f32, f32)> {
+    /// For a draw into `target` in a 21:9 frame that stays 16:9: (the
+    /// widening, the centre column in game pixels it narrows about, whether
+    /// it is the presented frame's UI).
+    /// - 2D UI: into the presented target, sampling no scaled texture at
+    ///   least half the frame's width (the scene composite is not UI).
+    /// - A screen-space image pasted into another target (viewport transform
+    ///   off): one rendered at most half that target's width and under half
+    ///   its height, such as the cockpit's rear-view mirror on the scene.
+    ///   Passes over the whole target (post-processing from the frame's
+    ///   size or half of it) stay wide.
+    fn ui_squeeze(&self, target: RtKey, regs: &[u32]) -> Option<(f32, f32, bool)> {
         let a = self.scale.x() / self.scale.y as f32;
         let (rt, width) = self.present_rt?;
-        (a != 1.0 && rt == target && self.scaled_width * 2 < width).then_some((a, width as f32 / 2.0))
+        if a == 1.0 {
+            return None;
+        }
+        if rt == target {
+            return (self.scaled_width * 2 < width).then_some((a, width as f32 / 2.0, true));
+        }
+        if self.scaled_slots == 0 || regs[regs::PA_CL_VTE_CNTL as usize] & regs::vte::X_SCALE != 0 {
+            return None;
+        }
+        let (_, _, w, h, _) = regs::scissor(regs[regs::PA_SC_WINDOW_SCISSOR_TL as usize], regs[regs::PA_SC_WINDOW_SCISSOR_BR as usize]);
+        let (sw, sh) = (self.scaled_width as i32, self.scaled_height as i32);
+        (sw * 2 <= w && sh * 2 < h).then_some((a, w as f32 / 2.0, false))
     }
 
     /// The viewport for a target of `tw` x `th`: 8192 square (a power of two,
@@ -2769,6 +2790,7 @@ impl Renderer {
         // Vertex data (mirror path) and textures.
         self.scaled_slots = 0;
         self.scaled_width = 0;
+        self.scaled_height = 0;
         // Reused across draws (no allocation per draw).
         let mut tex_bindings = std::mem::take(&mut self.scratch_bindings);
         tex_bindings.clear();
@@ -2847,9 +2869,16 @@ impl Renderer {
         // centre by the vertex shader. Translucent layers keep vertices at
         // the frame's edges there (fades cover the frame); opaque ones are
         // drawn over a black copy that does (pillarboxed loading screens).
-        let squeeze = self.ui_squeeze(first);
-        let opaque_ui = squeeze.is_some() && regs[regs::RB_BLENDCONTROL0 as usize] == 0x0001_0001;
-        let ui_squeeze = squeeze.map_or([0.0; 4], |(a, c)| {
+        let squeeze = self.ui_squeeze(first, regs);
+        let ui = squeeze.is_some_and(|(_, _, ui)| ui);
+        if squeeze.is_some() && !ui {
+            let msg = format!("16:9 image in a wide target: vs {:016x}, target {:?}, texture {}x{}", shaders.vs.as_ref().map_or(0, |m| m.hash), first, self.scaled_width, self.scaled_height);
+            if self.logged.insert(msg.clone()) {
+                tracing::info!("[vk] {msg}");
+            }
+        }
+        let opaque_ui = ui && regs[regs::RB_BLENDCONTROL0 as usize] == 0x0001_0001;
+        let ui_squeeze = squeeze.map_or([0.0; 4], |(a, c, _)| {
             let ndc = |x: f32| x * 2.0 / vw as f32 - 1.0;
             // Edge vertices: within 4 guest pixels of the frame's edges.
             [a, 8.0 / vw as f32, ndc(0.0), ndc(2.0 * c)]
@@ -2859,7 +2888,7 @@ impl Renderer {
         let mut sys = xenos::SystemConstants {
             ndc_scale,
             ndc_offset,
-            flags: if shader_signs { xenos::FLAG_TEXTURE_SIGNS } else { 0 } | if squeeze.is_some() && !opaque_ui { xenos::FLAG_UI_EDGES } else { 0 },
+            flags: if shader_signs { xenos::FLAG_TEXTURE_SIGNS } else { 0 } | if ui && !opaque_ui { xenos::FLAG_UI_EDGES } else { 0 },
             alpha_func: if cc.alpha_test { cc.alpha_func } else { 7 },
             alpha_ref: regs::f(regs, regs::RB_ALPHA_REF),
             point_size: ((regs[regs::PA_SU_POINT_SIZE as usize] & 0xFFFF) as f32 / 8.0).max(1.0),
@@ -2874,7 +2903,7 @@ impl Renderer {
             res_scale: [self.scale.x(), self.scale.y as f32],
             ui_squeeze,
             scaled_textures: self.scaled_slots,
-            ui_centre: squeeze.map_or(0.0, |(_, c)| c),
+            ui_centre: squeeze.map_or(0.0, |(_, c, _)| c),
         };
         if self.test_modules.is_some() {
             if textured_test {
@@ -3018,7 +3047,7 @@ impl Renderer {
         // Scissor edges inside the frame narrow with the UI; the frame's own
         // edges stay (edge vertices and the pillarbox reach them).
         let (x0, x1) = match squeeze {
-            Some((a, c)) => {
+            Some((a, c, _)) => {
                 let w = 2.0 * c;
                 let x0 = if x0 as f32 <= 0.0 { x0 } else { ((x0 as f32 - c) / a + c).floor() as i32 };
                 let x1 = if x1 as f32 >= w { x1 } else { ((x1 as f32 - c) / a + c).ceil() as i32 };
