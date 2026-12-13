@@ -58,6 +58,10 @@ We port the logic to Rust; we don't link or run it.
 - `interpolator_count` = SQ_PROGRAM_CNTL vs_export_count + 1 (xenos writes all 16 anyway).
 - Fetch-constant swizzle is applied through the image view component mapping; `FLAG_TEXTURE_SIGNS` unused so far.
 - `xenos::Options` must stay `Hash + Eq` (translation cache key).
+- (2026-12-13) `xenos::VERSION`: a build-time hash of the crate's sources and `Cargo.lock`; the
+  runtime's on-disk translation cache (`user/cache/shaders.bin`) is keyed by it. Translation must
+  be deterministic (same microcode and options, same SPIR-V): the cache and frame comparisons rely
+  on it, so no hash-order iteration in anything that hands out ids or emits code.
 
 ## Additions from the renderer stream, round 3 (2026-12-01)
 - `SystemConstants` grows (std140, 144 bytes): after `_pad`, `color_exp_scale: [f32; 4]` (oC i ×

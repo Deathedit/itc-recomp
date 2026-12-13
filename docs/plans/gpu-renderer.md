@@ -283,18 +283,14 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
 | GPU idle between batches (2x) | ~1.0 ms a frame | ~0.5 |
 
 ## Left
-- **Performance ideas, in order** (2026-12-12; after the CP round 3, 1x races hold ~237 of 240, and
-  at 2x and up the GPU limits):
-  1. Scaled textures straight into images: done in part (2026-12-13, notes.md "Scaled textures by
-     a compute shader"). The buffer-to-image copy is now a compute shader writing the texture
-     through a uint view (2.19 → 0.56 ms at 2.625x2). Resolving straight into the texture image
-     would drop the last 0.56 ms, but textures smaller than their surface (rows padded to 32) would
-     then sample its padding: it needs per-texture coordinate scales in the translated shaders.
-  2. Present without the trip through system memory: done (2026-12-13, notes.md "Present through
-     a shared image"). The window imports the renderer's present images (OPAQUE_FD) and blits
-     from them; the host copy is made only for frame dumps, tests and a window on another GPU.
-  3. An optional lower resolution for offscreen passes at 3x/4x (the two 1024x1024 shadow maps and
-     the environment map are 4096x4096 at 4x): a quality trade-off, as a setting.
+- **Performance ideas** (2026-12-13; at 1x races ran ~237 of 240 after the CP round 3, at 2x and
+  up the GPU limits): scaled textures through a compute shader and present through a shared image
+  are done (notes.md "Scaled textures by a compute shader", "Present through a shared image").
+  Left: resolving straight into texture images (the last 0.56 ms at 2.625x2; textures smaller than
+  their surface would sample its padding, so it needs per-texture coordinate scales in the
+  translated shaders), and an optional lower resolution for offscreen passes at 3x/4x (the two
+  1024x1024 shadow maps and the environment map are 4096x4096 at 4x): a quality trade-off, as a
+  setting.
   D3D mirror steps 6 and 7 are done (`d3d-mirror.md`): the state copy is native and the hub's
   tiled pass is drawn once. CP leftovers (notes.md "Renderer performance, round 3" and
   `d3d-mirror.md` results): the driver (~28% of the CP), texture lookups per draw, set 1, byte
@@ -304,9 +300,10 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
   graphics pipeline libraries and a shader pack built from the game's archives. Plan:
   `docs/plans/pipeline-libraries.md`.
 - 21:9: elements the game anchors to 3D points (none seen in the first race) are narrowed like the
-  rest of the UI; 2D drawn into other targets and then composited with the scene (none seen) would
-  be wide. Live switching from the overlay mid-race uses the resolution scale's switch but hasn't
-  been run in a window yet; free roam not checked.
+  rest of the UI; 2D drawn into other targets that isn't a screen-space image pasted at most half
+  the target's size (the cockpit mirror, "Pasted images" above) would be wide (none seen). Live
+  switching from the overlay mid-race uses the resolution scale's switch but hasn't been run in a
+  window yet; free roam not checked.
 - Resolution scale: 8/16 bpp resolve destinations have no scaled surface (sampled at 1x); textures
   with mips, packed mips, cubes, arrays or blocks other than 1x1 over a resolved range load at 1x;
   a texture fetched at an offset into a surface (not its base) loads at 1x.
@@ -325,5 +322,6 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
   expansion, register decode and the translated shaders); alpha-to-mask, user clip planes, flat
   interpolation, memexport.
 - Texture upload bursts (a new area's textures, up to ~13 ms of CP time in one frame) still drop a
-  frame at 60 now and then; pipeline creation on the CP thread with no `VkPipelineCache`; EDRAM
+  frame at 60 now and then; pipeline creation and shader translation on the CP thread on a first run (later runs prebuild
+  from `user/cache`); EDRAM
   transfers cost ~3 ms of GPU time a race frame (`ITC_NO_EDRAM_SYNC=1` measures it).

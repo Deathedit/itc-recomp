@@ -653,6 +653,9 @@ and small relative to the screen; the "Bloodhound" toast with its XDBF icon appe
   same words after each switch.
 
 ## Frame rate (2026-12-02)
+(Superseded: frame rates above 30 were made to work later, `docs/framerate.md` and "Frame limiter
+(2026-12-12)" below. The findings here still hold.)
+
 **Verdict: the game steps a fixed amount per frame. It can present above 30 only by running faster
 than real time, so the frame limit stays at 30.** Evidence:
 - **Pacing (two vblank waits, both at 2).** `sub_82092358` (the app's init) calls the graphics

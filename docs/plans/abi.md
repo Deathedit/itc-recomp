@@ -45,6 +45,12 @@ The runtime depends on it as `guest = { package = "guest-stub" | "guest-index", 
 msr, host (runtime's per-thread pointer), spare[5], f[f64;32], v[V128;128]`.
 - `V128` is byte-reversed vs guest memory: host lane i of N = guest element N-1-i.
 - FPU: DAZ|FTZ set per guest thread by the runtime; host rounding mode never changed.
+- (2026-12-13) Generated functions may keep the registers they use in Rust locals
+  (`register_locals` in `config/itc.toml`, default `leaf`: functions without calls;
+  `crates/recomp/src/locals.rs`). `ctx` is then up to date only where something else can see it:
+  before every call (callee, hook, import, `call_indirect`) and return, with the locals reloaded
+  after a call. Hooks see a complete `ctx`; code reading another thread's `ctx` at an arbitrary
+  moment (thread dumps) may see stale registers.
 
 ## setjmp / longjmp
 - `abi::guest_longjmp(buf, val) -> !` unwinds with an `abi::LongJmp { buf, val }` payload.
