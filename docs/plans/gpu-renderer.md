@@ -197,6 +197,8 @@ draws are counted and skipped and resolves fill their destination with the last 
 - `ITC_PIPELINE_LIBRARIES=0`: whole pipelines, not linked from cached parts (`vk/library.rs`).
   `ITC_PIPELINE_OPTIMIZE=0`: no background optimised links of fast-linked pipelines.
   `ITC_SHADER_PACK=0|path`: no shader pack / another one than `generated/shaders.pack` (`vk/pack.rs`).
+- `ITC_GAPS=1`: counts draws, textures and resolves that hit a known gap (the Left list), logs the
+  first of each with its frame and shaders, and adds the counts to the stats line.
 - `ITC_SHADER_CACHE=0`: no `user/cache` (translated shaders, recorded pipelines, Vulkan pipeline
   cache; `gpu/cache.rs`, `vk/prebuild.rs`). `=verify`: each cached translation is checked against a
   fresh one the first time it's used (logs "verified" / "differs").
@@ -308,24 +310,16 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
   the target's size (the cockpit mirror, "Pasted images" above) would be wide (none seen). Live
   switching from the overlay mid-race uses the resolution scale's switch but hasn't been run in a
   window yet; free roam not checked.
-- Resolution scale: 8/16 bpp resolve destinations have no scaled surface (sampled at 1x); textures
-  with mips, packed mips, cubes, arrays or blocks other than 1x1 over a resolved range load at 1x;
-  a texture fetched at an offset into a surface (not its base) loads at 1x.
-- 1D textures as 2D; mixed per-component signs (signed X picks SNORM for all components; logged);
-  DXT3A_AS_1_1_1_1 and other rarely used formats (logged when seen).
-- MSAA: the CPU readback resolve path skips multisampled sources (only without the host import);
-  sample positions are Vulkan's standard ones, not the Xenos pattern (close); MSAA depth/stencil
-  overlaps convert through the store/load passes like everything else (no copy shortcut).
-- EDRAM transfers: the 64 bpp depth case and 8/16 bpp EDRAM formats don't exist; a transfer of a
-  partially covered tile row redraws the whole row range; the Xenos gamma ramp for gamma render targets
-  (sRGB curve now).
-- 16-bit fixed resolve destinations are unorm: a game resolving negative values for signed sampling would
-  get 0 (none seen).
-- Depth resolves to non-32 bpp formats.
-- Point sprites are untested on screen (the game draws none visible; unit tests cover the index
-  expansion, register decode and the translated shaders); alpha-to-mask, user clip planes, flat
-  interpolation, memexport.
+- Gaps the game hasn't hit in the story to the first race and the attract races, at 1x and 2x 21:9
+  with MSAA on (`ITC_GAPS=1` counts each and logs the first; notes.md "Left-list gaps checked"),
+  to re-check on content not run yet (free roam, other tracks and modes): resolution-scale 1x
+  fallbacks (mips/cubes/arrays/blocks or an offset into a scaled surface, 8/16 bpp resolves), 1D
+  textures, mixed signs, texture exponent adjust (not applied), rare formats, depth resolves to
+  non-32 bpp, gamma render targets (sRGB curve, not the Xenos ramp), point sprites (the game's
+  point lists write nothing), flat interpolation, alpha-to-mask, user clip planes, memexport,
+  occlusion queries (answered "all visible"). MSAA approximations in use (2x/4x targets are the
+  default): Vulkan's standard sample positions, not the Xenos pattern; depth/stencil overlaps
+  convert through the store/load passes.
 - Texture upload bursts (a new area's textures, up to ~13 ms of CP time in one frame) still drop a
-  frame at 60 now and then; pipeline creation and shader translation on the CP thread on a first run (later runs prebuild
-  from `user/cache`); EDRAM
-  transfers cost ~3 ms of GPU time a race frame (`ITC_NO_EDRAM_SYNC=1` measures it).
+  frame at 60 now and then; EDRAM transfers cost ~3 ms of GPU time a race frame
+  (`ITC_NO_EDRAM_SYNC=1` measures it).

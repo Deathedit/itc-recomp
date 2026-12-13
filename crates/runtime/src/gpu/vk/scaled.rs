@@ -328,11 +328,16 @@ impl Renderer {
     pub(super) fn scaled_texture(&mut self, t: &TextureFetch, layout: &texture::Layout, key: TexKey, signed: bool) -> Result<Option<TexKey>> {
         let i = layout.info;
         if t.dimension != 1 || t.packed_mips || layout.level_count() != 1 || layout.slices != 1 || layout.cube || layout.volume || i.block_w != 1 || i.block_h != 1 {
+            self.scaled_gap(t, layout, "mips, cube, array, volume or blocks");
             return Ok(None);
         }
         let q = self.scale;
-        let Some(s) = self.scaled_surface(t.base) else { return Ok(None) };
+        let Some(s) = self.scaled_surface(t.base) else {
+            self.scaled_gap(t, layout, "at an offset into the surface");
+            return Ok(None);
+        };
         if s.pitch != t.pitch || s.tiled != t.tiled || s.endian != t.endian || (1u32 << s.log_bpp) != i.bpb || t.width > s.pitch || t.height > s.rows {
+            self.scaled_gap(t, layout, "another pitch, tiling, endian or texel size");
             return Ok(None);
         }
         let (buffer, version, host_pitch) = (s.buffer, s.version, s.host_pitch());
@@ -376,6 +381,36 @@ impl Renderer {
         }
         self.frame_stats.textures_scaled += 1;
         Ok(Some(skey))
+    }
+
+    /// `ITC_GAPS=1`: a texture over a scaled surface loading at 1x.
+    fn scaled_gap(&mut self, t: &TextureFetch, layout: &texture::Layout, why: &'static str) {
+        if !super::gaps_on() {
+            return;
+        }
+        let ranges = layout.ranges();
+        let hit = self.scaled.values().find(|s| s.scale == self.scale && ranges.iter().any(|&(a, b)| a < s.end && s.start < b)).map(|s| (s.start, s.pitch, s.log_bpp));
+        if let Some((start, pitch, log_bpp)) = hit {
+            let name = match why {
+                "at an offset into the surface" => "texture at an offset into a scaled surface (1x)",
+                "mips, cube, array, volume or blocks" => "texture with mips/cube/array/blocks over a scaled surface (1x)",
+                _ => "texture over a scaled surface in another layout (1x)",
+            };
+            self.gap(name, || {
+                format!(
+                    "texture {:08x} {}x{} pitch {} format {} dim {} levels {} packed {}; surface {start:08x} pitch {pitch} {} bpp",
+                    t.base,
+                    t.width,
+                    t.height,
+                    t.pitch,
+                    t.format,
+                    t.dimension,
+                    layout.level_count(),
+                    t.packed_mips,
+                    8 << log_bpp
+                )
+            });
+        }
     }
 
     fn gpu_untile_ok_scaled(&self, layout: &texture::Layout) -> bool {

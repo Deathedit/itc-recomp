@@ -1175,3 +1175,34 @@ says which reader made a range eager).
   by game timing, as with the shader cache (the old path is deterministic run to run, and the
   extra GPU work of the verify mode alone moves the race the same way). Validation silent, tests
   pass.
+
+## Left-list gaps checked (2026-12-13)
+`ITC_GAPS=1` counts every draw, texture and resolve that hits a known gap in the renderer and logs
+the first of each with its frame and shader hashes. Run over the story to the first race (2x 21:9)
+and 100 s of attract races (1x and 2x 21:9), MSAA on (the default). What the game hits:
+- **2x MSAA targets**: nearly every draw with MSAA on. With `msaa = "off"` (the overlay setting)
+  every target is 1x, so pipeline records from such a `user/` are all single-sampled; the shader
+  pack builds 2x/4x fragment parts too when MSAA is on.
+- **Slot 6 fetched as a cube while its fetch constant is 2D** (DXT 1024x1024 or 256x256, ~25,000
+  draws in the story, PS 128e44f6...): the shader fetches unconditionally and adds the result times
+  c64.y. We bind the zeroed cube fallback; hardware would read the 2D texture as a cube, so the game
+  can only look right with c64.y = 0 there, which our result matches.
+- **16_16 fixed render target resolved to k_16_16** (512x288 at 2x, the half-res velocity buffer):
+  written by a pass-through colour shader (be2bad7b/81bd4f02), sampled unsigned with no exponent
+  adjust, and decoded as value + c255.z (a 0.5 bias). The values stay in 0..1, so the unorm resolve
+  loses nothing.
+- **ParamShade** (SQ_INTERPOLATOR_CNTL bits 0-15): the game sets exactly the bits of the
+  interpolators it uses (1 interpolator 0x1, 5 0x1F, 13 0x1FFF), so set means interpolated. Clear
+  bits on a used interpolator (flat) only on the startup clears (equal vertex colours) and on a VS
+  that exports nothing (9e91e58e: the PS reads an undefined value either way).
+- **Point lists** (~1,400 a second): every one writes nothing (colour mask 0, depth off, a
+  pass-through shader pair), counted as no-ops before any sprite work; likely D3D's own.
+  `EVENT_WRITE_ZPD` (occlusion queries) never came in 60 s of attract.
+
+Not hit at all: resolution-scale 1x fallbacks over scaled surfaces, 8/16 bpp resolves at a scale,
+1D textures, mixed signs, texture exponent adjust (which isn't applied), rare formats, unsupported
+resolve formats, depth resolves to non-32 bpp, gamma render targets, alpha-to-mask, user clip
+planes, shader notes (memexport, unknown opcodes). The EDRAM "8/16 bpp formats" and "64 bpp
+depth" items were never gaps (EDRAM has no such formats). Free roam, other tracks and modes aren't
+covered: re-run with `ITC_GAPS=1` there.
+

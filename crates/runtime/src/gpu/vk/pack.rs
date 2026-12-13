@@ -3,9 +3,10 @@
 //! doesn't wait for the driver.
 //!
 //! A few worker threads take the pack's pixel shaders in turn: each is
-//! translated (or taken from the translation cache) and built as a
-//! single-sampled fragment shader part (the only kind the recorded
-//! pipelines have) through the shared pipeline libraries (`library.rs`).
+//! translated (or taken from the translation cache) and built as fragment
+//! shader parts through the shared pipeline libraries (`library.rs`):
+//! single-sampled, and 2x and 4x when MSAA is on (the game draws most of
+//! its targets multisampled then).
 //! A draw then finds it and only links. The pack's vertex shaders are
 //! skipped: the game patches every vertex shader's fetches to its vertex
 //! declaration at load, so none it draws matches the data. Translations
@@ -63,7 +64,7 @@ pub(super) struct PackBuild {
 }
 
 impl PackBuild {
-    pub(super) fn start(device: ash::Device, libraries: Arc<Libraries>, items: Vec<Item>) -> PackBuild {
+    pub(super) fn start(device: ash::Device, libraries: Arc<Libraries>, items: Vec<Item>, samples: Vec<u32>) -> PackBuild {
         let stop = Arc::new(AtomicBool::new(false));
         let inbox: Inbox = Arc::default();
         let waiting = Arc::new(AtomicUsize::new(0));
@@ -75,8 +76,8 @@ impl PackBuild {
         let parts = Arc::new(AtomicUsize::new(0));
         let threads = (0..threads_n)
             .filter_map(|n| {
-                let (device, libraries, items, next, done, stop, inbox, waiting, parts) =
-                    (device.clone(), libraries.clone(), items.clone(), next.clone(), done.clone(), stop.clone(), inbox.clone(), waiting.clone(), parts.clone());
+                let (device, libraries, items, next, done, stop, inbox, waiting, parts, samples) =
+                    (device.clone(), libraries.clone(), items.clone(), next.clone(), done.clone(), stop.clone(), inbox.clone(), waiting.clone(), parts.clone(), samples.clone());
                 std::thread::Builder::new()
                     .name(format!("itc-pack-{n}"))
                     .spawn(move || {
@@ -104,13 +105,13 @@ impl PackBuild {
                             let id = ShaderId::Xenos(it.key.hash, it.key.opts);
                             let r = (|| unsafe {
                                 let m = device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&c.spirv), None)?;
-                                let r = libraries.fragment(id, 1, m).map(|_| ());
+                                let r = samples.iter().try_for_each(|&s| libraries.fragment(id, s, m).map(|_| ()));
                                 device.destroy_shader_module(m, None);
                                 r.map_err(|e| anyhow::anyhow!("{e:#}"))
                             })();
                             match r {
                                 Ok(()) => {
-                                    parts.fetch_add(1, Ordering::Relaxed);
+                                    parts.fetch_add(samples.len(), Ordering::Relaxed);
                                 }
                                 Err(e) => tracing::warn!("[cache] pack {:?} shader {:016x}: {e:#}", it.key.stage, it.key.hash),
                             }

@@ -33,8 +33,9 @@ new shader once, not combinations, so libraries alone only trim it and the pack 
   shader (same stream or the one before); the 55 unpaired ones (mostly loose post-processing
   shaders, drawn with a shared screen VS) get the smallest loose-VS count covering their reads.
 - **Runtime** (`vk/pack.rs`): 1-4 worker threads translate the pack's pixel shaders and build their
-  single-sampled fragment parts (every recorded pipeline is single-sampled) at startup: 171 in
-  2.5 s in the background, during the logos. Translations reach `TranslationCache` before the next
+  fragment parts at startup, single-sampled and, with MSAA on (the default; the game draws most
+  targets 2x or 4x then), 2x and 4x: 513 parts in 2.3 s in the background, during the logos (171
+  single-sampled in 2.5 s with MSAA off). Translations reach `TranslationCache` before the next
   draw translates and go to `user/cache/shaders.bin`. The pack's vertex shaders are skipped: the
   game patches every vertex shader's fetches at load (`PatchVertexShaderToMatchVertexDeclaration`),
   so 0 of the 37 drawn in the story run matched. `ITC_SHADER_PACK=0` off, `=path` another pack;
@@ -47,6 +48,8 @@ new shader once, not combinations, so libraries alone only trim it and the pack 
 | attract 50 s, libraries and pack | 58 | 727 ms | 38 ms |
 | story to the first race, whole pipelines | 89 | 3,023 ms | 266 ms |
 | story to the first race, libraries and pack | 60 | 787 ms | 39 ms |
+| story, MSAA on, no pack | 71 | 2,554 ms | 261 ms |
+| story, MSAA on, pack with 2x/4x parts | 67 | 817 ms | 37 ms |
 
 - With the pack, the CP's fragment parts fell from 1,566 to 67 ms and pixel translations from 76 to
   6 ms; what's left is pre-rasterization parts for patched vertex shaders (34, 518 ms, worst 36).

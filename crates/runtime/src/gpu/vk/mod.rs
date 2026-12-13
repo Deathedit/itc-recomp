@@ -766,6 +766,11 @@ pub struct Renderer {
     stats: Stats,
     frame_stats: Stats,
     logged: std::collections::HashSet<String>,
+    /// `ITC_GAPS=1`: how often each known gap (`gpu-renderer.md` "Left")
+    /// was hit, by name; the first of each is logged (`gap`).
+    gaps: std::collections::BTreeMap<&'static str, u64>,
+    /// The drawing shaders' hashes, for gap details.
+    gap_shaders: (u64, u64),
     test_color: Option<[f32; 4]>,
     /// ITC_DUMP_RESOLVES: the traced frame and where its dumps go.
     dump: Option<debug::DumpConfig>,
@@ -877,6 +882,56 @@ unsafe fn create_graphics_pipeline(
         .push_next(&mut rendering);
     let p = unsafe { device.create_graphics_pipelines(cache, &[info], None) }.map_err(|(_, e)| anyhow!("vkCreateGraphicsPipelines: {e}"))?[0];
     Ok(p)
+}
+
+/// `ITC_GAPS=1`: count the known gaps the game hits (`Renderer::gap`).
+fn gaps_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ITC_GAPS").is_ok_and(|v| v != "0"))
+}
+
+/// SQ_INTERPOLATOR_CNTL: param_shade (bits 0-15, per interpolator: set
+/// interpolated, clear flat) and sampling_pattern (16-31).
+const SQ_INTERPOLATOR_CNTL: u32 = 0x2182;
+
+impl Renderer {
+    /// The draw-level gaps (`gaps_on`).
+    /// `info`: the shaders' notes and the interpolators both use.
+    fn draw_gaps(&mut self, regs: &[u32], pass: &PassKey, msaa: u32, sprites: bool, info: Option<(Vec<String>, Vec<String>, u8)>, fixed16: Option<u32>) {
+        if let Some(f) = fixed16 {
+            self.gap("16-bit fixed render target", || format!("format {f}, targets {:?}", pass.colors));
+        }
+        if pass.gamma.iter().any(|&g| g) {
+            self.gap("gamma render target (sRGB curve, not the Xenos ramp)", || format!("targets {:?}", pass.gamma));
+        }
+        if msaa != 0 {
+            self.gap("multisampled render target", || format!("msaa {msaa}"));
+        }
+        if ColorControl::decode(regs[regs::RB_COLORCONTROL as usize]).alpha_to_mask {
+            self.gap("alpha to mask (ignored)", || format!("RB_COLORCONTROL {:08x}", regs[regs::RB_COLORCONTROL as usize]));
+        }
+        let clip = regs[regs::PA_CL_CLIP_CNTL as usize];
+        if clip & 0x3F != 0 {
+            self.gap("user clip planes (ignored)", || format!("PA_CL_CLIP_CNTL {clip:08x}"));
+        }
+        // The game sets param_shade for exactly the interpolators it uses
+        // (5 used: 0x1F): set is interpolated, clear flat. Judged by what
+        // the pixel shader reads of what the vertex shader writes (clears
+        // and a VS writing none leave it 0).
+        let interp = regs[SQ_INTERPOLATOR_CNTL as usize];
+        let used = info.as_ref().map_or(0, |i| (1u32 << i.2.min(16)) - 1);
+        if interp & used != used {
+            self.gap("flat interpolation (interpolated)", || format!("SQ_INTERPOLATOR_CNTL {interp:08x}, interpolators {used:#x}"));
+        }
+        if sprites {
+            self.gap("point sprites", String::new);
+        }
+        if let Some((v, p, _)) = info
+            && !(v.is_empty() && p.is_empty())
+        {
+            self.gap("shader approximations (memexport, unknown opcodes, ...)", || format!("VS {v:?}, PS {p:?}"));
+        }
+    }
 }
 
 /// Whether render targets can get their EDRAM sample counts: the compute
@@ -1363,7 +1418,7 @@ impl Renderer {
                 pack_keys.extend(items.iter().map(|i| i.key));
                 let cached = items.iter().filter(|i| i.cached.is_some()).count();
                 tracing::info!("[cache] shader pack: {} shaders ({cached} already translated)", items.len());
-                pack::PackBuild::start(d.clone(), l.clone(), items)
+                pack::PackBuild::start(d.clone(), l.clone(), items, if msaa { vec![1, 2, 4] } else { vec![1] })
             });
             tracing::info!(
                 "[vk] renderer on {}: resolves {}; guest physical memory {}; MSAA {}; pipelines {}",
@@ -1464,6 +1519,8 @@ impl Renderer {
                 stats: Stats::default(),
                 frame_stats: Stats::default(),
                 logged: Default::default(),
+                gaps: Default::default(),
+                gap_shaders: (0, 0),
                 test_color: std::env::var("ITC_TEST_COLOR").ok().and_then(|v| {
                     let c: Vec<f32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
                     (c.len() == 4).then(|| [c[0], c[1], c[2], c[3]])
@@ -1492,6 +1549,16 @@ impl Renderer {
                 gpu_ns_seen: 0,
                 gpu,
             })
+        }
+    }
+
+    /// Counts a hit of the known gap `name` (`ITC_GAPS=1` only, see
+    /// `gaps_on`), logging the first with `detail`.
+    fn gap(&mut self, name: &'static str, detail: impl FnOnce() -> String) {
+        let n = self.gaps.entry(name).or_insert(0);
+        *n += 1;
+        if *n == 1 {
+            tracing::warn!("[gap] {name}: {} (frame {}, shaders {:016x}/{:016x})", detail(), self.frame, self.gap_shaders.0, self.gap_shaders.1);
         }
     }
 
@@ -2243,6 +2310,9 @@ impl Renderer {
         }
         let fetch_dim = t.dimension.max(1);
         if fetch_dim != dim {
+            if gaps_on() {
+                self.gap("texture dimension differs from the shader's (not bound)", || format!("slot {slot}: fetch dimension {} sampled as {dim}, format {}, {}x{}", t.dimension, t.format, t.width, t.height));
+            }
             self.log_once(format!("texture slot {slot}: fetch dimension {} sampled as {dim}", t.dimension));
             return Ok(None);
         }
@@ -2267,7 +2337,22 @@ impl Renderer {
         };
         let layout = &memo.0;
         let signed = t.signed() && layout.info.host.signed().is_some();
+        if gaps_on() {
+            let exp_adjust = (((words[3] >> 13) & 0x3F) as i32) << 26 >> 26;
+            if exp_adjust != 0 {
+                self.gap("texture exponent adjust (ignored)", || format!("slot {slot}, format {}, exp adjust {exp_adjust}, base {:08x}", t.format, t.base));
+            }
+            if matches!(t.format, texture::fmt::K_16 | texture::fmt::K_16_16 | texture::fmt::K_16_16_16_16) {
+                self.gap("16-bit fixed texture", || format!("slot {slot}, format {}, signs {:02x}, exp adjust {exp_adjust}, base {:08x} {}x{}", t.format, t.signs, t.base, t.width, t.height));
+            }
+        }
+        if gaps_on() && t.dimension == 0 {
+            self.gap("1D texture (drawn as 2D)", || format!("slot {slot}, format {}, width {}", t.format, t.width));
+        }
         if (0..4).any(|c| (t.signs >> (2 * c)) & 3 == 1) && !signed {
+            if gaps_on() {
+                self.gap("mixed signed components (sampled unsigned)", || format!("format {}, signs {:02x}", t.format, t.signs));
+            }
             self.log_once(format!("texture format {} with signed components {:02x} sampled unsigned", t.format, t.signs));
         }
         let key = TexKey {
@@ -2841,6 +2926,9 @@ impl Renderer {
         sprites: bool,
         ps_m: &super::shader::Microcode,
     ) -> Result<bool> {
+        if gaps_on() {
+            self.gap_shaders = (shaders.vs.as_ref().map_or(0, |m| m.hash), ps_m.hash);
+        }
         let mode = regs[regs::RB_MODECONTROL as usize] & 7;
         let color_mask = regs[regs::RB_COLOR_MASK as usize];
         let dc = DepthControl::decode(regs[regs::RB_DEPTHCONTROL as usize]);
@@ -2903,6 +2991,10 @@ impl Renderer {
             self.stats.noop += 1;
             self.frame_stats.noop += 1;
             return Ok(false);
+        }
+        if gaps_on() {
+            let fixed16 = (0..4).filter(|&i| pass.colors[i].is_some()).map(|i| ColorInfo::decode(regs[regs::COLOR_INFO[i] as usize]).format).find(|&f| f == regs::color_format::K_16_16 || f == regs::color_format::K_16_16_16_16);
+            self.draw_gaps(regs, &pass, surface.msaa, sprites, ps_info.map(|(v, p)| (v.info.notes.clone(), p.info.notes.clone(), p.info.interpolators.min(v.info.interpolators))), fixed16);
         }
         // Colours the PS writes without an attachment: a variant that doesn't
         // export them (an unconsumed output is undefined behaviour).
@@ -3389,6 +3481,16 @@ impl Renderer {
         if r.control.command != 3 && depth && !copy {
             self.log_once(format!("depth resolve to format {} not copied (needs the compute path, 32 bpp)", r.dest.format));
         }
+        if gaps_on() && r.control.command != 3 {
+            if matches!(r.dest.format, texture::fmt::K_16_16 | texture::fmt::K_16_16_16_16) {
+                self.gap("16-bit fixed resolve destination (unorm)", || {
+                    format!("format {}, exp bias {}, to {:08x} pitch {}, from target {src_key:?}", r.dest.format, r.dest.exp_bias, r.dest_base, r.dest_pitch)
+                });
+            }
+            if !self.scale.is_one() && resolve::dest_bpp(r.dest.format).is_some_and(|b| b < 4) {
+                self.gap("8/16 bpp resolve at a resolution scale (no scaled surface)", || format!("format {}, {}x{}", r.dest.format, r.dest_pitch, r.dest_height));
+            }
+        }
         if r.control.command != 3 && resolve::dest_bpp(r.dest.format).is_none() {
             self.log_once(format!("resolve destination format {} not supported", r.dest.format));
         }
@@ -3839,9 +3941,10 @@ impl Renderer {
     pub fn stats_line(&self) -> String {
         let s = self.stats;
         let [[vm, vh], [pm, ph]] = self.pack_used;
+        let gaps = if self.gaps.is_empty() { String::new() } else { format!("; gaps hit: {:?}", self.gaps) };
         let pack = if self.pack.is_some() { format!("; shader pack had {vh} of {} vertex and {ph} of {} pixel shaders drawn", vh + vm, ph + pm) } else { String::new() };
         format!(
-            "{} drawn, {} skipped for shaders, {} skipped otherwise, {} no-op, {} resolves, {} pipelines ({} optimised in the background), {} texture uploads, {} submits; {} shaders translated, {} failed; EDRAM overlaps: {} copied, {} converted, {} not converted ({} checks, {} ms){pack}",
+            "{} drawn, {} skipped for shaders, {} skipped otherwise, {} no-op, {} resolves, {} pipelines ({} optimised in the background), {} texture uploads, {} submits; {} shaders translated, {} failed; EDRAM overlaps: {} copied, {} converted, {} not converted ({} checks, {} ms){pack}{gaps}",
             s.drawn,
             s.skipped_shader,
             s.skipped_other,
