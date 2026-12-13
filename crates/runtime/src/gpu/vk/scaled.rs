@@ -9,6 +9,16 @@
 //! a destination (same tiling and endian in the guest) are copied from it at
 //! the scaled size, and the swap's front buffer read from it, while the CPU
 //! hasn't written its memory since.
+//!
+//! Most surfaces are read by one texture of their own size. Once that
+//! texture is loaded, later resolves write its image directly (the store
+//! shader's copy, ~220 MB of reads and writes a race frame at 2.625x2, is
+//! skipped): colour resolves write only the image, leaving the buffer
+//! **stale** until something else reads it (`repair_scaled` copies the image
+//! back, and the surface goes back to resolving into the buffer); depth
+//! resolves write both, as the image holds converted depth.
+//! `ITC_RESOLVE_IMAGE=0`: always through the buffer; `ITC_RESOLVE_IMAGE_VERIFY`
+//! (below) checks that both write the same.
 
 use super::*;
 
@@ -35,6 +45,14 @@ pub(super) struct ScaledSurface {
     /// Bumped by every resolve into it (textures from it reload).
     pub(super) version: u64,
     pub(super) last_frame: u64,
+    /// The texture loaded from it last, and its depth conversion (as the
+    /// store shader's `convert`).
+    consumer: Option<(TexKey, u32)>,
+    /// Read by more than one texture, or the buffer was needed while stale:
+    /// resolves go to the buffer.
+    shared: bool,
+    /// The buffer misses resolves that went only into the consumer's image.
+    stale: bool,
 }
 
 impl ScaledSurface {
@@ -87,7 +105,35 @@ impl Renderer {
         sp.dest_word = 0;
         sp.res = 1;
         sp.res_x = 1.0;
-        self.dispatch_resolve(&sp, buffer, src_key, depth, samples)?;
+        let image = self.resolve_image_target(base, &sp, depth);
+        match image {
+            Some((_, _, convert)) => {
+                sp.convert = convert;
+                // Earlier draws sampling the texture.
+                self.begin()?;
+                self.end_pass();
+                self.barrier();
+            }
+            // The rows the resolve doesn't write come from the buffer.
+            None => self.repair_scaled(base)?,
+        }
+        match (image, verify_mode()) {
+            (Some((key, view, convert)), v @ (b'a' | b'b')) => {
+                // Same work either way; which write the texture keeps differs.
+                let (w, h, host_pitch) = (key.scale.w(key.width), key.scale.h(key.height), self.scaled[&base].host_pitch());
+                if v == b'a' {
+                    self.dispatch_resolve_to(&sp, buffer, image.map(|i| i.1), src_key, depth, samples)?;
+                }
+                self.dispatch_resolve(&sp, buffer, src_key, depth, samples)?;
+                self.ensure_ring(self.ubo_align + 64)?;
+                self.dispatch_store(sp.log_bpp as usize - 2, buffer, view, host_pitch, w, h, convert)?;
+                self.barrier();
+                if v == b'b' {
+                    self.dispatch_resolve_to(&sp, buffer, image.map(|i| i.1), src_key, depth, samples)?;
+                }
+            }
+            _ => self.dispatch_resolve_to(&sp, buffer, image.map(|i| i.1), src_key, depth, samples)?,
+        }
         // CPU writes from now on make it stale.
         let g = watch::snapshot();
         watch::protect(start, end);
@@ -98,6 +144,63 @@ impl Renderer {
         s.endian = p.endian;
         s.version = version;
         s.last_frame = frame;
+        if let Some((key, _, _)) = image {
+            s.stale |= !depth && verify_mode() == 0;
+            if let Some(t) = self.textures.get_mut(&key) {
+                t.scaled_version = version;
+            }
+            self.frame_stats.resolves_to_image += 1;
+        }
+        Ok(())
+    }
+
+    /// The consumer texture's storage view if the resolve `sp` (into the
+    /// surface at `base`) can write it instead of the surface: the texture
+    /// is current, covers the rectangle and takes the words as they are
+    /// (colour) or converted (depth).
+    fn resolve_image_target(&self, base: u32, sp: &ResolveParams, depth: bool) -> Option<(TexKey, vk::ImageView, u32)> {
+        if !self.resolve_image {
+            return None;
+        }
+        let s = self.scaled.get(&base)?;
+        let (key, convert) = s.consumer?;
+        let t = self.textures.get(&key)?;
+        if s.shared || !t.storage || t.scaled_version != s.version || key.scale != s.scale || (!depth && convert != 0) || (depth && sp.log_bpp != 2) {
+            return None;
+        }
+        let (w, h) = (key.scale.w(key.width), key.scale.h(key.height));
+        if sp.dst[0] + sp.size[0] > w || sp.dst[1] + sp.size[1] > h {
+            return None;
+        }
+        Some((key, *t.views.get(&STORAGE_VIEW)?, convert))
+    }
+
+    /// Brings a stale surface's buffer up to date from its consumer's image
+    /// (the texture holds every texel of the buffer that was resolved since
+    /// it was loaded), and sends its later resolves to the buffer.
+    pub(super) fn repair_scaled(&mut self, base: u32) -> Result<()> {
+        let Some(s) = self.scaled.get_mut(&base) else { return Ok(()) };
+        if !s.stale {
+            return Ok(());
+        }
+        s.stale = false;
+        s.shared = true;
+        let (buffer, host_pitch, (key, _)) = (s.buffer, s.host_pitch(), s.consumer.unwrap());
+        let Some(image) = self.textures.get(&key).map(|t| t.image) else {
+            self.log_once(format!("scaled surface {base:08X}: its texture is gone, resolves since are lost"));
+            return Ok(());
+        };
+        tracing::debug!("[vk] scaled surface {base:08X}: read outside its texture, resolves go to the buffer from now on");
+        self.begin()?;
+        self.end_pass();
+        self.barrier();
+        self.mark(passes::Label::Scaled);
+        let region = vk::BufferImageCopy::default()
+            .buffer_row_length(host_pitch)
+            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+            .image_extent(vk::Extent3D { width: key.scale.w(key.width), height: key.scale.h(key.height), depth: 1 });
+        unsafe { self.gpu.device.cmd_copy_image_to_buffer(self.cmd, image, vk::ImageLayout::GENERAL, buffer, &[region]) };
+        self.barrier();
         Ok(())
     }
 
@@ -105,6 +208,8 @@ impl Renderer {
     /// keeps every texel's offset) the scaled surface at `base`, and drops
     /// the surfaces another base overlaps.
     fn new_scaled_surface(&mut self, base: u32, pitch: u32, rows: u32, log_bpp: u32, tiled: bool, endian: u32) -> Result<()> {
+        // The rows kept below come from the buffer.
+        self.repair_scaled(base)?;
         let q = self.scale;
         let (start, end, _) = resolve::dest_span(base, pitch, rows, tiled, 1 << log_bpp, (0, 0, pitch, rows));
         let overlapping: Vec<u32> = self.scaled.iter().filter(|(b, s)| **b != base && s.start < end && start < s.end).map(|(b, _)| *b).collect();
@@ -131,7 +236,25 @@ impl Renderer {
         self.retire_scaled(dead);
         self.scaled.insert(
             base,
-            ScaledSurface { pitch, rows, log_bpp, tiled, endian, scale: q, start, end, buffer, memory, size, generation: 0, version: 0, last_frame: self.frame },
+            ScaledSurface {
+                pitch,
+                rows,
+                log_bpp,
+                tiled,
+                endian,
+                scale: q,
+                start,
+                end,
+                buffer,
+                memory,
+                size,
+                generation: 0,
+                version: 0,
+                last_frame: self.frame,
+                consumer: None,
+                shared: false,
+                stale: false,
+            },
         );
         if !self.logged.contains("scaled surfaces") {
             self.log_once("scaled surfaces".into());
@@ -228,6 +351,9 @@ impl Renderer {
         if self.textures.get(&skey).is_some_and(|tx| tx.scaled_version == version) {
             return Ok(Some(skey));
         }
+        // Loaded from the buffer: it must hold what went only into another
+        // texture's image.
+        self.repair_scaled(t.base)?;
         self.ensure_texture(skey, &st, &sl, signed)?;
         if self.textures[&skey].storage {
             self.store_scaled(skey, &st, &sl, host_pitch, buffer)?;
@@ -238,6 +364,15 @@ impl Renderer {
         }
         if let Some(tx) = self.textures.get_mut(&skey) {
             tx.scaled_version = version;
+        }
+        let convert = match sl.info.convert {
+            texture::Convert::Depth24Unorm => 1,
+            texture::Convert::Depth24Float => 2,
+            _ => 0,
+        };
+        if let Some(s) = self.scaled.get_mut(&t.base) {
+            s.shared |= s.consumer.is_some_and(|(k, _)| k != skey);
+            s.consumer = Some((skey, convert));
         }
         self.frame_stats.textures_scaled += 1;
         Ok(Some(skey))
@@ -414,4 +549,12 @@ impl Renderer {
         }
         Ok(())
     }
+}
+
+/// `ITC_RESOLVE_IMAGE_VERIFY=a|b`: each image resolve also goes through the
+/// buffer and the store shader, the store's result last (a) or the image
+/// resolve's (b): the same GPU work, so frames match if they write the same.
+fn verify_mode() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("ITC_RESOLVE_IMAGE_VERIFY").ok().and_then(|v| v.bytes().next()).unwrap_or(0))
 }

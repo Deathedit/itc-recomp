@@ -464,6 +464,8 @@ struct Stats {
     textures_gpu: u64,
     /// Loaded from scaled surfaces (resolution scale).
     textures_scaled: u64,
+    /// Scaled resolves written straight into their texture (`scaled.rs`).
+    resolves_to_image: u64,
     /// Textures found unwritten since their last check (`watch`).
     textures_clean: u64,
     /// Set 1 descriptor sets written.
@@ -576,6 +578,17 @@ struct ResolveCompute {
     store_layout: vk::PipelineLayout,
     store_pipelines: [vk::Pipeline; 3],
     store_modules: [vk::ShaderModule; 3],
+    /// Scaled resolves straight into a texture's storage view (binding 4):
+    /// colour [single-sampled 1 word, 2 words, multisampled 1, 2], depth
+    /// [single-sampled, multisampled] (`scaled.rs`).
+    image_set_layout: vk::DescriptorSetLayout,
+    image_layout: vk::PipelineLayout,
+    image_pipelines: [vk::Pipeline; 4],
+    image_modules: [vk::ShaderModule; 4],
+    depth_image_set_layout: vk::DescriptorSetLayout,
+    depth_image_layout: vk::PipelineLayout,
+    depth_image_pipelines: [vk::Pipeline; 2],
+    depth_image_modules: [vk::ShaderModule; 2],
 }
 
 /// A submitted batch: what it holds until the GPU passes `value`.
@@ -606,6 +619,9 @@ struct ResolveParams {
     /// Source pixels per destination texel: rows and columns (the scale).
     res: u32,
     res_x: f32,
+    /// The depth resolve writing a texture too: 24-bit depth to float (1
+    /// unorm, 2 20e4) or not (0).
+    convert: u32,
 }
 
 pub struct Renderer {
@@ -712,6 +728,9 @@ pub struct Renderer {
     /// Scaled textures written by the store shader, not a buffer-to-image
     /// copy (`ITC_SCALED_STORE=0`: the copy).
     scaled_store: bool,
+    /// Scaled resolves straight into the texture reading their surface
+    /// (`scaled.rs`; `ITC_RESOLVE_IMAGE=0`: off).
+    resolve_image: bool,
     /// The current draw's texture fetch slots bound from scaled surfaces.
     scaled_slots: u32,
     /// The widest of those, in the game's texels (a scene image: at least
@@ -1275,6 +1294,24 @@ impl Renderer {
                     store_modules[i] = gpu.shader_module(&host_shaders::store_cs(words)?)?;
                     store_pipelines[i] = compute(store_modules[i], store_layout)?;
                 }
+                let ib = [b[0], b[1], b[2], sb(4, vk::DescriptorType::STORAGE_IMAGE)];
+                let image_set_layout = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&ib), None)?;
+                let image_layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[image_set_layout]), None)?;
+                let mut image_modules = [vk::ShaderModule::null(); 4];
+                let mut image_pipelines = [vk::Pipeline::null(); 4];
+                for (i, (ms, words)) in [(false, 1), (false, 2), (true, 1), (true, 2)].into_iter().enumerate() {
+                    image_modules[i] = gpu.shader_module(&host_shaders::resolve_image_cs(ms, words)?)?;
+                    image_pipelines[i] = compute(image_modules[i], image_layout)?;
+                }
+                let dib = [db[0], db[1], db[2], db[3], sb(4, vk::DescriptorType::STORAGE_IMAGE)];
+                let depth_image_set_layout = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&dib), None)?;
+                let depth_image_layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[depth_image_set_layout]), None)?;
+                let mut depth_image_modules = [vk::ShaderModule::null(); 2];
+                let mut depth_image_pipelines = [vk::Pipeline::null(); 2];
+                for (i, ms) in [false, true].into_iter().enumerate() {
+                    depth_image_modules[i] = gpu.shader_module(&host_shaders::resolve_depth_image_cs(ms)?)?;
+                    depth_image_pipelines[i] = compute(depth_image_modules[i], depth_image_layout)?;
+                }
                 Some(ResolveCompute {
                     set_layout,
                     layout,
@@ -1300,11 +1337,20 @@ impl Renderer {
                     store_layout,
                     store_pipelines,
                     store_modules,
+                    image_set_layout,
+                    image_layout,
+                    image_pipelines,
+                    image_modules,
+                    depth_image_set_layout,
+                    depth_image_layout,
+                    depth_image_pipelines,
+                    depth_image_modules,
                 })
             } else {
                 None
             };
             let scaled_store = resolve_cs.is_some() && std::env::var("ITC_SCALED_STORE").map_or(true, |v| v != "0");
+            let resolve_image = scaled_store && std::env::var("ITC_RESOLVE_IMAGE").map_or(true, |v| v != "0");
             let msaa_capable = msaa_supported(&gpu, resolve_cs.is_some());
             let msaa = msaa_capable && msaa_wanted();
             let transfer = if gpu.sample_rate_shading() && std::env::var("ITC_NO_EDRAM_TRANSFER").is_err() {
@@ -1407,6 +1453,7 @@ impl Renderer {
                 scaled_dead: Vec::new(),
                 scaled_version: 0,
                 scaled_store,
+                resolve_image,
                 scaled_slots: 0,
                 scaled_width: 0,
                 scaled_height: 0,
@@ -2402,7 +2449,7 @@ impl Renderer {
             && store_format(layout.info.bpb).is_some();
         let (usage, flags) = if storage {
             (
-                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::STORAGE,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::STORAGE,
                 vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE,
             )
         } else {
@@ -3340,6 +3387,7 @@ impl Renderer {
                 samples: sample_mask,
                 res: self.rts[&src_key].scale.y,
                 res_x: self.rts[&src_key].scale.x(),
+                convert: 0,
             };
             // The destination span in the shadow: what the dispatch won't
             // overwrite comes from guest memory first (unless a resolve this
@@ -3450,6 +3498,12 @@ impl Renderer {
     /// Runs the resolve shader for `p` from target `src_key` into `dest`
     /// (the shadow, or a scaled surface).
     fn dispatch_resolve(&mut self, p: &ResolveParams, dest: vk::Buffer, src_key: RtKey, depth: bool, samples: u32) -> Result<()> {
+        self.dispatch_resolve_to(p, dest, None, src_key, depth, samples)
+    }
+
+    /// `dispatch_resolve`, also (depth) or only (colour) into a texture's
+    /// storage view `image` (a scaled resolve, `scaled.rs`).
+    fn dispatch_resolve_to(&mut self, p: &ResolveParams, dest: vk::Buffer, image: Option<vk::ImageView>, src_key: RtKey, depth: bool, samples: u32) -> Result<()> {
         let bytes = unsafe { std::slice::from_raw_parts(p as *const _ as *const u8, std::mem::size_of::<ResolveParams>()) };
         self.ensure_ring(bytes.len() as u64 + self.ubo_align)?;
         self.begin()?;
@@ -3462,7 +3516,10 @@ impl Renderer {
         };
         let (set_layout, pipeline, playout) = {
             let c = self.resolve_cs.as_ref().unwrap();
-            match (depth, samples > 1) {
+            let ms = samples > 1;
+            match (depth, ms) {
+                _ if image.is_some() && depth => (c.depth_image_set_layout, c.depth_image_pipelines[ms as usize], c.depth_image_layout),
+                _ if image.is_some() => (c.image_set_layout, c.image_pipelines[2 * ms as usize + (p.log_bpp == 3) as usize], c.image_layout),
                 (true, false) => (c.depth_set_layout, c.depth_pipeline, c.depth_layout),
                 (true, true) => (c.depth_set_layout, c.depth_ms_pipeline, c.depth_layout),
                 (false, false) => (c.set_layout, c.pipeline, c.layout),
@@ -3483,6 +3540,10 @@ impl Renderer {
         ];
         if depth {
             writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(3).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&stencil));
+        }
+        let out = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: image.unwrap_or_default(), image_layout: vk::ImageLayout::GENERAL }];
+        if image.is_some() {
+            writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(4).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&out));
         }
         let (w, h, x0, log_bpp) = (p.size[0], p.size[1], p.dst[0], p.log_bpp);
         unsafe {
@@ -3660,7 +3721,7 @@ impl Backend for Renderer {
         // Overlay hook: the stats panel's draw counters, VRAM, Vulkan version.
         crate::overlay::vk::renderer_frame(&self.gpu.instance, self.gpu._physical, s.drawn, s.resolves, self.pipelines.len(), self.textures.len());
         let line = format!(
-            "frame {frame}: {} drawn, {} skipped (shader {}, other {}), {} no-op, {} resolves, {} pipelines, {} textures uploaded ({} on the GPU, {} scaled, {} hashed); {} submits, {} GPU fences, {} waits ({} for textures); ms: draws {:.1} (textures {:.1}: hash {:.1}, untile {:.1}) resolves {:.1} submits {:.1} waits {:.1}; of draws: sync {:.1} idx {:.1} consts {:.1} set1 {:.1} record {:.1}; watch: {} clean, protect {:.2} ms, faults {}; {} set1 writes; gpu {:.1}",
+            "frame {frame}: {} drawn, {} skipped (shader {}, other {}), {} no-op, {} resolves, {} pipelines, {} textures uploaded ({} on the GPU, {} scaled, {} hashed), {} resolved into textures; {} submits, {} GPU fences, {} waits ({} for textures); ms: draws {:.1} (textures {:.1}: hash {:.1}, untile {:.1}) resolves {:.1} submits {:.1} waits {:.1}; of draws: sync {:.1} idx {:.1} consts {:.1} set1 {:.1} record {:.1}; watch: {} clean, protect {:.2} ms, faults {}; {} set1 writes; gpu {:.1}",
             s.drawn,
             s.skipped_shader + s.skipped_other,
             s.skipped_shader,
@@ -3672,6 +3733,7 @@ impl Backend for Renderer {
             s.textures_gpu,
             s.textures_scaled,
             s.textures_hashed,
+            s.resolves_to_image,
             s.submits,
             s.fences,
             s.waits,
@@ -3816,6 +3878,14 @@ impl Drop for Renderer {
                 }
                 d.destroy_pipeline_layout(c.store_layout, None);
                 d.destroy_descriptor_set_layout(c.store_set_layout, None);
+                for (p, m) in c.image_pipelines.into_iter().zip(c.image_modules).chain(c.depth_image_pipelines.into_iter().zip(c.depth_image_modules)) {
+                    d.destroy_pipeline(p, None);
+                    d.destroy_shader_module(m, None);
+                }
+                d.destroy_pipeline_layout(c.image_layout, None);
+                d.destroy_descriptor_set_layout(c.image_set_layout, None);
+                d.destroy_pipeline_layout(c.depth_image_layout, None);
+                d.destroy_descriptor_set_layout(c.depth_image_set_layout, None);
                 for (p, m) in [(c.ms_pipeline, c.ms_module), (c.depth_ms_pipeline, c.depth_ms_module)] {
                     d.destroy_pipeline(p, None);
                     d.destroy_shader_module(m, None);

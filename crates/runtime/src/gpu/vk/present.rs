@@ -162,6 +162,9 @@ impl Renderer {
         }
         // At a resolution scale, the front buffer's scaled surface when it
         // has one (the frame at the scaled size).
+        if !self.scale.is_one() {
+            self.repair_scaled(f.base)?;
+        }
         let scaled = (!self.scale.is_one())
             .then(|| self.scaled_surface(f.base))
             .flatten()

@@ -28,6 +28,9 @@ struct Params {
     // or 1: one) and columns (also times the 21:9 widening; may be fractional).
     res: u32,
     res_x: f32,
+    // Writing a texture image too (`resolve_image_cs`): 24-bit depth to
+    // float as the store shader converts it (1 unorm, 2 20e4), or 0.
+    convert: u32,
 }
 @group(0) @binding(0) var<storage, read_write> mem: array<u32>;
 @group(0) @binding(1) var src_image: texture_2d<f32>;
@@ -190,6 +193,9 @@ struct Params {
     // or 1: one) and columns (also times the 21:9 widening; may be fractional).
     res: u32,
     res_x: f32,
+    // Writing a texture image too (`resolve_image_cs`): 24-bit depth to
+    // float as the store shader converts it (1 unorm, 2 20e4), or 0.
+    convert: u32,
 }
 @group(0) @binding(0) var<storage, read_write> mem: array<u32>;
 @group(0) @binding(1) var depth_image: texture_depth_2d;
@@ -275,6 +281,10 @@ pub fn resolve_depth_cs() -> Result<Vec<u32>> {
 /// the samples in `p.samples` (Xenos copy_sample_select: one sample, a pair
 /// or all four).
 pub fn resolve_ms_cs() -> Result<Vec<u32>> {
+    compile(&resolve_ms_src())
+}
+
+fn resolve_ms_src() -> String {
     let src = RESOLVE_CS.replace("var src_image: texture_2d<f32>;", "var src_image: texture_multisampled_2d<f32>;").replace(
         "    return textureLoad(src_image, at, 0);\n",
         r#"    var sum = vec4<f32>(0.0);
@@ -289,12 +299,16 @@ pub fn resolve_ms_cs() -> Result<Vec<u32>> {
 "#,
     );
     debug_assert!(src.contains("texture_multisampled_2d") && src.contains("sum / f32"));
-    compile(&src)
+    src
 }
 
 /// The depth resolve reading a multisampled depth target: one sample (the
 /// lowest in `p.samples`; depth isn't averaged).
 pub fn resolve_depth_ms_cs() -> Result<Vec<u32>> {
+    compile(&resolve_depth_ms_src())
+}
+
+fn resolve_depth_ms_src() -> String {
     let src = RESOLVE_DEPTH_CS
         .replace("UNORM24", UNORM24)
         .replace("var depth_image: texture_depth_2d;", "var depth_image: texture_depth_multisampled_2d;")
@@ -302,6 +316,73 @@ pub fn resolve_depth_ms_cs() -> Result<Vec<u32>> {
         .replace("textureLoad(depth_image, at, 0)", "textureLoad(depth_image, at, i32(firstTrailingBit(p.samples | 0x10u)))")
         .replace("textureLoad(stencil_image, at, 0)", "textureLoad(stencil_image, at, i32(firstTrailingBit(p.samples | 0x10u)))");
     debug_assert!(src.contains("texture_depth_multisampled_2d") && src.contains("firstTrailingBit"));
+    src
+}
+
+/// A scaled resolve (linear, host order) written straight into the texture
+/// that samples its surface, through the texture's unsigned-integer storage
+/// view (binding 4) with the words the store shader would have copied
+/// there (`scaled.rs`). Colour: only the image (`words` 1 or 2: r32uint,
+/// rg32uint); the surface buffer is brought up to date from the image when
+/// something else reads it. `ms`: a multisampled source.
+pub fn resolve_image_cs(ms: bool, words: u32) -> Result<Vec<u32>> {
+    let format = match words {
+        1 => "r32uint",
+        2 => "rg32uint",
+        _ => return Err(anyhow!("resolve to image: {words} words a texel")),
+    };
+    let src = if ms { resolve_ms_src() } else { RESOLVE_CS.to_string() };
+    // The resolve shader's own code with its 32/64 bpp stores redirected, so
+    // the arithmetic compiles as in the buffer resolve (a separate entry
+    // point rounded differently: frames 1-4 levels off in places).
+    let old = r#"        mem[word] = swap_endian(pack_lo(c), p.endian);
+        if (p.log_bpp == 3u) {
+            mem[word + 1u] = swap_endian(pack_hi(c), p.endian);
+        }
+"#;
+    let new = r#"        textureStore(out_img, vec2<i32>(i32(p.dst.x + id.x), i32(y)), vec4<u32>(swap_endian(pack_lo(c), p.endian), swap_endian(pack_hi(c), p.endian), 0u, 0u));
+"#;
+    if !src.contains(old) {
+        return Err(anyhow!("resolve shader: store not found"));
+    }
+    let src = src.replace(old, new).replace(
+        "@group(0) @binding(2) var<uniform> p: Params;",
+        &format!("@group(0) @binding(2) var<uniform> p: Params;\n@group(0) @binding(4) var out_img: texture_storage_2d<{format}, write>;"),
+    );
+    compile(&src)
+}
+
+/// The depth resolve writing the surface buffer and the texture image
+/// (r32uint view), converted to float as the store shader does when
+/// `p.convert` says so: the conversion can't be undone, so the buffer keeps
+/// the depth/stencil words.
+pub fn resolve_depth_image_cs(ms: bool) -> Result<Vec<u32>> {
+    let src = if ms { resolve_depth_ms_src() } else { RESOLVE_DEPTH_CS.replace("UNORM24", UNORM24) };
+    let old = "    mem[p.dest_word + block] = swap_endian(word_value, p.endian);
+";
+    if !src.contains(old) {
+        return Err(anyhow!("depth resolve shader: store not found"));
+    }
+    let new = r#"    mem[p.dest_word + block] = swap_endian(word_value, p.endian);
+    var o = word_value;
+    if (p.convert != 0u) {
+        var f: f32;
+        if (p.convert == 1u) {
+            f = f32(v) / 16777215.0;
+        } else {
+            let e = (v >> 20u) & 0xFu;
+            let m = v & 0xFFFFFu;
+            if (e == 0u) { f = f32(m) / 1048576.0 * 6.1035156e-5; } else { f = bitcast<f32>(((e + 112u) << 23u) | (m << 3u)); }
+        }
+        o = bitcast<u32>(f);
+    }
+    textureStore(out_img, vec2<i32>(x, y), vec4<u32>(o, 0u, 0u, 0u));
+"#;
+    let src = src.replace(old, new).replace(
+        "@group(0) @binding(3) var stencil_image",
+        "@group(0) @binding(4) var out_img: texture_storage_2d<r32uint, write>;
+@group(0) @binding(3) var stencil_image",
+    );
     compile(&src)
 }
 
@@ -846,6 +927,11 @@ mod tests {
         }
         for s in [super::resolve_cs(), super::resolve_depth_cs(), super::resolve_ms_cs(), super::resolve_depth_ms_cs(), super::untile_cs(), super::test_vs(), super::test_ps(), super::textured_vs(), super::textured_ps()] {
             assert_eq!(s.unwrap()[0], 0x0723_0203);
+        }
+        for ms in [false, true] {
+            for s in [super::resolve_image_cs(ms, 1), super::resolve_image_cs(ms, 2), super::resolve_depth_image_cs(ms)] {
+                assert_eq!(s.unwrap()[0], 0x0723_0203);
+            }
         }
     }
 }

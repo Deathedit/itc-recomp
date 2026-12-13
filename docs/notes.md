@@ -1122,6 +1122,9 @@ that wait on the Present before it (`ITC_FRAMES_AHEAD`, default 2; 1 = the game'
 - Checks: story menu frames 2380-2440 byte-identical (frame clock); same warnings, no faults; race
   frames at 2x 21:9 look right.
 - The ~0.35 ms of idle left isn't frame latency (3 ahead doesn't move it).
+- Race "frames/s" here and below until "Partial resolves" are averages over the scale-switch spans,
+  which include ~260 slow frames at each race's end: compare them with each other only. Inside
+  the races most frames are at the 240 limit (see "Partial resolves no longer make ranges eager").
 
 
 ## Partial resolves no longer make ranges eager (2026-12-13)
@@ -1134,5 +1137,39 @@ pairs were then copied every frame. Only the GPU reads in that case: `materializ
 `lazy::Reader`, and `PartialResolve` copies once without making the range eager (the debug line
 says which reader made a range eager).
 - Race 2 frames/s, 3 interleaved runs: 174 185 201 → 206 209 204 (race 1 unchanged, 199-207).
+  These span averages include ~260 slow frames at each race's end; frame by frame, race 2 went
+  from 22-65% of frames at the 240 limit to 93-95%.
   GPU busy in race 2 4.32 → 3.59 ms a frame; no range goes eager in the attract run.
 - Checks: story menu frames 2380-2440 byte-identical; race 2 frames look right; no faults.
+
+## Scaled resolves straight into textures (2026-12-13)
+- **Measuring at the limit.** Race frames/s averaged over the scale-switch spans read ~205 at 2x and
+  ~209 at 1x, which looked like a CPU ceiling, but each span ends with ~260 slow frames. Frame by
+  frame (`[gpu] frame` lines, race spans minus their last 260 frames), 1x holds 240 in 97-98% of
+  frames; 2x 21:9 held it in 64-88% (race 1) and 88-98% (race 2), dipping to ~200 in heavy
+  stretches. The GPU (~3.8 ms busy of a 4.17 ms frame) caused those dips.
+- **The render thread at 240** (per-thread CPU from /proc, `perf record`): guest-8 is busy ~85%
+  (10% in the kernel), gpu-cp ~60%, guest-main ~39%. Each frame the game calls BlockUntilIdle
+  (from 82091BE4) and waits ~1 ms for the CP to read the frame; the rest of the gap to the Swap is
+  the frame limiter.
+- **Change** (`scaled.rs`): each resolve into a scaled surface was followed by the store shader
+  copying the surface into the one texture that samples it, ~220 MB read and written a race frame
+  (24 of 26 resolves). A surface now remembers that texture (its consumer). While the texture is
+  current, covers the resolve's rectangle and is read by nothing else, the resolve writes its
+  storage view directly: colour resolves only the image, the buffer then marked stale; depth
+  resolves the buffer and the image (converted to float as the store does). When the buffer is
+  needed while stale (another texture, a present, a partial resolve the image doesn't cover, a
+  regrown surface), the image is copied back into it and the surface resolves into the buffer
+  from then on. `ITC_RESOLVE_IMAGE=0`: the old path.
+- **Shader.** A separately written entry point rounded differently (frames 1-4 levels off in
+  places, `to_unorm`'s multiply-add compiled differently); the image variant is now the resolve
+  shader itself with its two stores redirected, and writes exactly the store's bytes.
+- **Results** (2x 21:9, 240 limit, 3 interleaved runs): GPU busy a race frame 3.73-3.98 → 2.96-3.22
+  ms ("Scaled" 0.49 ms gone, resolves unchanged); frames at 240: race 1 77-88% → 98-99%, race 2
+  88-98% → 98-99%; p99 frame 5.3-6.9 → 4.5-5.4 ms. As good as 1x.
+- **Checks.** `ITC_RESOLVE_IMAGE_VERIFY=a|b` does the same GPU work both ways and keeps the store's
+  result (a) or the direct write's (b): story frames 2380-4400 (every 20th, frame clock, 2x 21:9)
+  identical, 102 of 102. With and without the change, frames match through 3220 and then differ
+  by game timing, as with the shader cache (the old path is deterministic run to run, and the
+  extra GPU work of the verify mode alone moves the race the same way). Validation silent, tests
+  pass.

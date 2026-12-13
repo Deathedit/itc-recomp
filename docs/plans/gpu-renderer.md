@@ -231,7 +231,11 @@ draws are counted and skipped and resolves fill their destination with the last 
   upload) again, not as a shared image.
 - `ITC_SCALED_STORE=0`: textures from scaled surfaces by a buffer-to-image copy again, not the
   store shader (writes through an unsigned-integer view of the texture image).
-- `ITC_CP_TIMELINE=a[-b]`: every ring segment of frames a-b (dwords, draws, ms, swap) in `itc.log`.
+- `ITC_RESOLVE_IMAGE=0`: scaled resolves always go through the surface buffer and the store shader,
+  not straight into the texture reading the surface (`scaled.rs`). `ITC_RESOLVE_IMAGE_VERIFY=a|b`:
+  both, with the store's result kept (a) or the direct write's (b); frames match if they agree.
+- `ITC_CP_TIMELINE=a[-b]`: every ring segment of frames a-b (the CP's wait before it and the
+  GPU's backlog, dwords, draws, ms, swap) in `itc.log`.
   `ITC_CP_SLOW=ms`: type-3 packets (and XE_SWAP's parts) that take at least that long.
 
 ## Performance (attract race, RTX 5080, headless)
@@ -285,21 +289,15 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
 | GPU idle between batches (2x) | ~1.0 ms a frame | ~0.5 |
 
 ## Left
-- **Performance ideas** (2026-12-13; at 1x races ran ~237 of 240 after the CP round 3, at 2x and
-  up the GPU limits): scaled textures through a compute shader and present through a shared image
-  are done (notes.md "Scaled textures by a compute shader", "Present through a shared image").
-  Left: resolving straight into texture images (the last 0.56 ms at 2.625x2; textures smaller than
-  their surface would sample its padding, so it needs per-texture coordinate scales in the
-  translated shaders), and an optional lower resolution for offscreen passes at 3x/4x (the two
-  1024x1024 shadow maps and the environment map are 4096x4096 at 4x): a quality trade-off, as a
-  setting.
-  D3D mirror steps 6 and 7 are done (`d3d-mirror.md`): the state copy is native and the hub's
-  tiled pass is drawn once. CP leftovers (notes.md "Renderer performance, round 3" and
-  `d3d-mirror.md` results): the driver (~28% of the CP), texture lookups per draw, set 1, byte
-  compares of IM_LOAD shaders, malloc/free (~5%). XAudio's thread rendezvous now yields
-  (notes.md "CPU: XAudio's spin"); a yield in D3D's fence spin (CBlocker::Check) didn't help.
-- **First-use stalls on a first run** (persistent caches done: none from the second run on):
-  graphics pipeline libraries and a shader pack built from the game's archives. Plan:
+- **Performance ideas** (2026-12-13): at the 240 limit, frame by frame inside the attract races,
+  2x 21:9 holds 240 in 97-99% of frames, as 1x does (GPU ~3.1 ms busy of a 4.17 ms frame). An
+  optional lower resolution for offscreen passes at 3x/4x (the two 1024x1024 shadow
+  maps and the environment map are 4096x4096 at 4x): a quality trade-off, as a setting. CP
+  leftovers (notes.md "Renderer performance, round 3" and `d3d-mirror.md` results): the driver
+  (~28% of the CP), texture lookups per draw, set 1, byte compares of IM_LOAD shaders, malloc/free
+  (~5%).
+- **First-use stalls on a first run** (none from the second run on, `user/cache`): graphics
+  pipeline libraries and a shader pack built from the game's archives. Plan:
   `docs/plans/pipeline-libraries.md`.
 - 21:9: elements the game anchors to 3D points (none seen in the first race) are narrowed like the
   rest of the UI; 2D drawn into other targets that isn't a screen-space image pasted at most half
