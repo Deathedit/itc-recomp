@@ -41,6 +41,31 @@ pub static VULKAN_INIT: Mutex<()> = Mutex::new(());
 /// The renderer's totals (logged at exit).
 static SUMMARY: Mutex<String> = Mutex::new(String::new());
 
+/// Who reads presented frames, so the renderer copies a frame to host memory
+/// only when someone will read it there.
+pub mod consumer {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    /// Frames are read from host memory (tests, a window that can't import).
+    pub const HOST: u8 = 0;
+    /// The window imports the renderer's present images (same GPU).
+    pub const SHARED: u8 = 1;
+    /// Nobody (headless): no copy unless a frame is dumped.
+    pub const NONE: u8 = 2;
+    static MODE: AtomicU8 = AtomicU8::new(HOST);
+    pub fn set(mode: u8) {
+        MODE.store(mode, Ordering::Relaxed);
+    }
+    pub fn get() -> u8 {
+        MODE.load(Ordering::Relaxed)
+    }
+}
+
+/// Whether the next presented frame (`frames() + 1`) will be dumped: it
+/// needs its pixels in host memory.
+pub fn next_frame_dumped() -> bool {
+    dump_wanted(FRAMES.load(Ordering::Acquire) + 1)
+}
+
 /// The newest front buffer (the window takes it) and its sequence number.
 static LATEST: Mutex<Option<(u64, Presented)>> = Mutex::new(None);
 
@@ -110,17 +135,14 @@ fn dump_frame(n: u64, frame: &Frame) {
     }
 }
 
-/// The newest frame if it's newer than `seen`.
-pub fn take_frame(seen: u64) -> Option<(u64, Frame)> {
-    let newest = {
-        let mut l = LATEST.lock().unwrap();
-        match l.as_ref() {
-            Some((n, _)) if *n > seen => l.take(),
-            _ => None,
-        }
-    };
-    // Waits for the GPU without holding the lock.
-    newest.map(|(n, p)| (n, p.into_frame()))
+/// The newest frame if it's newer than `seen`, as presented (the window
+/// may show a GPU frame without reading it back).
+pub fn take_presented(seen: u64) -> Option<(u64, Presented)> {
+    let mut l = LATEST.lock().unwrap();
+    match l.as_ref() {
+        Some((n, _)) if *n > seen => l.take(),
+        _ => None,
+    }
 }
 
 /// Ring dwords the command processor has executed and submitted since the start

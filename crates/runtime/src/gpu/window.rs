@@ -1,8 +1,11 @@
-//! The SDL3 window and its Vulkan (ash) swapchain. Each front buffer the
-//! command processor untiles is uploaded to an image of its size and blitted,
-//! letterboxed, to the swapchain image. The keyboard drives the pad.
+//! The SDL3 window and its Vulkan (ash) swapchain. Each front buffer is
+//! blitted, letterboxed, to the swapchain image: straight from the
+//! renderer's present image when this device can import it (same GPU,
+//! `vk::present`), else uploaded from the CPU to an image of its size. The
+//! keyboard drives the pad.
 
-use super::cp::Frame;
+use super::cp::{Frame, Presented};
+use super::vk::present::{self as shared, GpuFrame};
 use crate::input::{self, Pad, buttons};
 use anyhow::{Context, Result, anyhow};
 use ash::vk;
@@ -33,12 +36,38 @@ pub struct Window {
     rendered: Vec<vk::Semaphore>,
     fence: vk::Fence,
     source: Option<Source>,
-    last: Option<Frame>,
+    last: Option<Shown>,
     dirty: bool,
     /// Overlay hook: the runtime overlay, drawn over the blitted frame.
     overlay: Option<crate::overlay::vk::OverlayRenderer>,
     /// ITC_DUMP_WINDOW: copies of the presented image (overlay included).
     dump: Option<crate::overlay::vk::WindowDump>,
+    family: u32,
+    /// VK_KHR_external_memory_fd and this device's UUIDs: the renderer's
+    /// present images can be imported when they match its own.
+    memory_fd: bool,
+    uuids: ([u8; 16], [u8; 16]),
+    /// Imported present images by slot id, with the present count they were
+    /// last used at.
+    imports: std::collections::HashMap<u64, Imported>,
+    /// An import failed: frames come through host memory from now on.
+    import_failed: bool,
+    presents: u64,
+}
+
+/// A renderer present image, imported.
+struct Imported {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    used: u64,
+}
+
+/// What the window shows (and redraws after a resize).
+enum Shown {
+    Frame(Frame),
+    /// A renderer frame in an imported image; `acquired` once its queue
+    /// family ownership came over.
+    Gpu { frame: GpuFrame, acquired: bool },
 }
 
 /// The frame-sized image and its staging buffer.
@@ -112,7 +141,14 @@ impl Window {
         let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy().into_owned();
         let priorities = [1.0f32];
         let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
-        let dev_exts = [ash::khr::swapchain::NAME.as_ptr()];
+        let exts = unsafe { instance.enumerate_device_extension_properties(physical)? };
+        let has = |n: &CStr| exts.iter().any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) } == n);
+        let memory_fd = has(ash::khr::external_memory_fd::NAME) && std::env::var("ITC_SHARED_PRESENT").map_or(true, |v| v != "0");
+        let mut dev_exts = vec![ash::khr::swapchain::NAME.as_ptr()];
+        if memory_fd {
+            dev_exts.push(ash::khr::external_memory_fd::NAME.as_ptr());
+        }
+        let uuids = shared::physical_uuids(&instance, physical);
         let device = unsafe {
             instance.create_device(physical, &vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&dev_exts), None)
         }
@@ -157,6 +193,12 @@ impl Window {
             dirty: true,
             overlay: None,
             dump: crate::overlay::vk::WindowDump::from_env(),
+            family,
+            memory_fd,
+            uuids,
+            imports: Default::default(),
+            import_failed: false,
+            presents: 0,
         };
         w.create_swapchain()?;
         // Overlay hook: its pipeline for the swapchain's format.
@@ -305,31 +347,165 @@ impl Window {
 
     /// Shows a frame (ARGB words, which are BGRA bytes in host order).
     pub fn present(&mut self, frame: Frame) -> Result<()> {
-        self.last = Some(frame);
+        self.show(Shown::Frame(frame))
+    }
+
+    /// Shows a presented frame: from the renderer's image when it can be
+    /// imported, else read through host memory.
+    pub fn present_frame(&mut self, p: Presented) -> Result<()> {
+        let shown = match p {
+            Presented::Ready(f) => Shown::Frame(f),
+            Presented::Gpu(g) => {
+                if self.import(&g) {
+                    g.wait();
+                    Shown::Gpu { frame: g, acquired: false }
+                } else {
+                    Shown::Frame(g.read())
+                }
+            }
+        };
+        self.show(shown)
+    }
+
+    fn show(&mut self, shown: Shown) -> Result<()> {
+        // The last frame's image may still be in use by our last submit:
+        // its slot goes back to the renderer only after that.
+        unsafe { self.device.wait_for_fences(&[self.fence], true, u64::MAX)? };
+        self.last = Some(shown);
         self.dirty = true;
+        self.presents += 1;
         self.redraw()
     }
 
+    /// Imports `g`'s present image if needed. False: show it through host
+    /// memory.
+    fn import(&mut self, g: &GpuFrame) -> bool {
+        if self.import_failed || !self.memory_fd {
+            return false;
+        }
+        if g.shared_uuids() != Some(self.uuids) {
+            if g.shared_uuids().is_some() {
+                self.import_failed = true;
+                tracing::info!("[window] the renderer is on another GPU: frames come through host memory");
+            }
+            return false;
+        }
+        let id = g.slot_id();
+        if let Some(i) = self.imports.get_mut(&id) {
+            i.used = self.presents;
+            return true;
+        }
+        match self.import_image(g) {
+            Ok(i) => {
+                if self.imports.is_empty() {
+                    tracing::info!("[window] showing the renderer's present images directly (no copies through host memory)");
+                    super::consumer::set(super::consumer::SHARED);
+                }
+                self.imports.insert(id, i);
+                self.evict_imports();
+                true
+            }
+            Err(e) => {
+                tracing::warn!("[window] importing a present image: {e:#}; frames come through host memory");
+                self.import_failed = true;
+                super::consumer::set(super::consumer::HOST);
+                false
+            }
+        }
+    }
+
+    fn import_image(&self, g: &GpuFrame) -> Result<Imported> {
+        let e = g.export()?;
+        // The import owns the handle only if it succeeds.
+        let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(e.fd) };
+        let d = &self.device;
+        unsafe {
+            let mut ext = vk::ExternalMemoryImageCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+            let image = d.create_image(&shared::image_info(g.width, g.height).push_next(&mut ext), None)?;
+            let req = d.get_image_memory_requirements(image);
+            let ty = match memory_type(&self.instance, self.physical, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
+                Ok(t) => t,
+                Err(err) => {
+                    d.destroy_image(image, None);
+                    return Err(err);
+                }
+            };
+            let mut import = vk::ImportMemoryFdInfoKHR::default()
+                .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD)
+                .fd(std::os::fd::AsRawFd::as_raw_fd(&fd));
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            match d.allocate_memory(
+                &vk::MemoryAllocateInfo::default().allocation_size(e.size).memory_type_index(ty).push_next(&mut import).push_next(&mut dedicated),
+                None,
+            ) {
+                Ok(memory) => {
+                    std::mem::forget(fd);
+                    if let Err(err) = d.bind_image_memory(image, memory, 0) {
+                        d.destroy_image(image, None);
+                        d.free_memory(memory, None);
+                        return Err(err.into());
+                    }
+                    Ok(Imported { image, memory, used: self.presents })
+                }
+                Err(err) => {
+                    d.destroy_image(image, None);
+                    Err(err.into())
+                }
+            }
+        }
+    }
+
+    /// Keeps the 8 most recently used imports (the renderer has 4 slots,
+    /// more across a resolution change).
+    fn evict_imports(&mut self) {
+        if self.imports.len() <= 8 {
+            return;
+        }
+        let mut used: Vec<u64> = self.imports.values().map(|i| i.used).collect();
+        used.sort_unstable();
+        let cut = used[used.len() - 8];
+        unsafe {
+            let _ = self.device.device_wait_idle();
+        }
+        let old: Vec<u64> = self.imports.iter().filter(|(_, i)| i.used < cut).map(|(id, _)| *id).collect();
+        for id in old {
+            let i = self.imports.remove(&id).unwrap();
+            unsafe {
+                self.device.destroy_image(i.image, None);
+                self.device.free_memory(i.memory, None);
+            }
+        }
+    }
+
     fn redraw(&mut self) -> Result<()> {
-        let Some(frame) = self.last.take() else { return Ok(()) };
-        let r = self.draw(&frame);
-        self.last = Some(frame);
+        let Some(mut shown) = self.last.take() else { return Ok(()) };
+        let r = self.draw(&mut shown);
+        self.last = Some(shown);
         r
     }
 
-    fn draw(&mut self, frame: &Frame) -> Result<()> {
+    fn draw(&mut self, shown: &mut Shown) -> Result<()> {
         if self.swapchain == vk::SwapchainKHR::null() || self.extent.width == 0 {
             self.create_swapchain()?;
             if self.swapchain == vk::SwapchainKHR::null() {
                 return Ok(());
             }
         }
-        self.ensure_source(frame.width, frame.height)?;
+        if let Shown::Frame(frame) = shown {
+            self.ensure_source(frame.width, frame.height)?;
+        }
         let d = &self.device;
         unsafe {
             d.wait_for_fences(&[self.fence], true, u64::MAX)?;
-            let src = self.source.as_ref().unwrap();
-            std::ptr::copy_nonoverlapping(frame.argb.as_ptr(), src.mapped, frame.argb.len());
+            // The image to blit from: uploaded, or the renderer's.
+            let (src_image, src_layout, src_w, src_h) = match &*shown {
+                Shown::Frame(frame) => {
+                    let src = self.source.as_ref().unwrap();
+                    std::ptr::copy_nonoverlapping(frame.argb.as_ptr(), src.mapped, frame.argb.len());
+                    (src.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, src.width, src.height)
+                }
+                Shown::Gpu { frame, .. } => (self.imports[&frame.slot_id()].image, vk::ImageLayout::GENERAL, frame.width, frame.height),
+            };
             let index = match self.swapchain_fn.acquire_next_image(self.swapchain, u64::MAX, self.acquired, vk::Fence::null()) {
                 Ok((i, _)) => i,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
@@ -355,43 +531,66 @@ impl Window {
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .subresource_range(range)
             };
-            d.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[
-                    barrier(src.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE),
-                    barrier(target, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE),
-                ],
-            );
             let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
-            d.cmd_copy_buffer_to_image(
-                cmd,
-                src.buffer,
-                src.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[vk::BufferImageCopy::default()
-                    .image_subresource(layers)
-                    .image_extent(vk::Extent3D { width: src.width, height: src.height, depth: 1 })],
-            );
-            d.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[barrier(
-                    src.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::AccessFlags::TRANSFER_WRITE,
-                    vk::AccessFlags::TRANSFER_READ,
-                )],
-            );
+            let to_dst = barrier(target, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE);
+            match shown {
+                Shown::Frame(_) => {
+                    let src = self.source.as_ref().unwrap();
+                    d.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[barrier(src.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE), to_dst],
+                    );
+                    d.cmd_copy_buffer_to_image(
+                        cmd,
+                        src.buffer,
+                        src.image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &[vk::BufferImageCopy::default()
+                            .image_subresource(layers)
+                            .image_extent(vk::Extent3D { width: src.width, height: src.height, depth: 1 })],
+                    );
+                    d.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[barrier(
+                            src.image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            vk::AccessFlags::TRANSFER_WRITE,
+                            vk::AccessFlags::TRANSFER_READ,
+                        )],
+                    );
+                }
+                Shown::Gpu { acquired, .. } => {
+                    // The renderer released the image to an external queue
+                    // family after writing it (and the frame's timeline
+                    // value was waited for): acquire it, once.
+                    let mut b = vec![to_dst];
+                    if !*acquired {
+                        b.push(
+                            vk::ImageMemoryBarrier::default()
+                                .image(src_image)
+                                .old_layout(vk::ImageLayout::GENERAL)
+                                .new_layout(vk::ImageLayout::GENERAL)
+                                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                                .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                                .dst_queue_family_index(self.family)
+                                .subresource_range(range),
+                        );
+                        *acquired = true;
+                    }
+                    d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &b);
+                }
+            }
             d.cmd_clear_color_image(
                 cmd,
                 target,
@@ -401,18 +600,18 @@ impl Window {
             );
             // Letterboxed, keeping the frame's aspect ratio.
             let (ew, eh) = (self.extent.width as f64, self.extent.height as f64);
-            let scale = (ew / src.width as f64).min(eh / src.height as f64);
-            let (w, h) = ((src.width as f64 * scale) as i32, (src.height as f64 * scale) as i32);
+            let scale = (ew / src_w as f64).min(eh / src_h as f64);
+            let (w, h) = ((src_w as f64 * scale) as i32, (src_h as f64 * scale) as i32);
             let (x, y) = ((ew as i32 - w) / 2, (eh as i32 - h) / 2);
             d.cmd_blit_image(
                 cmd,
-                src.image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                src_image,
+                src_layout,
                 target,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &[vk::ImageBlit::default()
                     .src_subresource(layers)
-                    .src_offsets([vk::Offset3D::default(), vk::Offset3D { x: src.width as i32, y: src.height as i32, z: 1 }])
+                    .src_offsets([vk::Offset3D::default(), vk::Offset3D { x: src_w as i32, y: src_h as i32, z: 1 }])
                     .dst_subresource(layers)
                     .dst_offsets([vk::Offset3D { x, y, z: 0 }, vk::Offset3D { x: x + w.max(1), y: y + h.max(1), z: 1 }])],
                 vk::Filter::LINEAR,
@@ -560,6 +759,10 @@ impl Drop for Window {
             }
             if let Some(s) = self.source.take() {
                 self.destroy_source(s);
+            }
+            for (_, i) in self.imports.drain() {
+                self.device.destroy_image(i.image, None);
+                self.device.free_memory(i.memory, None);
             }
             for s in self.rendered.drain(..) {
                 self.device.destroy_semaphore(s, None);

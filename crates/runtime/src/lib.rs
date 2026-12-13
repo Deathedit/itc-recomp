@@ -66,6 +66,8 @@ pub fn main_loop(entry_done: &Receiver<u32>, deadline: Option<Instant>, headless
     if let Some(w) = window.as_mut() {
         return window_loop(w, entry_done, deadline);
     }
+    // Nobody shows frames: the renderer skips their host copies.
+    gpu::consumer::set(gpu::consumer::NONE);
     loop {
         let wait = deadline.map_or(Duration::from_millis(100), |d| {
             d.saturating_duration_since(Instant::now()).min(Duration::from_millis(100))
@@ -97,9 +99,9 @@ fn window_loop(w: &mut gpu::window::Window, entry_done: &Receiver<u32>, deadline
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Outcome::TimeUp;
         }
-        if let Some((n, frame)) = gpu::take_frame(seen) {
+        if let Some((n, frame)) = gpu::take_presented(seen) {
             seen = n;
-            if let Err(e) = w.present(frame) {
+            if let Err(e) = w.present_frame(frame) {
                 tracing::warn!("[window] present: {e:#}");
             }
         } else {

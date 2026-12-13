@@ -287,32 +287,9 @@ impl Renderer {
                 }
             }
         };
-        let (set_layout, playout, pipeline) = {
-            let c = self.resolve_cs.as_ref().unwrap();
-            (c.store_set_layout, c.store_layout, c.store_pipelines[(i.bpb / 4).trailing_zeros() as usize])
-        };
-        let params = [row_texels, t.width, t.height, convert];
-        let bytes = unsafe { std::slice::from_raw_parts(params.as_ptr() as *const u8, 16) };
-        let off = self.ring.alloc(16, self.ubo_align).unwrap();
-        self.ring.write(off, bytes);
-        let set = self.alloc_set(set_layout)?;
-        let srcs = [vk::DescriptorBufferInfo { buffer: src, offset: 0, range: vk::WHOLE_SIZE }];
-        let img = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }];
-        let ubo = [vk::DescriptorBufferInfo { buffer: self.ring.buffer, offset: off, range: 16 }];
-        let writes = [
-            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&srcs),
-            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&img),
-            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&ubo),
-        ];
         // The resolve into the surface, and earlier draws sampling the texture.
         self.barrier();
-        unsafe {
-            let d = &self.gpu.device;
-            d.update_descriptor_sets(&writes, &[]);
-            d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-            d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, playout, 0, &[set], &[]);
-            d.cmd_dispatch(self.cmd, t.width.div_ceil(8), t.height.div_ceil(8), 1);
-        }
+        self.dispatch_store((i.bpb / 4).trailing_zeros() as usize, src, view, row_texels, t.width, t.height, convert)?;
         self.barrier();
         self.stats.textures_uploaded += 1;
         self.frame_stats.textures_uploaded += 1;
@@ -402,6 +379,39 @@ impl Renderer {
         self.stats.textures_uploaded += 1;
         self.frame_stats.textures_uploaded += 1;
         self.frame_stats.textures_gpu += 1;
+        Ok(())
+    }
+
+    /// One dispatch of the store shader (`words` index 0, 1, 2 for 1, 2, 4
+    /// words a texel): `width` x `height` texels of `src` rows (`pitch`
+    /// texels apart) into storage `view`. The caller has the ring space
+    /// and puts the barriers around it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_store(&mut self, words: usize, src: vk::Buffer, view: vk::ImageView, pitch: u32, width: u32, height: u32, convert: u32) -> Result<()> {
+        let (set_layout, playout, pipeline) = {
+            let c = self.resolve_cs.as_ref().unwrap();
+            (c.store_set_layout, c.store_layout, c.store_pipelines[words])
+        };
+        let params = [pitch, width, height, convert];
+        let bytes = unsafe { std::slice::from_raw_parts(params.as_ptr() as *const u8, 16) };
+        let off = self.ring.alloc(16, self.ubo_align).unwrap();
+        self.ring.write(off, bytes);
+        let set = self.alloc_set(set_layout)?;
+        let srcs = [vk::DescriptorBufferInfo { buffer: src, offset: 0, range: vk::WHOLE_SIZE }];
+        let img = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }];
+        let ubo = [vk::DescriptorBufferInfo { buffer: self.ring.buffer, offset: off, range: 16 }];
+        let writes = [
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&srcs),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&img),
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&ubo),
+        ];
+        unsafe {
+            let d = &self.gpu.device;
+            d.update_descriptor_sets(&writes, &[]);
+            d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+            d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, playout, 0, &[set], &[]);
+            d.cmd_dispatch(self.cmd, width.div_ceil(8), height.div_ceil(8), 1);
+        }
         Ok(())
     }
 }

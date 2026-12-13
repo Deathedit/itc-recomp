@@ -213,6 +213,8 @@ draws are counted and skipped and resolves fill their destination with the last 
 - `ITC_GPU_FEED=N` (default 16, 0 = off): every N draws, the batch recorded so far is submitted if
   the GPU has finished everything before it, so the GPU doesn't sit idle while the CP decodes the
   rest of a long ring segment.
+- `ITC_SHARED_PRESENT=0`: frames go to the window through host memory (a CPU copy and an
+  upload) again, not as a shared image.
 - `ITC_SCALED_STORE=0`: textures from scaled surfaces by a buffer-to-image copy again, not the
   store shader (writes through an unsigned-integer view of the texture image).
 - `ITC_CP_TIMELINE=a[-b]`: every ring segment of frames a-b (dwords, draws, ms, swap) in `itc.log`.
@@ -276,10 +278,9 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
      through a uint view (2.19 → 0.56 ms at 2.625x2). Resolving straight into the texture image
      would drop the last 0.56 ms, but textures smaller than their surface (rows padded to 32) would
      then sample its padding: it needs per-texture coordinate scales in the translated shaders.
-  2. Present without the trip through system memory. Each frame goes GPU → host-visible slot → a
-     CPU copy (`GpuFrame::read`) → the window's own Vulkan device; at 3x the GPU side alone is
-     1.4 ms a frame ("Present"), and windowed play adds two CPU copies. Share the image between
-     the two devices (external memory), or present from the renderer's device.
+  2. Present without the trip through system memory: done (2026-12-13, notes.md "Present through
+     a shared image"). The window imports the renderer's present images (OPAQUE_FD) and blits
+     from them; the host copy is made only for frame dumps, tests and a window on another GPU.
   3. An optional lower resolution for offscreen passes at 3x/4x (the two 1024x1024 shadow maps and
      the environment map are 4096x4096 at 4x): a quality trade-off, as a setting.
   D3D mirror steps 6 and 7 are done (`d3d-mirror.md`): the state copy is native and the hub's

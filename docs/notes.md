@@ -998,3 +998,26 @@ a frame; ~215 calls return at once). A frame over 4.17 ms waits for a second vbl
   differ from the copy path only in an animated element (rows 34-215), as much as two copy-path
   runs differ from each other; race frames (contact sheets of frames 7600-8800) show the same
   scenes, the random filter variant aside.
+
+## Present through a shared image (2026-12-13)
+- Before, every frame went GPU → host-visible slot (19 MB at 2.625x2, over PCIe: "Present" 0.87 ms
+  of GPU) → `GpuFrame::read`'s CPU copy → the window's staging buffer (a second CPU copy) → an
+  upload on the window's own Vulkan device → blit. Headless runs paid the first copy too.
+- Now a present slot also holds a device-local image (B8G8R8A8, `MUTABLE_FORMAT |
+  EXTENDED_USAGE`, dedicated memory exported as OPAQUE_FD). The store shader writes the frame into
+  it through an R32_UINT view (from the scaled surface directly, or from the untiled rows), then a
+  barrier releases it to `QUEUE_FAMILY_EXTERNAL`. The window (`window.rs`) imports each slot's
+  image once (cached by slot id) when its device and driver UUIDs match the renderer's, waits for
+  the frame's timeline value, acquires the image and blits from it. The previous frame's slot
+  goes back to the renderer only after the window's fence.
+- `gpu::consumer` says who reads frames: host (tests, a window that can't import), shared (the
+  window imported), none (headless). The host copy is made only for host, or a frame
+  `ITC_DUMP_FRAMES` will write. Slots are sized exactly; a free slot of another size (21:9 race
+  between 16:9 menus) is retired once the GPU is past it. `ITC_SHARED_PRESENT=0`: the old path.
+- Race at 2x and 21:9 (2.625x2), windowed, without the frame clock (race span, 3 interleaved
+  runs each): 157.7 153.5 151.5 → 219.7 217.3 219.2 frames/s. Far more than the 0.87 ms: the two
+  19 MB PCIe transfers a frame and the main thread's copies were in the renderer's way. Headless,
+  "Present" is 0.002 ms.
+- Checks: validation silent (windowed, title to race), tests pass, window dumps (`ITC_DUMP_WINDOW`)
+  of menus and the 21:9 race look right, headless frame dumps match the earlier ones but for the
+  stats overlay.

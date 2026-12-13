@@ -18,6 +18,11 @@ pub struct Gpu {
     pub d24s8: vk::Format,
     memory: vk::PhysicalDeviceMemoryProperties,
     host_memory: Option<(ash::ext::external_memory_host::Device, u64)>,
+    /// VK_KHR_external_memory_fd: present images the window imports.
+    pub memory_fd: Option<ash::khr::external_memory_fd::Device>,
+    /// The device and driver UUIDs: another device may import our memory
+    /// only if both match.
+    pub uuids: ([u8; 16], [u8; 16]),
 }
 
 pub const PHYSICAL_SIZE: u64 = 512 << 20;
@@ -62,6 +67,10 @@ impl Gpu {
             if host_ext {
                 dev_exts.push(ash::ext::external_memory_host::NAME.as_ptr());
             }
+            let fd_ext = has(ash::khr::external_memory_fd::NAME) && std::env::var("ITC_SHARED_PRESENT").map_or(true, |v| v != "0");
+            if fd_ext {
+                dev_exts.push(ash::khr::external_memory_fd::NAME.as_ptr());
+            }
             let supported = instance.get_physical_device_features(physical);
             let features = vk::PhysicalDeviceFeatures::default()
                 .geometry_shader(supported.geometry_shader == vk::TRUE)
@@ -98,6 +107,8 @@ impl Gpu {
             } else {
                 vk::Format::D32_SFLOAT_S8_UINT
             };
+            let uuids = physical_uuids(&instance, physical);
+            let memory_fd = fd_ext.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
             let host_memory = if host_ext {
                 let mut hp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
                 let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut hp);
@@ -119,6 +130,8 @@ impl Gpu {
                 d24s8,
                 memory,
                 host_memory,
+                memory_fd,
+                uuids,
             })
         }
     }
@@ -426,3 +439,12 @@ impl Drop for Gpu {
         }
     }
 }
+
+/// A physical device's device and driver UUIDs (Vulkan 1.1).
+pub fn physical_uuids(instance: &ash::Instance, physical: vk::PhysicalDevice) -> ([u8; 16], [u8; 16]) {
+    let mut id = vk::PhysicalDeviceIDProperties::default();
+    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+    unsafe { instance.get_physical_device_properties2(physical, &mut p2) };
+    (id.device_uuid, id.driver_uuid)
+}
+
