@@ -17,6 +17,7 @@ mod debug;
 pub mod passes;
 mod device;
 mod edram;
+mod prebuild;
 pub mod hazards;
 pub mod index_cache;
 pub mod lazy;
@@ -29,7 +30,7 @@ use super::cp::{Backend, Frame, FrontBuffer};
 use super::draw::{self, Topology};
 use super::regs::{self, BlendControl, ColorControl, ColorInfo, DepthControl, DepthInfo, ScModeCntl, SurfaceInfo};
 use super::resolve;
-use super::shader::{ShaderState, TranslationCache};
+use super::shader::{ShaderKey, ShaderState, TranslationCache};
 use super::texture::{self, HostFormat, TextureFetch};
 use super::watch;
 use anyhow::{Context, Result, anyhow};
@@ -664,6 +665,16 @@ pub struct Renderer {
     /// ITC_TEST_SHADERS: clear VS/PS, textured VS/PS.
     test_modules: Option<[vk::ShaderModule; 4]>,
     translations: TranslationCache,
+    /// `user/cache` (`gpu::cache`): None when off.
+    cache_dir: Option<std::path::PathBuf>,
+    /// Pipelines seen, recorded for the next run's prebuild.
+    pipeline_file: Option<prebuild::PipelineFile>,
+    prebuild: Option<prebuild::Prebuild>,
+    /// New data in the Vulkan pipeline cache since it was saved, and when.
+    pipeline_cache_dirty: bool,
+    pipeline_cache_saved: std::time::Instant,
+    /// A save in progress (off the CP thread).
+    pipeline_cache_saving: Option<std::thread::JoinHandle<()>>,
     modules: HashMap<(ShaderId, bool), vk::ShaderModule>,
     infos: HashMap<ShaderId, xenos::ShaderInfo>,
     pipelines: HashMap<PipelineKey, vk::Pipeline>,
@@ -780,6 +791,94 @@ fn color_vk_format(f: u32) -> vk::Format {
         K_32_32_FLOAT => vk::Format::R32G32_SFLOAT,
         _ => vk::Format::R8G8B8A8_UNORM,
     }
+}
+
+/// A graphics pipeline for `key` (the renderer's, and `prebuild`'s worker
+/// thread at startup).
+unsafe fn create_graphics_pipeline(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    gs: vk::ShaderModule,
+    cache: vk::PipelineCache,
+    key: &PipelineKey,
+    vs: vk::ShaderModule,
+    ps: vk::ShaderModule,
+) -> Result<vk::Pipeline> {
+    let mut stages = vec![
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(ps).name(c"main"),
+    ];
+    if key.topology == Topology::RectList {
+        stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::GEOMETRY).module(gs).name(c"main"));
+    }
+    let (topology, restart) = match key.topology {
+        Topology::PointList => (vk::PrimitiveTopology::POINT_LIST, false),
+        Topology::LineList => (vk::PrimitiveTopology::LINE_LIST, false),
+        Topology::LineStrip => (vk::PrimitiveTopology::LINE_STRIP, true),
+        Topology::TriangleList | Topology::RectList => (vk::PrimitiveTopology::TRIANGLE_LIST, false),
+        Topology::TriangleStrip => (vk::PrimitiveTopology::TRIANGLE_STRIP, true),
+    };
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+    let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology).primitive_restart_enable(restart);
+    let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+    let rs = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).line_width(1.0).depth_bias_enable(true);
+    let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::from_raw(key.samples.max(1)));
+    let ds = vk::PipelineDepthStencilStateCreateInfo::default();
+    let attachments: Vec<_> = (0..4)
+        .map(|i| {
+            let b = BlendControl::decode(key.blend[i]);
+            let mask = vk::ColorComponentFlags::from_raw(key.masks[i] & 0xF);
+            let a = vk::PipelineColorBlendAttachmentState::default().color_write_mask(mask);
+            if b.is_disabled() || key.colors[i] == vk::Format::UNDEFINED {
+                a
+            } else {
+                a.blend_enable(true)
+                    .src_color_blend_factor(blend_factor(b.color_src))
+                    .dst_color_blend_factor(blend_factor(b.color_dst))
+                    .color_blend_op(blend_op(b.color_op))
+                    .src_alpha_blend_factor(blend_factor(b.alpha_src))
+                    .dst_alpha_blend_factor(blend_factor(b.alpha_dst))
+                    .alpha_blend_op(blend_op(b.alpha_op))
+            }
+        })
+        .collect();
+    let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+    let dynamic = [
+        vk::DynamicState::VIEWPORT,
+        vk::DynamicState::SCISSOR,
+        vk::DynamicState::BLEND_CONSTANTS,
+        vk::DynamicState::STENCIL_COMPARE_MASK,
+        vk::DynamicState::STENCIL_WRITE_MASK,
+        vk::DynamicState::STENCIL_REFERENCE,
+        vk::DynamicState::CULL_MODE,
+        vk::DynamicState::FRONT_FACE,
+        vk::DynamicState::DEPTH_TEST_ENABLE,
+        vk::DynamicState::DEPTH_WRITE_ENABLE,
+        vk::DynamicState::DEPTH_COMPARE_OP,
+        vk::DynamicState::STENCIL_TEST_ENABLE,
+        vk::DynamicState::STENCIL_OP,
+        vk::DynamicState::DEPTH_BIAS,
+    ];
+    let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+    let has_stencil = key.depth != vk::Format::UNDEFINED;
+    let mut rendering = vk::PipelineRenderingCreateInfo::default()
+        .color_attachment_formats(&key.colors)
+        .depth_attachment_format(key.depth)
+        .stencil_attachment_format(if has_stencil { key.depth } else { vk::Format::UNDEFINED });
+    let info = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&ia)
+        .viewport_state(&vp)
+        .rasterization_state(&rs)
+        .multisample_state(&ms)
+        .depth_stencil_state(&ds)
+        .color_blend_state(&cb)
+        .dynamic_state(&dy)
+        .layout(layout)
+        .push_next(&mut rendering);
+    let p = unsafe { device.create_graphics_pipelines(cache, &[info], None) }.map_err(|(_, e)| anyhow!("vkCreateGraphicsPipelines: {e}"))?[0];
+    Ok(p)
 }
 
 /// Whether render targets can get their EDRAM sample counts: the compute
@@ -1008,8 +1107,10 @@ impl Renderer {
         unsafe { Self::with_gpu(gpu) }
     }
 
-    unsafe fn with_gpu(gpu: Gpu) -> Result<Renderer> {
+    unsafe fn with_gpu(mut gpu: Gpu) -> Result<Renderer> {
         unsafe {
+            let cache_dir = super::cache::dir();
+            gpu.pipeline_cache = prebuild::load_pipeline_cache(&gpu.device, cache_dir.as_deref());
             let d = &gpu.device;
             let (physical, physical_memory, imported, mirror) = gpu.physical_memory_buffer()?;
             let cmd_pool = d.create_command_pool(
@@ -1123,7 +1224,7 @@ impl Renderer {
                 let module = gpu.shader_module(&host_shaders::resolve_cs()?)?;
                 let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
                 let pipeline = d
-                    .create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None)
+                    .create_compute_pipelines(gpu.pipeline_cache, &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None)
                     .map_err(|(_, e)| anyhow!("resolve compute pipeline: {e}"))?[0];
                 let (shadow, shadow_memory) = gpu.device_buffer(
                     device::PHYSICAL_SIZE,
@@ -1138,7 +1239,7 @@ impl Renderer {
                 let untile_module = gpu.shader_module(&host_shaders::untile_cs()?)?;
                 let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(untile_module).name(c"main");
                 let untile_pipeline = d
-                    .create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(untile_layout)], None)
+                    .create_compute_pipelines(gpu.pipeline_cache, &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(untile_layout)], None)
                     .map_err(|(_, e)| anyhow!("untile compute pipeline: {e}"))?[0];
                 let db = [
                     sb(0, vk::DescriptorType::STORAGE_BUFFER),
@@ -1151,11 +1252,11 @@ impl Renderer {
                 let depth_module = gpu.shader_module(&host_shaders::resolve_depth_cs()?)?;
                 let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(depth_module).name(c"main");
                 let depth_pipeline = d
-                    .create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(depth_layout)], None)
+                    .create_compute_pipelines(gpu.pipeline_cache, &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(depth_layout)], None)
                     .map_err(|(_, e)| anyhow!("depth resolve pipeline: {e}"))?[0];
                 let compute = |module: vk::ShaderModule, layout: vk::PipelineLayout| {
                     let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-                    d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None)
+                    d.create_compute_pipelines(gpu.pipeline_cache, &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None)
                         .map_err(|(_, e)| anyhow!("compute pipeline: {e}"))
                         .map(|p| p[0])
                 };
@@ -1211,6 +1312,25 @@ impl Renderer {
             } else {
                 None
             };
+            // Translations and pipelines from earlier runs (`gpu::cache`): the
+            // recorded pipelines whose shaders are cached are rebuilt now.
+            let translations = TranslationCache::new(cache_dir.as_deref());
+            let (pipeline_file, recorded) = cache_dir.as_deref().and_then(prebuild::PipelineFile::open).map_or((None, Vec::new()), |(f, k)| (Some(f), k));
+            let jobs: Vec<_> = recorded
+                .iter()
+                .filter_map(|k| {
+                    let (ShaderId::Xenos(vh, vo), ShaderId::Xenos(ph, po)) = (k.vs, k.ps) else { return None };
+                    Some(prebuild::Job {
+                        key: *k,
+                        vs: translations.cached(&ShaderKey { hash: vh, stage: xenos::Stage::Vertex, opts: vo })?,
+                        ps: translations.cached(&ShaderKey { hash: ph, stage: xenos::Stage::Pixel, opts: po })?,
+                    })
+                })
+                .collect();
+            if cache_dir.is_some() {
+                tracing::info!("[cache] {} translated shaders loaded; {} recorded pipelines, {} to prebuild", translations.loaded, recorded.len(), jobs.len());
+            }
+            let prebuild = (!jobs.is_empty()).then(|| prebuild::Prebuild::start(d.clone(), layout, gs, gpu.pipeline_cache, jobs));
             tracing::info!(
                 "[vk] renderer on {}: resolves {}; guest physical memory {}; MSAA {}",
                 gpu.name,
@@ -1258,7 +1378,13 @@ impl Renderer {
                 set0,
                 gs,
                 test_modules,
-                translations: TranslationCache::default(),
+                translations,
+                cache_dir,
+                pipeline_file,
+                prebuild,
+                pipeline_cache_dirty: false,
+                pipeline_cache_saved: std::time::Instant::now(),
+                pipeline_cache_saving: None,
                 modules: HashMap::default(),
                 infos: HashMap::default(),
                 pipelines: HashMap::default(),
@@ -1873,85 +1999,45 @@ impl Renderer {
         if let Some(p) = self.pipelines.get(&key) {
             return Ok(*p);
         }
-        let mut stages = vec![
-            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
-            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(ps).name(c"main"),
-        ];
-        if key.topology == Topology::RectList {
-            stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::GEOMETRY).module(self.gs).name(c"main"));
+        // Rebuilt at startup from an earlier run's record (`prebuild`)?
+        if let Some(p) = self.prebuild.as_ref().and_then(|b| b.take(&key)) {
+            self.pipelines.insert(key, p);
+            return Ok(p);
         }
-        let (topology, restart) = match key.topology {
-            Topology::PointList => (vk::PrimitiveTopology::POINT_LIST, false),
-            Topology::LineList => (vk::PrimitiveTopology::LINE_LIST, false),
-            Topology::LineStrip => (vk::PrimitiveTopology::LINE_STRIP, true),
-            Topology::TriangleList | Topology::RectList => (vk::PrimitiveTopology::TRIANGLE_LIST, false),
-            Topology::TriangleStrip => (vk::PrimitiveTopology::TRIANGLE_STRIP, true),
-        };
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-        let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology).primitive_restart_enable(restart);
-        let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-        let rs = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).line_width(1.0).depth_bias_enable(true);
-        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::from_raw(key.samples.max(1)));
-        let ds = vk::PipelineDepthStencilStateCreateInfo::default();
-        let attachments: Vec<_> = (0..4)
-            .map(|i| {
-                let b = BlendControl::decode(key.blend[i]);
-                let mask = vk::ColorComponentFlags::from_raw(key.masks[i] & 0xF);
-                let a = vk::PipelineColorBlendAttachmentState::default().color_write_mask(mask);
-                if b.is_disabled() || key.colors[i] == vk::Format::UNDEFINED {
-                    a
-                } else {
-                    a.blend_enable(true)
-                        .src_color_blend_factor(blend_factor(b.color_src))
-                        .dst_color_blend_factor(blend_factor(b.color_dst))
-                        .color_blend_op(blend_op(b.color_op))
-                        .src_alpha_blend_factor(blend_factor(b.alpha_src))
-                        .dst_alpha_blend_factor(blend_factor(b.alpha_dst))
-                        .alpha_blend_op(blend_op(b.alpha_op))
-                }
-            })
-            .collect();
-        let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
-        let dynamic = [
-            vk::DynamicState::VIEWPORT,
-            vk::DynamicState::SCISSOR,
-            vk::DynamicState::BLEND_CONSTANTS,
-            vk::DynamicState::STENCIL_COMPARE_MASK,
-            vk::DynamicState::STENCIL_WRITE_MASK,
-            vk::DynamicState::STENCIL_REFERENCE,
-            vk::DynamicState::CULL_MODE,
-            vk::DynamicState::FRONT_FACE,
-            vk::DynamicState::DEPTH_TEST_ENABLE,
-            vk::DynamicState::DEPTH_WRITE_ENABLE,
-            vk::DynamicState::DEPTH_COMPARE_OP,
-            vk::DynamicState::STENCIL_TEST_ENABLE,
-            vk::DynamicState::STENCIL_OP,
-            vk::DynamicState::DEPTH_BIAS,
-        ];
-        let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
-        let has_stencil = key.depth != vk::Format::UNDEFINED;
-        let mut rendering = vk::PipelineRenderingCreateInfo::default()
-            .color_attachment_formats(&key.colors)
-            .depth_attachment_format(key.depth)
-            .stencil_attachment_format(if has_stencil { key.depth } else { vk::Format::UNDEFINED });
-        let info = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
-            .vertex_input_state(&vertex_input)
-            .input_assembly_state(&ia)
-            .viewport_state(&vp)
-            .rasterization_state(&rs)
-            .multisample_state(&ms)
-            .depth_stencil_state(&ds)
-            .color_blend_state(&cb)
-            .dynamic_state(&dy)
-            .layout(self.layout)
-            .push_next(&mut rendering);
-        let p = unsafe { self.gpu.device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) }
-            .map_err(|(_, e)| anyhow!("vkCreateGraphicsPipelines: {e}"))?[0];
+        let t = std::time::Instant::now();
+        let p = unsafe { create_graphics_pipeline(&self.gpu.device, self.layout, self.gs, self.gpu.pipeline_cache, &key, vs, ps)? };
+        tracing::debug!("[vk] pipeline {:?}/{:?}: {:.2} ms", key.vs, key.ps, t.elapsed().as_secs_f64() * 1000.0);
         self.stats.pipelines += 1;
         self.frame_stats.pipelines += 1;
         self.pipelines.insert(key, p);
+        self.pipeline_cache_dirty = true;
+        if let Some(f) = self.pipeline_file.as_mut() {
+            f.record(&key);
+        }
         Ok(p)
+    }
+
+    /// Saves the Vulkan pipeline cache when it has new pipelines: at most
+    /// every 10 s on a thread of its own, or now (at exit).
+    fn save_pipeline_cache(&mut self, now: bool) {
+        let finished = self.prebuild.as_ref().is_some_and(|b| b.finished.swap(false, std::sync::atomic::Ordering::AcqRel));
+        self.pipeline_cache_dirty |= finished;
+        let busy = self.pipeline_cache_saving.as_ref().is_some_and(|t| !t.is_finished());
+        if !self.pipeline_cache_dirty || (!now && (busy || self.pipeline_cache_saved.elapsed().as_secs() < 10)) {
+            return;
+        }
+        if let Some(t) = self.pipeline_cache_saving.take() {
+            let _ = t.join();
+        }
+        let Some(dir) = self.cache_dir.clone() else { return };
+        let (device, cache) = (self.gpu.device.clone(), self.gpu.pipeline_cache);
+        if now {
+            prebuild::save_pipeline_cache(&device, cache, &dir);
+        } else {
+            self.pipeline_cache_saving = std::thread::Builder::new().name("itc-cache-save".into()).spawn(move || prebuild::save_pipeline_cache(&device, cache, &dir)).ok();
+        }
+        self.pipeline_cache_dirty = false;
+        self.pipeline_cache_saved = std::time::Instant::now();
     }
 
     fn begin_pass(&mut self, key: PassKey) -> Result<()> {
@@ -3556,6 +3642,7 @@ impl Backend for Renderer {
         if let Some(t) = self.pass_timer.as_mut() {
             t.frame(frame);
         }
+        self.save_pipeline_cache(false);
         if frame % 600 == 0
             && let Some(c) = &self.index_cache
         {
@@ -3673,6 +3760,14 @@ impl Renderer {
 
 impl Drop for Renderer {
     fn drop(&mut self) {
+        if let Some(mut b) = self.prebuild.take() {
+            b.finish(&self.gpu.device);
+            self.pipeline_cache_dirty = true;
+        }
+        self.save_pipeline_cache(true);
+        if let Some(t) = self.pipeline_cache_saving.take() {
+            let _ = t.join();
+        }
         unsafe {
             let d = &self.gpu.device;
             let _ = d.device_wait_idle();

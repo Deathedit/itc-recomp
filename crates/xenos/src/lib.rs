@@ -11,6 +11,14 @@
 use anyhow::Result;
 
 pub mod container;
+
+/// A hash of this crate's sources and the lockfile: translations made by
+/// another version may differ (keys of on-disk shader caches).
+pub const VERSION: u64 = match u64::from_str_radix(env!("XENOS_VERSION"), 16) {
+    Ok(v) => v,
+    Err(_) => 0,
+};
+
 mod spv;
 mod translate;
 pub mod ucode;

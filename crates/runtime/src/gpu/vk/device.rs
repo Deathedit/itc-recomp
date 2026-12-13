@@ -10,6 +10,9 @@ pub struct Gpu {
     pub instance: ash::Instance,
     pub _physical: vk::PhysicalDevice,
     pub device: ash::Device,
+    /// The renderer's Vulkan pipeline cache (`vk::prebuild`); null until it
+    /// sets one.
+    pub pipeline_cache: vk::PipelineCache,
     pub queue: vk::Queue,
     pub family: u32,
     pub limits: vk::PhysicalDeviceLimits,
@@ -123,6 +126,7 @@ impl Gpu {
                 instance,
                 _physical: physical,
                 device,
+                pipeline_cache: vk::PipelineCache::null(),
                 queue,
                 family,
                 limits: props.limits,
@@ -434,6 +438,9 @@ impl Gpu {
 impl Drop for Gpu {
     fn drop(&mut self) {
         unsafe {
+            if self.pipeline_cache != vk::PipelineCache::null() {
+                self.device.destroy_pipeline_cache(self.pipeline_cache, None);
+            }
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }

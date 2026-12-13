@@ -155,7 +155,9 @@ pub(crate) fn post_pass(words: Vec<u32>, stage: Stage) -> Result<Vec<u32>> {
 
     // Sampled image type and its pointer per image type, declared right
     // after the image type (moving naga's sampled image type there).
-    let image_types: HashSet<u32> = textures.values().copied().collect();
+    // In id order: new ids are handed out here, and the output must not
+    // depend on hash order (translations are cached by input).
+    let image_types: std::collections::BTreeSet<u32> = textures.values().copied().collect();
     let mut si_type: HashMap<u32, u32> = HashMap::new();
     let mut si_ptr: HashMap<u32, u32> = HashMap::new();
     for &it in &image_types {

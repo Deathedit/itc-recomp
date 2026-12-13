@@ -1,6 +1,42 @@
 # Pipeline libraries and a shader pack: no first-use stalls
 
-Status: plan only (2026-12-12). Nothing here is implemented yet.
+Status (2026-12-13): the persistent caches (the first half of step 2, done first: "Done:
+persistent caches" below) are in. Libraries, the pack and background compiles of new pipelines are
+not started.
+
+## Done: persistent caches (2026-12-13)
+Measured before (attract mode, 50 s, fresh `user/`): with NVIDIA's disk cache warm, pipelines cost
+7 ms in all and our translation 102 ms (worst 9.7 ms: the race's big pixel shaders), so the stalls
+felt were ours; with it cold, pipelines 2.5 s (worst 255 ms). So the caches came before libraries:
+they remove both from the second run on, on any driver.
+- `user/cache/shaders.bin` (`gpu/cache.rs`): translations by microcode hash, stage and options,
+  for `xenos::VERSION` (a build-time hash of the `xenos` sources and `Cargo.lock`: any translator
+  change starts a new file). Append-only checksummed records; a torn tail is dropped.
+- `user/cache/pipelines.bin` (`vk/prebuild.rs`): every new `PipelineKey`. At startup a worker
+  thread creates the recorded pipelines whose shaders are cached (81 in 10 ms, 114 in 12 ms),
+  before the game draws; a draw takes a prebuilt one or creates it itself as before.
+- `user/cache/vk_pipeline.cache`: one `VkPipelineCache` for every pipeline (also the compute and
+  EDRAM ones), saved at most every 10 s when it has new pipelines (on a thread) and at exit.
+- `ITC_SHADER_CACHE=0` off, `=verify` checks cached translations against fresh ones.
+
+| attract, 50 s | CP-thread pipelines | translations | slow draws (>= 4 ms) |
+|---|---|---|---|
+| warm driver cache, 1st run | 81, 85 ms | 80, 105 ms | 26, 186 ms |
+| warm, 2nd run | 0 | 0 | 10, 47 ms (not shaders: menu stalls seen before too) |
+| cold driver cache, 1st run | 81, 2638 ms | 80, 104 ms | 73, 2812 ms |
+| cold, 2nd run | 0 | 0 | 8, 40 ms |
+
+- Checks: story menu frames 2380-2440 byte-identical with the caches off and on (prebuilt
+  pipelines drawing); `=verify` over the story run: 85 of 85 cached translations identical to fresh
+  ones; two runs at once on one cache, then a verify run: loads cleanly (duplicates are dropped at
+  load). Race frames can't be compared byte for byte: without the translation stalls the race's
+  loading ends on another frame (first difference at frame 3174, race start), so the scripted
+  presses land elsewhere.
+- Found on the way: the SPIR-V post-pass (`xenos/src/spv.rs`) handed out new ids in `HashSet`
+  order, so a shader with several textures could translate to two (equivalent) id orders; now in
+  id order (77 dumped shaders, 8 translations each, identical).
+- The first run with an empty `user/cache` still pays everything once (85 ms of pipelines above
+  were NVIDIA filling the new pipeline cache from its own). That's what steps 1 and 3-5 are for.
 
 ## Why
 Shaders are translated, and pipelines created, the first time a draw needs them
@@ -109,8 +145,8 @@ The HLSL shaders (~12) are always recorded: they only exist after the game compi
 ## Steps (each checked before the next)
 1. **Libraries, on demand**: `vk/library.rs`, fast link, fallback switch. No pack, no threads.
    Frames must be identical to the monolithic path; compare cold and warm stall counts.
-2. **Workers, persistent cache, recorded list**: background builds at startup from
-   `user/pipelines.list` and `user/vk_pipeline.cache`; the SPIR-V disk cache.
+2. **Workers, persistent cache, recorded list**: done for monolithic pipelines (above, files in
+   `user/cache/`); left: library keys in the record, a pool instead of one thread.
 3. **UCL decoder and harvest tool**: `itc-shaderpack` extracting containers, with a report of what
    it found (counts per archive, matches with a recorded run).
 4. **Pack translation and loading**: options from the container, SPIR-V in the pack, fragment

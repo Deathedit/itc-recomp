@@ -1070,3 +1070,34 @@ a frame; ~215 calls return at once). A frame over 4.17 ms waits for a second vbl
 - Next on the CPU side: fewer syncs at calls (reload only volatile registers, keep nonvolatile
   ones in locals; needs care with setjmp/longjmp and the unwinder), guest memory through one fixed
   base, structured control flow.
+
+## The game's motion vectors, for a future DLSS / FSR (2026-12-13)
+Not started; what's there to build on. Seen in a traced cockpit race frame (`ITC_DUMP_RESOLVES`,
+first race, frame 3690).
+- **Velocity buffer:** every race frame, for the motion blur, the game draws the scene again
+  (about 400 draws, VS be1f6479dd33fcc4, PS a75784c9b19ecec1, with the scene's depth buffer) into a
+  512x288 16_16 target, half the 1024x576 the scene renders at, resolved to guest memory (0598a000
+  in that frame; texture format 25). The VS outputs this frame's and last frame's clip position;
+  the PS writes `(cur.xy/cur.w - prev.xy/prev.w) * c511.x + c511.y`: R = x, G = y, NDC units, current
+  minus previous, biased to 0.5 (decode `(v - c511.y) / c511.x`). Seen values 0.46..0.52; B = 0.
+- **Consumer:** the motion blur, a screen-space rect list (VS c9d39c, PS 760ced2b054e8843) into the
+  scene target sampling the scene (1024x576) and the velocity buffer.
+- **For DLSS / FSR (upscaling or frame generation):** they want full-resolution float motion vectors
+  plus depth and, for upscaling, a jittered projection (the camera hook on `sub_825932E8`,
+  `game/widescreen.rs`, is where a jitter would go). Gaps: half resolution (coarse at edges), 16-bit
+  fixed point, only in races (menus, garage and HUD have none), unknown whether other cars' own
+  motion is in it (depends on whether each object gets its previous world matrix or only the
+  camera's; check VS be1f64's constants on a car passing in a static-camera shot). Alternatives:
+  upscale the buffer, or draw our own full-resolution vectors from the same draws (same VS, host PS
+  into an RG16F target). Depth is the scene's EDRAM depth (base 936 in that frame). The 2D UI is
+  drawn after, into the presented target, so it can be kept out of the upscaled image.
+
+## Shader and pipeline caches (2026-12-13)
+Translated shaders, the pipelines seen and the Vulkan pipeline cache are kept in `user/cache/`; at
+startup the recorded pipelines are rebuilt on a worker thread (12 ms for the 114 of the story to the
+garage). Second runs have no translations or pipeline creation on the CP thread: attract mode slow
+draws 26 / 186 ms → 10 / 47 ms with a warm driver cache, 73 / 2812 ms → 8 / 40 ms with a cold one
+(the rest aren't shader stalls). Details, checks and numbers: `docs/plans/pipeline-libraries.md`
+"Done: persistent caches". The SPIR-V post-pass now hands out ids deterministically (two id orders
+were possible for shaders with several textures). Off: `ITC_SHADER_CACHE=0`; `=verify` checks cached
+translations against fresh ones.

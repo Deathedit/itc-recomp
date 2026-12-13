@@ -85,7 +85,7 @@ impl Transfer {
                 let module = gpu.shader_module(&host_shaders::edram_store_cs(i >= 2, i & 1 != 0)?)?;
                 let stage = vk::PipelineShaderStageCreateInfo::default().stage(cs).module(module).name(c"main");
                 let p = d
-                    .create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(store_layout)], None)
+                    .create_compute_pipelines(gpu.pipeline_cache, &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(store_layout)], None)
                     .map_err(|(_, e)| anyhow!("EDRAM store pipeline: {e}"))?[0];
                 *s = (p, module);
             }
@@ -186,7 +186,7 @@ impl Transfer {
             .layout(self.load_layout)
             .push_next(&mut rendering);
         let p =
-            unsafe { gpu.device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) }.map_err(|(_, e)| anyhow!("EDRAM load pipeline: {e}"))?[0];
+            unsafe { gpu.device.create_graphics_pipelines(gpu.pipeline_cache, &[info], None) }.map_err(|(_, e)| anyhow!("EDRAM load pipeline: {e}"))?[0];
         self.load.insert((format, samples), p);
         Ok(p)
     }

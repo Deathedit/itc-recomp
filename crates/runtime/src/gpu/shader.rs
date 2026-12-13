@@ -153,23 +153,63 @@ pub struct Compiled {
 }
 
 /// `xenos::translate` results; failures are logged once and remembered.
+/// With a `user/cache` (`gpu::cache`), translations from earlier runs are
+/// loaded at startup and new ones appended.
 #[derive(Default)]
 pub struct TranslationCache {
     done: HashMap<ShaderKey, Option<Arc<Compiled>>>,
     failed_logged: HashSet<u64>,
+    disk: Option<super::cache::ShaderFile>,
     pub translated: u64,
     pub failed: u64,
+    /// Translations loaded from the disk cache.
+    pub loaded: u64,
+    /// `ITC_SHADER_CACHE=verify`: loaded translations not yet checked
+    /// against a fresh one.
+    unverified: Option<HashSet<ShaderKey>>,
 }
 
 impl TranslationCache {
+    /// With the disk cache in `dir` (`gpu::cache::dir`), if any.
+    pub fn new(dir: Option<&std::path::Path>) -> TranslationCache {
+        let mut c = TranslationCache::default();
+        if let Some((file, shaders)) = dir.and_then(super::cache::ShaderFile::open) {
+            c.loaded = shaders.len() as u64;
+            if std::env::var("ITC_SHADER_CACHE").is_ok_and(|v| v == "verify") {
+                c.unverified = Some(shaders.iter().map(|(k, _)| *k).collect());
+            }
+            c.done.extend(shaders.into_iter().map(|(k, v)| (k, Some(v))));
+            c.disk = Some(file);
+        }
+        c
+    }
+
+    /// A translation already made (this run or loaded), without translating.
+    pub fn cached(&self, key: &ShaderKey) -> Option<Arc<Compiled>> {
+        self.done.get(key).cloned().flatten()
+    }
+
     pub fn get(&mut self, m: &Microcode, opts: xenos::Options) -> Option<Arc<Compiled>> {
         let key = ShaderKey { hash: m.hash, stage: m.stage, opts };
         if let Some(r) = self.done.get(&key) {
+            if let Some(u) = self.unverified.as_mut()
+                && u.remove(&key)
+            {
+                let fresh = xenos::translate(&m.words, m.stage, &opts).ok();
+                let same = fresh.as_ref().zip(r.as_ref()).is_some_and(|(f, c)| f.spirv == c.spirv && format!("{:?}", f.info) == format!("{:?}", c.info));
+                if same {
+                    tracing::info!("[cache] verified {:?} shader {:016x}", m.stage, m.hash);
+                } else {
+                    tracing::warn!("[cache] {:?} shader {:016x}: cached translation differs from a fresh one", m.stage, m.hash);
+                }
+            }
             return r.clone();
         }
+        let t0 = std::time::Instant::now();
         let r = match xenos::translate(&m.words, m.stage, &opts) {
             Ok(t) => {
                 self.translated += 1;
+                tracing::debug!("[gpu] {:?} shader {:016x} translated: {:.2} ms", m.stage, m.hash, t0.elapsed().as_secs_f64() * 1000.0);
                 if !t.info.notes.is_empty() {
                     tracing::info!("[gpu] {:?} shader {:016x}: {}", m.stage, m.hash, t.info.notes.join("; "));
                 }
@@ -177,7 +217,11 @@ impl TranslationCache {
                     let tag = if m.stage == xenos::Stage::Pixel { "ps" } else { "vs" };
                     let _ = std::fs::write(dir.join(format!("{tag}_{:016x}.wgsl", m.hash)), &t.wgsl);
                 }
-                Some(Arc::new(Compiled { spirv: t.spirv, info: t.info }))
+                let c = Compiled { spirv: t.spirv, info: t.info };
+                if let Some(f) = self.disk.as_mut() {
+                    f.append(&key, &c);
+                }
+                Some(Arc::new(c))
             }
             Err(e) => {
                 self.failed += 1;

@@ -2,6 +2,7 @@
 //! the command processor thread that consumes it, the 60 Hz vblank
 //! interrupt, and swaps handed to the window.
 
+pub mod cache;
 pub mod cp;
 pub mod draw;
 pub mod regs;

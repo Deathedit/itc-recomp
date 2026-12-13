@@ -11,6 +11,8 @@ draws are counted and skipped and resolves fill their destination with the last 
 | `regs.rs` | register numbers (Xenia `register_table.inc`, checked against the game's writes) and decoders: surface/colour/depth info, scissor, window offset, VTE, SC mode, depth/blend/colour control, copy control/dest, shader options, vertex fetch, `ndc_transform` |
 | `draw.rs` | DRAW_INDX(_2) packets, index reading (DMA with endian / auto / immediate), reset index, primitive expansion |
 | `shader.rs` | IM_LOAD / IM_LOAD_IMMEDIATE capture by FNV-1a hash, `ITC_DUMP_SHADERS`, the translation cache (hash, stage, `xenos::Options`) |
+| `cache.rs` | `user/cache`: append-only record files, `shaders.bin` (translations by hash, stage, options; keyed by `xenos::VERSION`) |
+| `vk/prebuild.rs` | `pipelines.bin` (pipeline keys seen), `vk_pipeline.cache`, the startup worker rebuilding recorded pipelines |
 | `texture.rs` | texture fetch constants, Xenos formats → host formats, the memory layout (mips, packed mip tails, cube faces, stacked and tiled 3D), CPU untile + convert, content hash |
 | `resolve.rs` | resolve rectangle (vertex fetch 0's three corners + window offset), destination packing, tiling, endian, the CPU resolve |
 | `vk/device.rs` | the renderer's own instance/device (no surface), guest physical memory import, images, host buffers |
@@ -192,6 +194,9 @@ draws are counted and skipped and resolves fill their destination with the last 
 
 ## Environment
 - `ITC_DUMP_SHADERS=dir`: `vs_/ps_<hash>.bin` (host-order u32 microcode) and the translated `.wgsl`.
+- `ITC_SHADER_CACHE=0`: no `user/cache` (translated shaders, recorded pipelines, Vulkan pipeline
+  cache; `gpu/cache.rs`, `vk/prebuild.rs`). `=verify`: each cached translation is checked against a
+  fresh one the first time it's used (logs "verified" / "differs").
 - `ITC_LOG_DRAWS=[frame:]N`: the register state of the first N draws/resolves (from presented frame
   `frame` on).
 - `ITC_TEST_SHADERS=1`: built-in shaders instead of translation (clears from vertex data; other draws
@@ -295,8 +300,8 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
   `d3d-mirror.md` results): the driver (~28% of the CP), texture lookups per draw, set 1, byte
   compares of IM_LOAD shaders, malloc/free (~5%). XAudio's thread rendezvous now yields
   (notes.md "CPU: XAudio's spin"); a yield in D3D's fence spin (CBlocker::Check) didn't help.
-- **First-use stalls** (up to 276 ms with a cold driver cache): graphics pipeline libraries, a
-  persistent pipeline cache and a shader pack built from the game's archives. Plan:
+- **First-use stalls on a first run** (persistent caches done: none from the second run on):
+  graphics pipeline libraries and a shader pack built from the game's archives. Plan:
   `docs/plans/pipeline-libraries.md`.
 - 21:9: elements the game anchors to 3D points (none seen in the first race) are narrowed like the
   rest of the UI; 2D drawn into other targets and then composited with the scene (none seen) would
