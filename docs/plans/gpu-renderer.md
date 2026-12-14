@@ -196,7 +196,7 @@ draws are counted and skipped and resolves fill their destination with the last 
 - `ITC_DUMP_SHADERS=dir`: `vs_/ps_<hash>.bin` (host-order u32 microcode) and the translated `.wgsl`.
 - `ITC_PIPELINE_LIBRARIES=0`: whole pipelines, not linked from cached parts (`vk/library.rs`).
   `ITC_PIPELINE_OPTIMIZE=0`: no background optimised links of fast-linked pipelines.
-  `ITC_SHADER_PACK=0|path`: no shader pack / another one than `generated/shaders.pack` (`vk/pack.rs`).
+  `ITC_SHADER_PACK=0|path`: no shader pack / another one than the user dir's `shaders.pack` (`vk/pack.rs`).
   `ITC_GENERIC_FETCH=0|keep`: no generic vertex parts for patched vertex shaders / never replace
   pipelines drawn with them (`xenos::generic`).
 - `ITC_GAPS=1`: counts draws, textures and resolves that hit a known gap (the Left list), logs the

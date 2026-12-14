@@ -1,5 +1,5 @@
 //! Shader packs: the game's own shader microcode, harvested from its data
-//! by `itc-shaderpack` (`generated/shaders.pack`), with the options the
+//! by `itc-shaderpack` (the user dir's `shaders.pack`), with the options the
 //! runtime would translate each with. Microcode rather than translations,
 //! so a pack outlives translator changes: the runtime translates it in the
 //! background at startup.

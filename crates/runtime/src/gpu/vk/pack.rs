@@ -17,8 +17,9 @@
 //! Translations of pixel shaders go back to the renderer through `inbox`
 //! (`PackBuild::take`, drained before a draw translates), so draws don't
 //! translate them again and the disk cache keeps them. Off without
-//! pipeline libraries, and with `ITC_SHADER_PACK=0`; the pack is
-//! `generated/shaders.pack` or `ITC_SHADER_PACK=path`.
+//! pipeline libraries, and with `ITC_SHADER_PACK=0`; the pack is the user
+//! dir's `shaders.pack` (where `itc-shaderpack` puts it) or
+//! `ITC_SHADER_PACK=path`.
 
 use super::library::Libraries;
 use super::ShaderId;
@@ -32,7 +33,7 @@ pub(super) fn load() -> Option<Vec<xenos::pack::PackShader>> {
     let path = match std::env::var("ITC_SHADER_PACK") {
         Ok(v) if v == "0" => return None,
         Ok(v) => std::path::PathBuf::from(v),
-        Err(_) => std::path::PathBuf::from("generated/shaders.pack"),
+        Err(_) => crate::vfs::user_dir().join("shaders.pack"),
     };
     let data = std::fs::read(&path).map_err(|e| tracing::info!("[cache] no shader pack ({}: {e}); run itc-shaderpack to prepare every shader at startup", path.display())).ok()?;
     xenos::pack::decode(&data).map_err(|e| tracing::warn!("[cache] {}: {e:#}", path.display())).ok()

@@ -1,8 +1,9 @@
 //! itc-shaderpack: harvests the game's shader microcode for first-run
 //! prebuilding (`xenos::pack`).
 //!
-//! Usage: `itc-shaderpack <game dir> [out = generated/shaders.pack]
-//! [--explore]`. Reads the D3DX containers in `DATA/SHADERS` and those
+//! Usage: `itc-shaderpack <game dir> [user dir = user] [--explore]`.
+//! Packs into `generated/shaders.pack`, then moves it to the user dir's
+//! `shaders.pack`, where the game loads it from. Reads the D3DX containers in `DATA/SHADERS` and those
 //! inside the UCL streams of `DATA/BUILD/TXR/BUILD*.DAT`, keeps each unique
 //! microcode once, and gives each pixel shader the interpolator counts of
 //! the vertex shaders it is paired with (see `pairs`): SQ_PROGRAM_CNTL's
@@ -95,8 +96,9 @@ fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let explore = args.iter().any(|a| a == "--explore");
     args.retain(|a| a != "--explore");
-    let Some(game) = args.first().map(PathBuf::from) else { bail!("usage: itc-shaderpack <game dir> [out = generated/shaders.pack] [--explore]") };
-    let out = args.get(1).map_or_else(|| PathBuf::from("generated/shaders.pack"), PathBuf::from);
+    let Some(game) = args.first().map(PathBuf::from) else { bail!("usage: itc-shaderpack <game dir> [user dir = user] [--explore]") };
+    let user = args.get(1).map_or_else(|| PathBuf::from("user"), PathBuf::from);
+    let out = PathBuf::from("generated/shaders.pack");
     let t = std::time::Instant::now();
 
     let mut sources = vec!["DATA/SHADERS".to_string()];
@@ -208,7 +210,20 @@ fn main() -> Result<()> {
     }
     let bytes = xenos::pack::encode(&pack);
     std::fs::write(&out, &bytes).with_context(|| format!("writing {}", out.display()))?;
-    println!("wrote {} ({} KiB) in {:.1} s", out.display(), bytes.len() / 1024, t.elapsed().as_secs_f64());
+    std::fs::create_dir_all(&user).with_context(|| format!("creating {}", user.display()))?;
+    let dest = user.join("shaders.pack");
+    move_file(&out, &dest)?;
+    println!("wrote {} ({} KiB) in {:.1} s", dest.display(), bytes.len() / 1024, t.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Moves `from` to `to` (a copy and a removal across file systems).
+fn move_file(from: &Path, to: &Path) -> Result<()> {
+    if std::fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(from, to).with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
+    std::fs::remove_file(from).with_context(|| format!("removing {}", from.display()))?;
     Ok(())
 }
 

@@ -68,7 +68,8 @@ new shader once, not combinations, so libraries alone only trim it and the pack 
   `target/release/itc-shaderpack game`): decodes the 9,221 UCL streams of `BUILD*.DAT` (NRV2B,
   `ucl.rs`, unit-tested) on every core and finds the D3DX containers in them and in
   `DATA/SHADERS`: 39,480 containers, 53 unique vertex and 170 unique pixel shaders, in 2.6 s.
-  Writes `generated/shaders.pack` (`xenos::pack`, 201 KiB): microcode plus options, not SPIR-V, so
+  Writes `generated/shaders.pack` and moves it to the user dir's `shaders.pack`, where the game
+  loads it (`target/release/itc-shaderpack game [user dir]`; `xenos::pack`, 201 KiB): microcode plus options, not SPIR-V, so
   translator changes don't make it stale. A pixel shader's interpolator count is SQ_PROGRAM_CNTL's
   VS export count, i.e. its paired vertex shader's exports (at least 1): checked on 72 recorded
   pairs, all matching. In the archives a material's vertex shader comes right before its pixel
@@ -218,7 +219,7 @@ a full compile, and the expensive parts (the shaders) can be built ahead of time
 - `itc-shaderpack` (new binary in `crates/tools`): reads `game/DATA/SHADERS` and the two
   `BUILD*.DAT` archives (the UCL decoder from the 2026-12-12 investigation, made a module),
   extracts every compiled shader, translates it with the `xenos` crate and writes
-  `generated/shaders.pack` (game-derived, never committed, like the rest of `generated/`).
+  `generated/shaders.pack`, then moved to `user/shaders.pack` (game-derived, never committed).
 - Run after `itc-recomp` and the cargo build. The runtime works without a pack, as today.
 - Contents: a header (magic, `xenos` translator version), then per shader the stage, the
   microcode hash the runtime computes (FNV-1a of the host-order words), the options and the
