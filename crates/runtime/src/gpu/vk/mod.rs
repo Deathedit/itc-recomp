@@ -1812,7 +1812,8 @@ impl Renderer {
     fn record_memory_write(&mut self, physical: u32, bytes: &[u8]) -> Result<()> {
         self.begin()?;
         let offset = physical & 0x1FFF_FFFC;
-        watch::mark_written(offset, offset + bytes.len() as u32);
+        // Marked written for the page watch at `flush_fences`, once per run
+        // of words (three locked operations a mark, ~600 fences a frame).
         // Per dword: a newer value for the same word replaces the older one
         // (writes in one barrier-free group have no order among themselves).
         for (i, w) in bytes.chunks(4).enumerate() {
@@ -1848,6 +1849,7 @@ impl Renderer {
                 i += 1;
             }
             unsafe { self.gpu.device.cmd_update_buffer(self.cmd, self.physical, start as u64, &run) };
+            watch::mark_written(start, start + run.len() as u32);
         }
         let mb = [vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)

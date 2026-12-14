@@ -674,9 +674,10 @@ impl Cp {
             op::IM_LOAD => {
                 let (addr_type, start_size) = (r.read(), r.read());
                 r.skip(count - 2);
-                let src = physical_to_guest(physical(addr_type & !3));
+                let p = physical(addr_type & !3);
+                let src = physical_to_guest(p);
                 let size = start_size & 0xFFFF;
-                self.shaders.load_from_memory(addr_type & 3, src, size);
+                self.shaders.load_from_memory(addr_type & 3, src, p, size);
             }
             op::IM_LOAD_IMMEDIATE => {
                 let (ty, start_size) = (r.read(), r.read());

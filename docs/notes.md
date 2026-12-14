@@ -1302,3 +1302,22 @@ uses a frame. `texture` now memoises the result by the six fetch words and the d
   through the first attract race; runtime tests (`gpu::tests::wait_reg_mem_waits_for_memory`
   failed once in a full parallel run and passed in 4 more full runs and 6 alone: a flaky test).
 
+**Shader loads and fence marks** (same day). `load_from_memory` (IM_LOAD) was ~6% of the CP. Its
+byte compare (memcmp 1.6%) wasn't the main cost: ~90% of its samples were the `Arc` reference
+count of the bound shader (a locked add for the new one, a locked sub for the old), waiting for
+the CP's earlier writes to write-combined memory.
+- **Bound by plain reference:** every unique microcode is kept for the run anyway, so it's leaked
+  and `ShaderState::vs`/`ps` are `&'static Microcode`: binding is a pointer store.
+- **No byte compare while unwritten:** an IM_LOAD source's pages are closed once its bytes are
+  read (`watch`, as for textures); a load with nothing written there since skips the compare.
+  After three writes that left the bytes as they were, the source is compared every time instead
+  (no protect calls). Write faults over a 120 s attract run: 45,942 → 48,187.
+- **Fence marks at the flush:** `record_memory_write` (~600 fences a race frame, deferred to
+  `flush_fences`) marked each for the page watch at once (three locked operations each); the mark
+  now happens at the flush, once per run of words, when the write is actually recorded.
+- **Results:** CP per 1,000 race draws 0.873-0.928 (five runs of the previous commit, mean 0.89)
+  → 0.872 and 0.829 ms; ~4-5%, near the run-to-run noise (CP ms per race frame varies 0.2-0.3 ms
+  between runs with the attract camera, so per-draw time is the steadier measure). The removed
+  waits partly move to the next locked instruction.
+- **Checks:** story menu frames 2380-3180 byte-identical to the previous commit; runtime tests.
+
