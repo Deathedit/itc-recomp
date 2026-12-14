@@ -1260,3 +1260,27 @@ with the same draw counts as frames at 3 ms.
   start (frame 3200), with or without `ITC_GENERIC_FETCH=0`, as different camera positions; the
   lit walls look right by eye.
 
+## CP leftovers: texture sets (2026-12-14)
+Attract at 2x 21:9, 240 limit (the slow frames left after the lit-material fix were CP-bound).
+- **Profile** (`perf record --user-callchains -e cycles:u --call-graph dwarf`: user-space call
+  graphs work at paranoid 2, `-g` alone doesn't): of the CP thread, our code 55%, the NVIDIA driver
+  29%, libc 13.5% (malloc/free ~6%, memmove ~4%). The biggest attributed driver caller was `set1`,
+  the draw's texture descriptor set, plus its malloc/free.
+- **Why:** set 1 has 96 bindings (32 slots each for 2D, 3D and cube) and every new set wrote all of
+  them, dummies included. Sets are cached by their textures, but the cache belongs to the batch's
+  descriptor pools and is cleared at every submit (~16 a frame from the GPU feed), so ~640-700 sets
+  a frame were written: ~65,000 descriptor writes.
+- **Fix:** with `descriptorBindingPartiallyBound` (Vulkan 1.2 feature, set 1's bindings flagged
+  PARTIALLY_BOUND) only the draw's textures are written, from stack arrays. A texture that can't be
+  loaded now gets the dummy explicitly (the shader samples it). `ITC_PARTIAL_SET1=0` writes all 96.
+- **Results** (race frames, two runs against a main run between them): CP busy per frame 2.61 /
+  3.35 / 2.96 ms (races 1-3) → 2.13 / 2.13 / 2.10 and 2.07 / 2.25 / 1.96; p99 4.2-5.0 → 2.9-3.5 ms.
+  Frames at 240: 99 / 96 / 98% → 100% in all six races; slow frames 110 → 8 and 7 (texture
+  uploads and game-side, no CP-bound ones). Driver samples on the CP -31%, libc -36%.
+- **Checks:** `ITC_VK_VALIDATION=1` clean through the first attract race (the layer loaded, checked
+  with `VK_LOADER_DEBUG=layer`); story menu frames 2380-3220 byte-identical to main; runtime tests.
+- **Left on the CP** (~2.1 ms a race frame): the driver ~23%, `draw_with` 10%, texture lookups per
+  draw ~10% (`texture`, `texture_view`, the TexKey map), PM4 decoding ~13% (`execute_buffer`,
+  `execute_type3`, `set_registers`), memmove 5%, shader loads from memory ~6% (byte compare per
+  IM_LOAD).
+

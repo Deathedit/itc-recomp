@@ -30,6 +30,10 @@ pub struct Gpu {
     /// linked from cached parts (`vk::library`). `ITC_PIPELINE_LIBRARIES=0`
     /// off.
     pub pipeline_libraries: bool,
+    /// descriptorBindingPartiallyBound: the texture set's unused bindings
+    /// are left unwritten (only what a draw samples is written).
+    /// `ITC_PARTIAL_SET1=0` off.
+    pub partially_bound: bool,
 }
 
 pub const PHYSICAL_SIZE: u64 = 512 << 20;
@@ -104,7 +108,13 @@ impl Gpu {
             if supported.geometry_shader != vk::TRUE {
                 tracing::warn!("[vk] no geometry shaders: rectangle lists will draw wrong");
             }
-            let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+            let partially_bound = std::env::var("ITC_PARTIAL_SET1").map_or(true, |v| v != "0") && {
+                let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f12);
+                instance.get_physical_device_features2(physical, &mut f2);
+                f12.descriptor_binding_partially_bound == vk::TRUE
+            };
+            let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true).descriptor_binding_partially_bound(partially_bound);
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
             let mut fgpl = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default().graphics_pipeline_library(true);
             let priorities = [1.0f32];
@@ -154,6 +164,7 @@ impl Gpu {
                 memory_fd,
                 uuids,
                 pipeline_libraries,
+                partially_bound,
             })
         }
     }

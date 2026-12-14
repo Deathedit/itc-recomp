@@ -1222,7 +1222,13 @@ impl Renderer {
                         .stage_flags(stages)
                 })
                 .collect();
-            let set1_layout = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&b1), None)?;
+            let flags1 = vec![vk::DescriptorBindingFlags::PARTIALLY_BOUND; b1.len()];
+            let mut flags1_info = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags1);
+            let mut info1 = vk::DescriptorSetLayoutCreateInfo::default().bindings(&b1);
+            if gpu.partially_bound {
+                info1 = info1.push_next(&mut flags1_info);
+            }
+            let set1_layout = d.create_descriptor_set_layout(&info1, None)?;
             let layouts = [set0_layout, set1_layout];
             // Generic vertex parts' fetch layouts (`xenos::generic`).
             let push_range = gpu.limits.max_push_constants_size >= xenos::generic::PUSH_BYTES;
@@ -2824,29 +2830,31 @@ impl Renderer {
             self.last_set1 = Some((bindings.to_vec(), set));
             return Ok(set);
         }
-        let mut list: Vec<(vk::ImageView, vk::Sampler)> = (0..TEX_BINDINGS)
-            .map(|i| (self.dummy[(i / 32) as usize].2, self.dummy_sampler))
-            .collect();
-        for &(b, v, s) in bindings {
-            list[b as usize] = (v, s);
-        }
         let set = self.alloc_set(self.set1_layout)?;
-        let infos: Vec<[vk::DescriptorImageInfo; 1]> = list
-            .iter()
-            .map(|&(v, s)| [vk::DescriptorImageInfo { sampler: s, image_view: v, image_layout: vk::ImageLayout::GENERAL }])
-            .collect();
-        let writes: Vec<_> = infos
-            .iter()
-            .enumerate()
-            .map(|(i, info)| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(i as u32)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(info)
-            })
-            .collect();
-        unsafe { self.gpu.device.update_descriptor_sets(&writes, &[]) };
+        let info = |v, s| [vk::DescriptorImageInfo { sampler: s, image_view: v, image_layout: vk::ImageLayout::GENERAL }];
+        fn write(set: vk::DescriptorSet, b: u32, info: &[vk::DescriptorImageInfo; 1]) -> vk::WriteDescriptorSet<'_> {
+            vk::WriteDescriptorSet::default().dst_set(set).dst_binding(b).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(info)
+        }
+        if self.gpu.partially_bound && bindings.len() <= 32 {
+            // Only the draw's textures: what the shaders sample.
+            let mut infos = [[vk::DescriptorImageInfo::default()]; 32];
+            for (i, &(_, v, s)) in bindings.iter().enumerate() {
+                infos[i] = info(v, s);
+            }
+            let mut writes = [vk::WriteDescriptorSet::default(); 32];
+            for (i, &(b, _, _)) in bindings.iter().enumerate() {
+                writes[i] = write(set, b, &infos[i]);
+            }
+            unsafe { self.gpu.device.update_descriptor_sets(&writes[..bindings.len()], &[]) };
+        } else {
+            let mut list: Vec<(vk::ImageView, vk::Sampler)> = (0..TEX_BINDINGS).map(|i| (self.dummy[(i / 32) as usize].2, self.dummy_sampler)).collect();
+            for &(b, v, s) in bindings {
+                list[b as usize] = (v, s);
+            }
+            let infos: Vec<[vk::DescriptorImageInfo; 1]> = list.iter().map(|&(v, s)| info(v, s)).collect();
+            let writes: Vec<_> = infos.iter().enumerate().map(|(i, info)| write(set, i as u32, info)).collect();
+            unsafe { self.gpu.device.update_descriptor_sets(&writes, &[]) };
+        }
         self.set1_cache.insert(bindings.to_vec(), set);
         self.last_set1 = Some((bindings.to_vec(), set));
         self.frame_stats.set1_writes += 1;
@@ -3114,9 +3122,10 @@ impl Renderer {
                         if let Some(t0) = t0 {
                             self.frame_stats.us_texture += t0.elapsed().as_micros() as u64;
                         }
-                        if let Some((v, s)) = r {
-                            tex_bindings.push((binding, v, s));
-                        }
+                        // A texture that can't be loaded samples the dummy
+                        // (written: unused bindings may be left unwritten).
+                        let (v, s) = r.unwrap_or((self.dummy[(binding / 32) as usize].2, self.dummy_sampler));
+                        tex_bindings.push((binding, v, s));
                     }
                 }
             }
