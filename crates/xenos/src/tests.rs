@@ -725,6 +725,47 @@ fn structured_control_flow() {
 }
 
 #[test]
+fn structured_if_else() {
+    // 0 exec; 1 cjmp 7 if !p0; 2 cjmp 5 if !b3; 3 exec; 4 jmp 6 (else);
+    // 5 exec; 6 exec; 7 exece. The lit materials' shape: a then-block
+    // that ends in an unconditional jump past the else block.
+    let s = first_slot(8);
+    let alu = {
+        let mut a = A::new(vop::ADD, sop::RETAIN_PREV);
+        a.vmask = 0xF;
+        a.words()
+    };
+    let prog = |else_to: u32| {
+        program(
+            &[
+                cf_exec(EXEC, s, 1, 0),
+                cf_jmp(7, true, false, 0),
+                cf_jmp(5, false, false, 3),
+                cf_exec(EXEC, s, 1, 0),
+                cf_jmp(else_to, true, true, 0) | 1 << 13, // unconditional
+                cf_exec(EXEC, s, 1, 0),
+                cf_exec(EXEC, s, 1, 0),
+                cf_exec(EXEC_END, s, 1, 0),
+            ],
+            &[alu],
+        )
+    };
+    let t = compiles(&prog(6), Stage::Pixel);
+    let w = &t.wgsl;
+    assert!(!w.contains("switch pc"), "{w}");
+    assert_eq!(w.matches("} else {").count(), 1, "{w}");
+    let (outer, inner, els) = (
+        w.find("if (!(!p0)) {").unwrap(),
+        w.find("if (!(!(((bl.bools[0][0] >> 3u) & 1u) != 0u))) {").unwrap(),
+        w.find("} else {").unwrap(),
+    );
+    assert!(outer < inner && inner < els, "{w}");
+    // An else jump past the enclosing if doesn't nest: the dispatch loop.
+    let t = compiles(&prog(8), Stage::Pixel);
+    assert!(t.wgsl.contains("switch pc"), "{}", t.wgsl);
+}
+
+#[test]
 fn loops_and_backward_jumps() {
     // 0 exec; 1 loop i2 skip=4; 2 exec (r[aL]); 3 endloop body=2; 4 cjmp 6 if p0; 5 exec; 6 exece
     let s = first_slot(7);

@@ -297,13 +297,11 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
 | GPU idle between batches (2x) | ~1.0 ms a frame | ~0.5 |
 
 ## Left
-- **Performance ideas** (2026-12-13): at the 240 limit, frame by frame inside the attract races,
-  2x 21:9 holds 240 in 93-98% of frames (GPU ~3.1 ms busy of a 4.17 ms frame). The misses are
-  GPU-bound stretches of ~100 frames where two lit road/wall pixel shaders (16 shadow-map taps
-  inside a light's area) go from ~0.4 to ~7.5 ms a frame (notes.md "Frames that miss 240");
-  ideas there: structured control flow instead of the `pc` dispatch loop for forward jumps, no
-  `discard` in shaders that neither kill nor alpha test (early depth test). An
-  optional lower resolution for offscreen passes at 3x/4x (the two 1024x1024 shadow
+- **Performance ideas** (2026-12-14): at the 240 limit, frame by frame inside the attract races,
+  2x 21:9 holds 240 in 96-99% of frames; the misses left are CP-bound (CP busy over 4 ms,
+  ~1 ms over each; notes.md "Frames that miss 240"). Untried GPU idea: no `discard` in shaders
+  that neither kill nor alpha test (early depth test); the 9 dumped pixel shaders with loops
+  still use the `pc` dispatch loop (none costly in the races). An optional lower resolution for offscreen passes at 3x/4x (the two 1024x1024 shadow
   maps and the environment map are 4096x4096 at 4x): a quality trade-off, as a setting. CP
   leftovers (notes.md "Renderer performance, round 3" and `d3d-mirror.md` results): the driver
   (~28% of the CP), texture lookups per draw, set 1, byte compares of IM_LOAD shaders, malloc/free

@@ -1242,4 +1242,21 @@ with the same draw counts as frames at 3 ms.
   stretch didn't line up (means over the run 2.36 vs 2.29 ms).
 - At 1x the same stretch is ~4x fewer pixels, so this is the cost of 2x 21:9 (4.8 Mpixels) at 240
   for this material; the game's design budget was 720p at 30/60.
+- **Fix: if/else in the structured path.** The material's only unstructured jumps were if/else:
+  a then-block ending in an unconditional jump past the else block. `is_simple` now accepts an
+  unconditional forward jump that ends the innermost open if (closing alone right after it) and
+  lands inside the enclosing if, and `emit_simple` writes `} else {`. Of the 81 shaders dumped from
+  story and attract, 12 used the dispatch loop; the 3 lit-material ones (82d3801f, ffe4ad2c,
+  d257286d) are now structured, the other 9 have loops. No other translation changed.
+- **Results** (attract, 2x 21:9, 240, MSAA off, 120 s, before/after alternating, two runs each):
+  race 1 93%/93% → 99%/99% of frames at 240, p99 11.7/11.0 → 4.6/4.6 ms; GPU-bound slow frames
+  in race 1 101/96 (516/437 ms over) → 0/0. Races 2 and 3 unchanged (96-99%). With
+  `ITC_GPU_DRAWS`, heavy lit stretches (4.5-8.7 ms a frame in the lit material) were in 5 of 6
+  before runs and in none of 5 after runs (at most 1.1 ms); in ordinary frames the material costs
+  the same (0.3-0.6 ms). The slow frames left are CP-bound (CP busy over 4 ms, ~1 ms over each).
+- Checks: xenos tests (new `structured_if_else`) and the corpus test; `ITC_VK_VALIDATION=1`
+  clean through the first attract race; story menu frames 2380-3180 byte-identical. Race frames
+  can't be compared byte for byte at the moment: two runs of the same build diverge from the race
+  start (frame 3200), with or without `ITC_GENERIC_FETCH=0`, as different camera positions; the
+  lit walls look right by eye.
 

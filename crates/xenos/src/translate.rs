@@ -1151,21 +1151,51 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Structured: no loops, calls, backward or unconditional jumps, and
-    /// conditional forward jumps that nest.
+    /// An unconditional forward jump at `i` that ends the then-block of the
+    /// innermost open if (which closes at `i + 1`, alone) and skips an else
+    /// block that fits in the enclosing if: its target, the else's end.
+    fn else_jump(&self, i: u32, open: &[u32]) -> Option<u32> {
+        let n = self.cfs.len() as u32;
+        let cf = &self.cfs[i as usize];
+        if cf.op() != CfOp::CondJmp || !cf.jmp_unconditional() {
+            return None;
+        }
+        let u = cf.address13();
+        let (&top, rest) = open.split_last()?;
+        let outer = rest.last().copied().unwrap_or(n);
+        (top == i + 1 && outer != i + 1 && u > i + 1 && u <= outer).then_some(u)
+    }
+
+    /// Structured: no loops, calls or backward jumps; conditional forward
+    /// jumps that nest, and unconditional ones only as an if's else.
     fn is_simple(&self) -> bool {
         let n = self.cfs.len() as u32;
         let mut stack: Vec<u32> = Vec::new();
+        // The else target of the innermost if, once its then-block has
+        // ended in an unconditional jump.
+        let mut elses: BTreeMap<usize, u32> = BTreeMap::new();
         for (i, cf) in self.cfs.iter().enumerate() {
             let i = i as u32;
             while stack.last() == Some(&i) {
                 stack.pop();
+                if let Some(u) = elses.remove(&stack.len()) {
+                    stack.push(u);
+                }
             }
             match cf.op() {
                 CfOp::LoopStart | CfOp::LoopEnd | CfOp::CondCall | CfOp::Return => return false,
                 CfOp::CondJmp => {
                     let t = cf.address13();
-                    if cf.jmp_unconditional() || t <= i || t > n {
+                    if cf.jmp_unconditional() {
+                        match self.else_jump(i, &stack) {
+                            Some(u) => {
+                                elses.insert(stack.len() - 1, u);
+                                continue;
+                            }
+                            None => return false,
+                        }
+                    }
+                    if t <= i || t > n {
                         return false;
                     }
                     if let Some(&outer) = stack.last()
@@ -1197,6 +1227,8 @@ impl<'a> Gen<'a> {
         self.ind += 1;
         // Open ifs: (target, emitted).
         let mut stack: Vec<(u32, bool)> = Vec::new();
+        // Else targets by stack depth (see `is_simple`).
+        let mut elses: BTreeMap<usize, u32> = BTreeMap::new();
         // Dead code after a `break` until the if it is in closes.
         let mut dead_at: Option<usize> = None;
         let mut ended = false;
@@ -1209,18 +1241,32 @@ impl<'a> Gen<'a> {
                     break;
                 }
                 stack.pop();
+                let els = elses.remove(&stack.len());
                 if emitted {
                     self.ind -= 1;
-                    self.line("}");
+                    self.line(if els.is_some() { "} else {" } else { "}" });
+                    if els.is_some() {
+                        self.ind += 1;
+                    }
                 }
                 if let Some(d) = dead_at
                     && emitted_depth(&stack) < d
                 {
                     dead_at = None;
                 }
+                if let Some(u) = els {
+                    stack.push((u, emitted));
+                }
             }
             let dead = dead_at.is_some();
             let op = cf.op();
+            if op == CfOp::CondJmp && cf.jmp_unconditional() {
+                // An else (checked by `is_simple`).
+                let open: Vec<u32> = stack.iter().map(|e| e.0).collect();
+                let u = self.else_jump(i, &open).expect("else jump");
+                elses.insert(stack.len() - 1, u);
+                continue;
+            }
             if op == CfOp::CondJmp {
                 if dead {
                     stack.push((cf.address13(), false));
