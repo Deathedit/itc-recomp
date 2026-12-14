@@ -21,7 +21,8 @@ pub(crate) fn compile(wgsl: &str, stage: Stage) -> Result<Vec<u32>> {
         .map_err(|e| anyhow!("WGSL parse: {}", e.emit_to_string(wgsl)))?;
     let info = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
+            | naga::valid::Capabilities::IMMEDIATES,
     )
     .validate(&module)
     .map_err(|e| anyhow!("naga validation: {}", e.emit_to_string(wgsl)))?;

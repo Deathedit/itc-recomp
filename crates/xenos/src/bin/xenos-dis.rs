@@ -1,10 +1,11 @@
-//! `xenos-dis <file.xpu|file.xvu|raw.bin> [--vs|--ps] [--wgsl] [--spv out.spv] [--interp N] [--param-gen R]`
+//! `xenos-dis <file.xpu|file.xvu|raw.bin> [--vs|--ps] [--wgsl] [--spv out.spv] [--interp N] [--param-gen R] [--generic]`
 //!
 //! Disassembles Xenos microcode from a D3DX shader container or a raw dump
 //! (little-endian host dwords, as `ITC_DUMP_SHADERS` writes; the stage
 //! comes from `--vs`/`--ps`, or from a `vs`/`ps` in the file name), then
 //! translates it and reports the result. `--wgsl` prints the generated
-//! WGSL; `--spv` writes the SPIR-V.
+//! WGSL; `--spv` writes the SPIR-V; `--generic` translates a vertex shader
+//! with its fetch layout read from push constants (`xenos::generic`).
 
 use anyhow::{Context, Result, bail};
 use xenos::{Options, Stage, container};
@@ -17,12 +18,14 @@ fn main() -> Result<()> {
     let mut spv_out = None;
     let mut interp = None;
     let mut param_gen = None;
+    let mut generic = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--vs" => stage = Some(Stage::Vertex),
             "--ps" => stage = Some(Stage::Pixel),
             "--wgsl" => wgsl = true,
+            "--generic" => generic = true,
             "--spv" => spv_out = Some(it.next().context("--spv needs a path")?.clone()),
             "--interp" => {
                 interp = Some(it.next().context("--interp needs a count")?.parse::<u8>()?)
@@ -36,7 +39,7 @@ fn main() -> Result<()> {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: xenos-dis <file.xpu|file.xvu|raw.bin> [--vs|--ps] [--wgsl] [--spv out.spv] [--interp N] [--param-gen R]"
+                    "usage: xenos-dis <file.xpu|file.xvu|raw.bin> [--vs|--ps] [--wgsl] [--spv out.spv] [--interp N] [--param-gen R] [--generic]"
                 );
                 return Ok(());
             }
@@ -80,11 +83,25 @@ fn main() -> Result<()> {
         ps_param_gen: param_gen,
         ..Default::default()
     };
-    let generated = xenos::translate_wgsl(&ucode, stage, &opts)?;
+    let translated = if generic {
+        if pixel {
+            bail!("--generic is for vertex shaders");
+        }
+        match xenos::generic::fetch_layout(&ucode) {
+            Some(l) => println!("; fetch layout {:016x}, {} fetches", l.key, l.fetches.len()),
+            None => println!("; no generic fetch layout"),
+        }
+        xenos::translate_generic_fetch(&ucode, &opts)
+    } else {
+        xenos::translate(&ucode, stage, &opts)
+    };
     if wgsl {
-        println!("\n{}", generated.wgsl);
+        match &translated {
+            Ok(t) => println!("\n{}", t.wgsl),
+            Err(_) => println!("\n{}", xenos::translate_wgsl(&ucode, stage, &opts)?.wgsl),
+        }
     }
-    match xenos::translate(&ucode, stage, &opts) {
+    match translated {
         Ok(t) => {
             println!("; translated: {} SPIR-V words; {:?}", t.spirv.len(), t.info);
             if let Some(out) = spv_out {

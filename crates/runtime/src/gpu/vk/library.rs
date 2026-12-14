@@ -12,6 +12,11 @@
 //! is linked again with link-time optimisation on a thread of its own
 //! (`Optimizer`) and swapped in when ready (`ITC_PIPELINE_OPTIMIZE=0` off);
 //! the startup prebuild links optimised straight away.
+//! The pack also builds a generic pre-rasterization part for each of its
+//! vertex shaders (`xenos::generic`: fetch layout from push constants). A
+//! patched vertex shader without a part of its own is drawn with its
+//! generic one at first (`link_generic`), and its own part is compiled by
+//! the optimised link that replaces that pipeline.
 //! Without the extension (or `ITC_PIPELINE_LIBRARIES=0`) pipelines are
 //! created whole (`create_graphics_pipeline`), from the same state helpers.
 
@@ -96,6 +101,9 @@ pub(super) struct Libraries {
     cache: vk::PipelineCache,
     vertex_input: Mutex<HashMap<Topology, vk::Pipeline>>,
     pre_raster: Mutex<HashMap<(ShaderId, bool), vk::Pipeline>>,
+    /// Generic pre-rasterization parts by fetch layout key, options and
+    /// rect list.
+    generic: Mutex<HashMap<(u64, xenos::Options, bool), vk::Pipeline>>,
     fragment: Mutex<HashMap<(ShaderId, u32), vk::Pipeline>>,
     output: Mutex<HashMap<OutputKey, vk::Pipeline>>,
 }
@@ -146,6 +154,7 @@ impl Libraries {
             cache,
             vertex_input: Mutex::default(),
             pre_raster: Mutex::default(),
+            generic: Mutex::default(),
             fragment: Mutex::default(),
             output: Mutex::default(),
         }
@@ -162,7 +171,27 @@ impl Libraries {
     }
 
     fn pre_raster(&self, id: ShaderId, rect: bool, vs: vk::ShaderModule) -> Result<vk::Pipeline> {
-        get_or_make(&self.pre_raster, &self.device, (id, rect), || {
+        get_or_make(&self.pre_raster, &self.device, (id, rect), || self.make_pre_raster(rect, vs))
+    }
+
+    /// Whether the vertex shader `id` has its pre-rasterization part.
+    pub(super) fn has_pre_raster(&self, id: ShaderId, rect: bool) -> bool {
+        self.pre_raster.lock().unwrap().contains_key(&(id, rect))
+    }
+
+    /// Builds the generic pre-rasterization part for fetch layout `key`,
+    /// `opts` and `rect` lists from its generic translation `vs`.
+    pub(super) fn add_generic(&self, key: u64, opts: xenos::Options, rect: bool, vs: vk::ShaderModule) -> Result<()> {
+        get_or_make(&self.generic, &self.device, (key, opts, rect), || self.make_pre_raster(rect, vs)).map(|_| ())
+    }
+
+    /// The generic pre-rasterization part for fetch layout `key`, if built.
+    pub(super) fn generic(&self, key: u64, opts: xenos::Options, rect: bool) -> Option<vk::Pipeline> {
+        self.generic.lock().unwrap().get(&(key, opts, rect)).copied()
+    }
+
+    fn make_pre_raster(&self, rect: bool, vs: vk::ShaderModule) -> Result<vk::Pipeline> {
+        {
             let mut stages = vec![vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main")];
             if rect {
                 stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::GEOMETRY).module(self.gs).name(c"main"));
@@ -179,7 +208,7 @@ impl Libraries {
                 .layout(self.layout)
                 .push_next(&mut rendering);
             unsafe { create_part(&self.device, self.cache, vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS, info) }
-        })
+        }
     }
 
     pub(super) fn fragment(&self, id: ShaderId, samples: u32, ps: vk::ShaderModule) -> Result<vk::Pipeline> {
@@ -220,12 +249,18 @@ impl Libraries {
     /// The pipeline for `key`: its four parts (made if new) linked, fast or
     /// `optimised`.
     pub(super) fn link(&self, key: &PipelineKey, vs: vk::ShaderModule, ps: vk::ShaderModule, optimised: bool) -> Result<vk::Pipeline> {
-        let parts = [
-            self.vertex_input(key.topology)?,
-            self.pre_raster(key.vs, key.topology == Topology::RectList, vs)?,
-            self.fragment(key.ps, key.samples, ps)?,
-            self.output(key)?,
-        ];
+        let pre = self.pre_raster(key.vs, key.topology == Topology::RectList, vs)?;
+        self.link_parts(key, pre, ps, optimised)
+    }
+
+    /// The pipeline for `key` with the generic pre-rasterization part
+    /// `generic` in place of its vertex shader's, fast-linked.
+    pub(super) fn link_generic(&self, key: &PipelineKey, generic: vk::Pipeline, ps: vk::ShaderModule) -> Result<vk::Pipeline> {
+        self.link_parts(key, generic, ps, false)
+    }
+
+    fn link_parts(&self, key: &PipelineKey, pre: vk::Pipeline, ps: vk::ShaderModule, optimised: bool) -> Result<vk::Pipeline> {
+        let parts = [self.vertex_input(key.topology)?, pre, self.fragment(key.ps, key.samples, ps)?, self.output(key)?];
         let mut libs = vk::PipelineLibraryCreateInfoKHR::default().libraries(&parts);
         let flags = if optimised { vk::PipelineCreateFlags::LINK_TIME_OPTIMIZATION_EXT } else { vk::PipelineCreateFlags::empty() };
         let info = vk::GraphicsPipelineCreateInfo::default().flags(flags).layout(self.layout).push_next(&mut libs);
@@ -235,16 +270,25 @@ impl Libraries {
         Ok(p)
     }
 
-    /// Parts made so far (vertex input, pre-rasterization, fragment shader,
-    /// fragment output).
-    pub(super) fn counts(&self) -> [usize; 4] {
-        [self.vertex_input.lock().unwrap().len(), self.pre_raster.lock().unwrap().len(), self.fragment.lock().unwrap().len(), self.output.lock().unwrap().len()]
+    /// Parts made so far (vertex input, pre-rasterization, generic
+    /// pre-rasterization, fragment shader, fragment output).
+    pub(super) fn counts(&self) -> [usize; 5] {
+        [
+            self.vertex_input.lock().unwrap().len(),
+            self.pre_raster.lock().unwrap().len(),
+            self.generic.lock().unwrap().len(),
+            self.fragment.lock().unwrap().len(),
+            self.output.lock().unwrap().len(),
+        ]
     }
 
     /// Destroys every part (the device is idle; linked pipelines don't need
     /// them).
     pub(super) fn destroy(&self) {
         for p in self.vertex_input.lock().unwrap().drain().map(|(_, p)| p).chain(self.pre_raster.lock().unwrap().drain().map(|(_, p)| p)) {
+            unsafe { self.device.destroy_pipeline(p, None) };
+        }
+        for (_, p) in self.generic.lock().unwrap().drain() {
             unsafe { self.device.destroy_pipeline(p, None) };
         }
         for p in self.fragment.lock().unwrap().drain().map(|(_, p)| p).chain(self.output.lock().unwrap().drain().map(|(_, p)| p)) {
@@ -256,6 +300,17 @@ impl Libraries {
 /// Whether fast-linked pipelines get an optimised link in the background.
 pub(super) fn optimise() -> bool {
     std::env::var("ITC_PIPELINE_OPTIMIZE").map_or(true, |v| v != "0")
+}
+
+/// Generic vertex parts (`ITC_GENERIC_FETCH`): None off (`0`), else
+/// whether pipelines drawn with them are kept rather than replaced by
+/// their own (`keep`, for comparing the two).
+pub(super) fn generic_fetch() -> Option<bool> {
+    match std::env::var("ITC_GENERIC_FETCH").as_deref() {
+        Ok("0") => None,
+        Ok("keep") => Some(true),
+        _ => Some(false),
+    }
 }
 
 /// Optimised links on a thread of their own: `request` a pipeline, `take`

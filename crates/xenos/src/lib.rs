@@ -11,6 +11,7 @@
 use anyhow::Result;
 
 pub mod container;
+pub mod generic;
 pub mod pack;
 
 /// A hash of this crate's sources and the lockfile: translations made by
@@ -124,7 +125,24 @@ pub struct Wgsl {
 }
 
 pub fn translate_wgsl(ucode: &[u32], stage: Stage, opts: &Options) -> Result<Wgsl> {
-    let (out, opcodes) = translate::generate(ucode, stage, opts)?;
+    wgsl(ucode, stage, opts, false)
+}
+
+/// A vertex shader translated with its vertex fetches' patched fields read
+/// from push constants (`generic`): it draws any patched copy of `ucode`
+/// given the copy's `generic::FetchLayout::push_constants`.
+pub fn translate_generic_fetch(ucode: &[u32], opts: &Options) -> Result<Translated> {
+    let wgsl = wgsl(ucode, Stage::Vertex, opts, true)?;
+    let spirv = spv::compile(&wgsl.wgsl, Stage::Vertex)?;
+    Ok(Translated {
+        spirv,
+        info: wgsl.info,
+        wgsl: wgsl.wgsl,
+    })
+}
+
+fn wgsl(ucode: &[u32], stage: Stage, opts: &Options, generic: bool) -> Result<Wgsl> {
+    let (out, opcodes) = translate::generate(ucode, stage, opts, generic)?;
     Ok(Wgsl {
         wgsl: out.wgsl,
         info: out.info,

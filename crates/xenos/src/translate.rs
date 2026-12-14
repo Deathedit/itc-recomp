@@ -47,6 +47,11 @@ struct Gen<'a> {
     exported_interps: u32,
     loop_depth_max: usize,
     uses_calls: bool,
+    /// Generic vertex fetches (`crate::generic`): each vertex fetch's slot
+    /// in the push constants, by address.
+    generic: Option<BTreeMap<u32, usize>>,
+    /// Address of the instruction being emitted.
+    cur_addr: u32,
     /// Opcodes seen (for notes / stats): "v:add", "s:muls", "f:tfetch", "cf:exec".
     pub opcodes: BTreeSet<String>,
 }
@@ -55,8 +60,16 @@ pub(crate) fn generate(
     ucode: &[u32],
     stage: Stage,
     opts: &Options,
+    generic: bool,
 ) -> Result<(Output, BTreeSet<String>)> {
     let pixel = stage == Stage::Pixel;
+    let generic = (generic && !pixel).then(|| {
+        crate::generic::fetch_addresses(ucode)
+            .into_iter()
+            .enumerate()
+            .map(|(i, a)| (a, i))
+            .collect()
+    });
     let cfs = ucode::decode_cf(ucode);
     let mut g = Gen {
         ucode,
@@ -75,6 +88,8 @@ pub(crate) fn generate(
         exported_interps: 0,
         loop_depth_max: 0,
         uses_calls: false,
+        generic,
+        cur_addr: 0,
         opcodes: BTreeSet::new(),
     };
     g.prescan();
@@ -711,6 +726,9 @@ impl<'a> Gen<'a> {
     }
 
     fn emit_vfetch(&mut self, f: &Fetch) {
+        if let Some(slot) = self.generic.as_ref().map(|g| g.get(&self.cur_addr).copied()) {
+            return self.emit_vfetch_generic(f, slot);
+        }
         // A mini fetch reuses the last full fetch's index, constant and stride.
         let full = if f.vf_mini() {
             match self.last_full_vfetch {
@@ -761,6 +779,31 @@ impl<'a> Gen<'a> {
         }
         self.line(&format!("let vv = vec4<f32>({});", all.join(", ")));
         self.fetch_dest(f, "vv");
+    }
+
+    /// A vertex fetch with its patched fields read from the push constants
+    /// (`crate::generic`): the index source, rounding and predicate stay
+    /// the instruction's. A mini fetch reuses the vertex, constant and
+    /// stride of the last full one run.
+    fn emit_vfetch_generic(&mut self, f: &Fetch, slot: Option<usize>) {
+        self.opcodes.insert("vf:generic".into());
+        let Some(slot) = slot else {
+            self.note("generic vertex fetch without a slot");
+            return;
+        };
+        self.touch_reg(f.dst_reg());
+        let src = self.reg_rel(f.src_reg(), f.src_relative());
+        let comp = XYZW[f.vf_src_swizzle() as usize];
+        let round = if f.vf_index_rounded() { " + 0.5" } else { "" };
+        self.line(&format!("let fw = gf.f[{slot}];"));
+        self.line("if (((fw.y >> 30u) & 1u) == 0u) {");
+        self.line(&format!("    gvi = i32(floor({src}.{comp}{round}));"));
+        self.line("    gcn = min(((fw.x >> 20u) & 31u) * 3u + ((fw.x >> 25u) & 3u), 95u);");
+        self.line("    gst = fw.z & 255u;");
+        self.line("}");
+        self.line("let vv = gfetch(gvi, gcn, gst, fw.y, fw.z);");
+        self.line("let fd = (fw.x >> 12u) & 63u;");
+        self.line(GENERIC_DST);
     }
 
     /// (words read, component expressions) for a vertex format.
@@ -1082,7 +1125,8 @@ impl<'a> Gen<'a> {
     // ------------------------------------------------------------ control flow
 
     fn emit_clause(&mut self, cf: &Cf) {
-        for (_, ins, _) in ucode::clause(self.ucode, cf) {
+        for (addr, ins, _) in ucode::clause(self.ucode, cf) {
+            self.cur_addr = addr;
             match ins {
                 Instr::Fetch(f) => self.emit_fetch(&f),
                 Instr::Alu(a) => self.emit_alu(&a),
@@ -1422,7 +1466,23 @@ impl<'a> Gen<'a> {
             let _ = writeln!(w, "@group({SAMPLER_SET}) @binding({b}) var s{n}: sampler;");
         }
         w += "\n";
-        w += &helpers(&self.body);
+        if self.generic.is_some() {
+            let generic = crate::generic::wgsl();
+            w += &generic;
+            w += &helpers(&format!("{}{generic}", self.body));
+            // Each fetch's register write, now the registers are known.
+            let set = if self.reg_array {
+                "r[fd & 127u] = gswz(r[fd & 127u], vv, fw.y);".to_string()
+            } else {
+                // Read, swizzle once, write back: one swizzle per fetch.
+                let read: String = (0..=self.max_reg).map(|i| format!(" case {i}u: {{ fr = r{i}; }}")).collect();
+                let write: String = (0..=self.max_reg).map(|i| format!(" case {i}u: {{ r{i} = fr; }}")).collect();
+                format!("var fr = vec4<f32>(0.0);\n        switch (fd) {{{read} default: {{}} }}\n        fr = gswz(fr, vv, fw.y);\n        switch (fd) {{{write} default: {{}} }}")
+            };
+            self.body = self.body.replace(GENERIC_DST, &set);
+        } else {
+            w += &helpers(&self.body);
+        }
         w += "\n";
 
         // Entry point.
@@ -1434,6 +1494,9 @@ impl<'a> Gen<'a> {
             for i in 0..=self.max_reg {
                 let _ = writeln!(l, "    var r{i}: vec4<f32>;");
             }
+        }
+        if self.generic.is_some() {
+            *l += "    var gvi: i32 = 0;\n    var gcn: u32 = 95u;\n    var gst: u32 = 0u;\n";
         }
         *l += "    var ps: f32 = 0.0;\n    var p0: bool = false;\n    var a0: i32 = 0;\n    var aL: i32 = 0;\n";
         *l +=
@@ -1610,6 +1673,10 @@ impl<'a> Gen<'a> {
         w
     }
 }
+
+/// Stands for a generic vertex fetch's register write until the registers
+/// are known (`Gen::assemble`).
+const GENERIC_DST: &str = "/*generic fetch destination*/";
 
 /// Descriptor set the WGSL declares samplers in; the SPIR-V post-pass
 /// merges each with the texture at the same binding of `binding::TEX_SET`

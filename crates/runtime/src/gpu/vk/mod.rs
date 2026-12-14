@@ -340,7 +340,12 @@ struct ShaderMemo {
     ps_mod: vk::ShaderModule,
     vs_c: Arc<super::shader::Compiled>,
     ps_c: Arc<super::shader::Compiled>,
+    /// The vertex shader's fetch layout, with generic vertex parts on.
+    vs_layout: Option<Arc<xenos::generic::FetchLayout>>,
 }
+
+/// A generic vertex part's push constants (`xenos::generic`).
+type GenericPush = Arc<[[u32; 4]; xenos::generic::MAX_FETCHES]>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct TexKey {
@@ -444,6 +449,8 @@ struct Stats {
     pipelines: u64,
     /// Fast-linked pipelines replaced by their optimised link.
     optimised: u64,
+    /// Pipelines drawn with a generic vertex part until their own was built.
+    generic: u64,
     textures_uploaded: u64,
     resolves: u64,
     submits: u64,
@@ -703,6 +710,13 @@ pub struct Renderer {
     replaced: Vec<(u64, vk::Pipeline)>,
     pack_keys: HashSet<ShaderKey>,
     pack_used: [[u32; 2]; 2],
+    /// Generic vertex parts (`library::generic_fetch`): on, and whether
+    /// pipelines drawn with them are kept (not replaced).
+    generic_fetch: Option<bool>,
+    /// Fetch layouts by vertex shader hash.
+    fetch_layouts: HashMap<u64, Option<Arc<xenos::generic::FetchLayout>>>,
+    /// Pipelines linked with a generic vertex part, and its push constants.
+    generic: HashMap<PipelineKey, GenericPush>,
     /// New data in the Vulkan pipeline cache since it was saved, and when.
     pipeline_cache_dirty: bool,
     pipeline_cache_saved: std::time::Instant,
@@ -715,7 +729,7 @@ pub struct Renderer {
     /// the same ones, so they skip the cache lookups (never freed while
     /// the renderer runs).
     shader_memo: Option<ShaderMemo>,
-    pipeline_memo: Option<(PipelineKey, vk::Pipeline)>,
+    pipeline_memo: Option<(PipelineKey, vk::Pipeline, Option<GenericPush>)>,
     rts: HashMap<RtKey, RenderTarget>,
     pass: Option<PassKey>,
     textures: HashMap<TexKey, Texture>,
@@ -1210,7 +1224,10 @@ impl Renderer {
                 .collect();
             let set1_layout = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&b1), None)?;
             let layouts = [set0_layout, set1_layout];
-            let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts), None)?;
+            // Generic vertex parts' fetch layouts (`xenos::generic`).
+            let push_range = gpu.limits.max_push_constants_size >= xenos::generic::PUSH_BYTES;
+            let push = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX).size(xenos::generic::PUSH_BYTES)];
+            let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(if push_range { &push } else { &[] }), None)?;
 
             let static_sizes = [
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 },
@@ -1411,13 +1428,15 @@ impl Renderer {
                 tracing::info!("[cache] {} translated shaders loaded; {} recorded pipelines, {} to prebuild", translations.loaded, recorded.len(), jobs.len());
             }
             let libraries = gpu.pipeline_libraries.then(|| std::sync::Arc::new(library::Libraries::new(d.clone(), layout, gs, gpu.pipeline_cache)));
+            let generic_fetch = library::generic_fetch().filter(|keep| push_range && libraries.is_some() && (*keep || library::optimise()));
             let prebuild = (!jobs.is_empty()).then(|| prebuild::Prebuild::start(d.clone(), layout, gs, gpu.pipeline_cache, libraries.clone(), jobs));
             let mut pack_keys = HashSet::default();
             let pack = libraries.as_ref().zip(pack::load()).map(|(l, shaders)| {
-                let items = pack::items(shaders, |k| translations.cached(k));
-                pack_keys.extend(items.iter().map(|i| i.key));
+                let items = pack::items(shaders, |k| translations.cached(k), generic_fetch.is_some());
+                pack_keys.extend(items.iter().filter(|i| i.generic.is_none()).map(|i| i.key));
                 let cached = items.iter().filter(|i| i.cached.is_some()).count();
-                tracing::info!("[cache] shader pack: {} shaders ({cached} already translated)", items.len());
+                let generic = items.iter().filter(|i| i.generic.is_some()).count();
+                tracing::info!("[cache] shader pack: {} pixel shaders ({cached} already translated), {generic} generic vertex shaders", items.len() - generic);
                 pack::PackBuild::start(d.clone(), l.clone(), items, if msaa { vec![1, 2, 4] } else { vec![1] })
             });
             tracing::info!(
@@ -1478,6 +1497,9 @@ impl Renderer {
                 replaced: Vec::new(),
                 pack_keys,
                 pack_used: [[0; 2]; 2],
+                generic_fetch,
+                fetch_layouts: HashMap::default(),
+                generic: HashMap::default(),
                 pipeline_cache_dirty: false,
                 pipeline_cache_saved: std::time::Instant::now(),
                 pipeline_cache_saving: None,
@@ -2121,7 +2143,7 @@ impl Renderer {
         Ok(m)
     }
 
-    fn pipeline(&mut self, key: PipelineKey, vs: vk::ShaderModule, ps: vk::ShaderModule) -> Result<vk::Pipeline> {
+    fn pipeline(&mut self, key: PipelineKey, vs: vk::ShaderModule, ps: vk::ShaderModule, layout: Option<&xenos::generic::FetchLayout>) -> Result<vk::Pipeline> {
         if let Some(p) = self.pipelines.get(&key) {
             return Ok(*p);
         }
@@ -2133,8 +2155,26 @@ impl Renderer {
         let t = std::time::Instant::now();
         let p = match &self.libraries {
             Some(l) => {
-                let p = l.link(&key, vs, ps, false)?;
-                if let Some(o) = &self.optimizer {
+                // A vertex shader without its part yet: drawn with its generic
+                // one (if the pack built it) while the optimised link that
+                // replaces this pipeline compiles it.
+                let rect = key.topology == Topology::RectList;
+                let generic = match (key.vs, layout, self.generic_fetch) {
+                    (ShaderId::Xenos(_, opts), Some(fl), Some(_)) if !l.has_pre_raster(key.vs, rect) => l.generic(fl.key, opts, rect).map(|g| (g, fl)),
+                    _ => None,
+                };
+                let p = match generic {
+                    Some((g, fl)) => {
+                        let p = l.link_generic(&key, g, ps)?;
+                        self.generic.insert(key, Arc::new(fl.push_constants()));
+                        self.stats.generic += 1;
+                        p
+                    }
+                    None => l.link(&key, vs, ps, false)?,
+                };
+                if let Some(o) = &self.optimizer
+                    && !(generic.is_some() && self.generic_fetch == Some(true))
+                {
                     o.request(key, vs, ps);
                 }
                 p
@@ -2142,7 +2182,8 @@ impl Renderer {
             None => unsafe { create_graphics_pipeline(&self.gpu.device, self.layout, self.gs, self.gpu.pipeline_cache, &key, vs, ps)? },
         };
         let parts = self.libraries.as_ref().map_or(String::new(), |l| format!(" (parts so far {:?})", l.counts()));
-        tracing::debug!("[vk] pipeline {:?}/{:?}: {:.2} ms{parts}", key.vs, key.ps, t.elapsed().as_secs_f64() * 1000.0);
+        let generic = if self.generic.contains_key(&key) { ", generic vertex part" } else { "" };
+        tracing::debug!("[vk] pipeline {:?}/{:?} ({:?}{generic}): {:.2} ms{parts}", key.vs, key.ps, key.topology, t.elapsed().as_secs_f64() * 1000.0);
         self.stats.pipelines += 1;
         self.frame_stats.pipelines += 1;
         self.pipelines.insert(key, p);
@@ -2906,7 +2947,8 @@ impl Renderer {
                 let vs_mod = self.shader_module(vs_id, false, &vs_c.spirv)?;
                 let ps_mod = self.shader_module(ps_id, true, &ps_c.spirv)?;
                 self.infos.entry(vs_id).or_insert_with(|| vs_c.info.clone());
-                ShaderMemo { key, vs_id, ps_id, vs_mod, ps_mod, vs_c, ps_c }
+                let vs_layout = if self.generic_fetch.is_some() { self.fetch_layouts.entry(vs_m.hash).or_insert_with(|| xenos::generic::fetch_layout(&vs_m.words).map(Arc::new)).clone() } else { None };
+                ShaderMemo { key, vs_id, ps_id, vs_mod, ps_mod, vs_c, ps_c, vs_layout }
             }
         };
         let r = self.draw_with(regs, shaders, packet, Some(&memo), ps_opts, sprites, ps_m);
@@ -3100,12 +3142,14 @@ impl Renderer {
             (rt.width, rt.height, rt.samples)
         };
         let pkey = PipelineKey { vs: vs_id, ps: ps_id, topology, colors, masks, blend, depth: depth_format, samples };
-        let pipeline = match self.pipeline_memo {
-            Some((k, p)) if k == pkey => p,
+        let (pipeline, generic_push) = match &self.pipeline_memo {
+            Some((k, p, g)) if *k == pkey => (*p, g.clone()),
             _ => {
-                let p = self.pipeline(pkey, vs_mod, ps_mod)?;
-                self.pipeline_memo = Some((pkey, p));
-                p
+                let layout = memo.and_then(|m| m.vs_layout.clone());
+                let p = self.pipeline(pkey, vs_mod, ps_mod, layout.as_deref())?;
+                let g = self.generic.get(&pkey).cloned();
+                self.pipeline_memo = Some((pkey, p, g.clone()));
+                (p, g)
             }
         };
 
@@ -3370,6 +3414,12 @@ impl Renderer {
         unsafe {
             if changed(&|l| l.pipeline != state.pipeline) {
                 d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            }
+            // A generic vertex part's fetch layout (every draw: other
+            // pipeline layouts in the command buffer may disturb it).
+            if let Some(g) = &generic_push {
+                let bytes = std::slice::from_raw_parts(g.as_ptr() as *const u8, std::mem::size_of_val(&**g));
+                d.cmd_push_constants(self.cmd, self.layout, vk::ShaderStageFlags::VERTEX, 0, bytes);
             }
             if changed(&|l| l.sets != state.sets || l.offsets != state.offsets) {
                 d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &state.sets, &offsets);
@@ -3841,6 +3891,9 @@ impl Backend for Renderer {
                 if let Some(old) = self.pipelines.insert(key, p) {
                     self.replaced.push((self.submitted + 1, old));
                 }
+                self.generic.remove(&key);
+                // The memo may hold the pipeline replaced.
+                self.pipeline_memo = None;
                 self.stats.optimised += 1;
             }
         }
@@ -3944,7 +3997,7 @@ impl Renderer {
         let gaps = if self.gaps.is_empty() { String::new() } else { format!("; gaps hit: {:?}", self.gaps) };
         let pack = if self.pack.is_some() { format!("; shader pack had {vh} of {} vertex and {ph} of {} pixel shaders drawn", vh + vm, ph + pm) } else { String::new() };
         format!(
-            "{} drawn, {} skipped for shaders, {} skipped otherwise, {} no-op, {} resolves, {} pipelines ({} optimised in the background), {} texture uploads, {} submits; {} shaders translated, {} failed; EDRAM overlaps: {} copied, {} converted, {} not converted ({} checks, {} ms){pack}{gaps}",
+            "{} drawn, {} skipped for shaders, {} skipped otherwise, {} no-op, {} resolves, {} pipelines ({} optimised in the background, {} drawn with a generic vertex part first), {} texture uploads, {} submits; {} shaders translated, {} failed; EDRAM overlaps: {} copied, {} converted, {} not converted ({} checks, {} ms){pack}{gaps}",
             s.drawn,
             s.skipped_shader,
             s.skipped_other,
@@ -3952,6 +4005,7 @@ impl Renderer {
             s.resolves,
             s.pipelines,
             s.optimised,
+            s.generic,
             s.textures_uploaded,
             s.submits,
             self.translations.translated,

@@ -834,6 +834,45 @@ fn vertex_fetch_formats() {
     assert_eq!(t.info.vertex_fetch_constants, vec![12]);
 }
 
+#[test]
+fn generic_fetch_layout() {
+    use crate::generic::{PATCHED, fetch_layout};
+    // As in the game's data: vfetch r1, r0.x, vf95, format 0; and r2.
+    let data = [
+        [1 << 12 | 1 << 19 | 31 << 20 | 2 << 25, 0x688, 0],
+        [2 << 12 | 1 << 19 | 31 << 20 | 2 << 25, 0x688, 0],
+    ];
+    // Patched: r2.zyxw from vf94 8888 stride 4; r1 a mini 16_16 float at 1.
+    let patched = [
+        [2 << 12 | 1 << 19 | 31 << 20 | 1 << 25, 0xC2 | 6 << 16, 4],
+        [1 << 12 | 1 << 19 | 31 << 20 | 2 << 25, 0x688 | 31 << 16 | 1 << 30, 4 | 1 << 8],
+    ];
+    let cfs = [cf_exec(EXEC_END, 1, 2, 0b0101)];
+    let a = fetch_layout(&program(&cfs, &data)).unwrap();
+    let b = fetch_layout(&program(&cfs, &patched)).unwrap();
+    assert_eq!(a.key, b.key);
+    assert_eq!(b.fetches, patched.to_vec());
+    assert_eq!(b.push_constants()[1], [patched[1][0], patched[1][1], patched[1][2], 0]);
+    // Anything else (here the index register) is a different shader.
+    let mut other = patched;
+    other[0][0] |= 3 << 5;
+    assert_ne!(fetch_layout(&program(&cfs, &other)).unwrap().key, a.key);
+    // The patched bits are what the patch changed.
+    for i in 0..3 {
+        assert_eq!((data[0][i] ^ patched[0][i]) & !PATCHED[i], 0);
+    }
+    // No vertex fetches: nothing to stand in for.
+    assert!(fetch_layout(&program(&[cf_exec(EXEC_END, 1, 1, 0)], &[[0, 0, 0]])).is_none());
+
+    let t = crate::translate_generic_fetch(&program(&cfs, &data), &ps_opts()).unwrap();
+    spirv_val(&t.spirv, &t.wgsl);
+    let w = &t.wgsl;
+    assert!(w.contains("var<immediate> gf: GenericFetch;"), "{w}");
+    assert!(w.contains("let fw = gf.f[1];"), "{w}");
+    assert!(w.contains("case 2u: { fr = r2; }") && w.contains("case 2u: { r2 = fr; }"), "{w}");
+    assert!(!w.contains("/*generic"), "{w}");
+}
+
 fn tfetch(dim: u32, slot: u32, extra1: u32, extra2: u32) -> [u32; 3] {
     // tfetch r1.xyzw, r0.xyz, tf<slot>
     [

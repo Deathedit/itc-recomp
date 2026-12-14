@@ -1206,3 +1206,20 @@ planes, shader notes (memexport, unknown opcodes). The EDRAM "8/16 bpp formats" 
 depth" items were never gaps (EDRAM has no such formats). Free roam, other tracks and modes aren't
 covered: re-run with `ITC_GAPS=1` there.
 
+## Patched vertex shaders on a first run (2026-12-14)
+The game's D3D patches a vertex shader the first time it draws it with a vertex declaration
+(`PatchVertexShaderToMatchVertexDeclaration` 822AE340 from `SetPending_Shaders` 822AED18), so the
+patched microcode only exists at draw time: hooking the patch gives no head start. Comparing a
+story run's dumped shaders (`ITC_DUMP_SHADERS`) with the pack: 36 of the 37 drawn vertex shaders
+have a shader of the same length in the pack, and 30 of them differ from it only in vertex fetch
+instructions. The patch rewrites every field of a fetch the declaration decides, including the
+destination register and swizzle (fetches come out in stream order, e.g. `r1.xyzw` in the data
+becomes `r2.zyxw` for a BGRA colour), and sets prefetch counts and mini fetches; the pack's
+interpolator counts match the runtime's for all 30. A shader translated with those fields read
+from push constants (`xenos::generic`) stands in for every patched copy while the copy's own part
+compiles: pre-rasterization stalls in a cold story run went from 36 draws (663 ms) to 7 (125 ms).
+Details and checks: `docs/plans/pipeline-libraries.md`. With `=keep` (generic pipelines for the whole run)
+the race's timing drifts by about a frame against the reference although the frame clock is on
+(why isn't known: something the game reads depends on how the GPU work runs), so race frames
+were compared by eye.
+

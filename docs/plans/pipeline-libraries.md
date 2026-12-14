@@ -1,9 +1,51 @@
 # Pipeline libraries and a shader pack: no first-use stalls
 
-Status (2026-12-13): the persistent caches, pipeline libraries (step 1), the shader pack of pixel
-shaders (steps 3-4) and background optimised links (step 6) are in ("Done" sections below). Left:
-patched vertex shaders (step 5), now the largest first-run cost, and the ~11 runtime-compiled HLSL
-shaders.
+Status (2026-12-14): the persistent caches, pipeline libraries (step 1), the shader pack (steps
+3-4), background optimised links (step 6) and generic vertex parts for patched vertex shaders (step
+5) are in ("Done" sections below). Left on a first run: the ~12 shaders the game compiles from HLSL
+at runtime (about 6 vertex and 6 pixel shaders; they exist only once compiled, so they're recorded,
+not prebuilt).
+
+## Done: generic vertex parts for patched vertex shaders (2026-12-14)
+The game's D3D patches a vertex shader's fetches the first time it draws the shader with a vertex
+declaration and pixel shader (`PatchVertexShaderToMatchVertexDeclaration` 822AE340, called from
+`SetPending_Shaders` 822AED18 and `IncrementalShaderPatchAndLoad` 822AEBF0), so the patched code
+appears at draw time, not at load. In the story run 30 of the 36 patched shaders drawn differ from
+their shader in the pack only in vertex fetch instructions (format, signs, exponent, stride,
+offset, fetch constant, prefetch count, mini, and the destination register and swizzle: the patch
+reorders fetches); the other 6 aren't in the game's data (the HLSL ones).
+- **`xenos::generic`**: `fetch_layout` gives a vertex shader's key (FNV over its dwords with the
+  patched bits cleared in each vertex fetch: equal for every patched copy of one shader) and its
+  fetches' dwords. `translate_generic_fetch` emits each vertex fetch reading those dwords from push
+  constants (`var<immediate>`, 16 fetches, 256 bytes): a per-format component table and one loop
+  (`gformat`, `gfetch`, `gfix`), the swizzle applied once, the destination register picked by a
+  switch. A first version with every format inlined per fetch took 320 ms a part to compile (worst
+  956); the table and loop take 100 ms (worst 262).
+- **Pack**: the workers also build a generic pre-rasterization part for each pack vertex shader,
+  with and without the rect-list geometry shader (53 shaders, 106 parts, after the pixel shaders;
+  the pack is ready in ~5 s instead of 2.4, in the background).
+- **Renderer**: a pipeline whose vertex shader has no part yet links its generic part instead, and
+  pushes the patched fetches' dwords before each of its draws; the optimised link that replaces it
+  (`Optimizer`) compiles the shader's own part. Needs 256 bytes of push constants (the range is in
+  the shared pipeline layout) and the optimised links. `ITC_GENERIC_FETCH=0` off; `=keep` never
+  replaces the generic pipelines (for comparing).
+- **Fixed on the way**: the draw path's one-entry pipeline memo could hand out a pipeline after the
+  optimised one replaced it (destroyed a frame later); it's cleared at each swap now.
+
+| cold story run to the first race (MSAA on, pack) | pre-rasterization stalls | all slow draws |
+|---|---|---|
+| before | 36 draws, 663 ms, worst 38 | 116, 1,088 ms |
+| generic parts | 9, 154 ms, worst 40 | 98, 633 ms |
+| generic parts, rect lists too | 7, 125 ms, worst 34 | 57, 436 ms |
+
+- The 7 left: the 6 HLSL vertex shaders and one drawn 0.9 s after start, before the pack had built
+  its part. Draws slower than 4 ms for no compile ("other": texture uploads, resolves) vary from 43
+  to 145 a run, so the pre-rasterization column is the one to compare.
+- Checks: validation clean (29 generic pipelines drawn and swapped in 60 s of attract); with
+  `=keep` against `=0` (frame clock): the car shop's 3D car drawn generic differs by 1 level in
+  0.004% of pixels, other story frames to the race byte-identical (two `=0` runs are identical).
+  Race frames drift by timing (the countdown and speed differ by a frame) and look the same by eye.
+  Unit test: `generic_fetch_layout`.
 
 ## Done: libraries, the shader pack, optimised links (2026-12-13)
 Order changed from the steps below: the per-part timing showed the driver's cost is compiling each
@@ -203,11 +245,10 @@ to decide after steps 1-3 with measurements:
 The HLSL shaders (~12) are always recorded: they only exist after the game compiles them.
 
 ## Steps (each checked before the next)
-Done: 1 (libraries), 3 (decoder and tool), 4 (pack, as microcode translated at startup), 6
+Done: 1 (libraries), 3 (decoder and tool), 4 (pack, as microcode translated at startup), 5 (fetch
+layout as data, as a stand-in while the shader's own part compiles: no GPU cost after that), 6
 (optimised links), and 2 as far as needed (prebuild links through the libraries; the pack has its
-own pool). Left:
-5. **Vertex shaders**: decide between recording and fetch layout as data (section 4). Now the
-   largest first-run cost: 34 pre-rasterization parts, 518 ms, worst 36 ms (cold, attract).
+own pool).
 
 ## Checking
 - **Stalls**: `ITC_CP_SLOW=4` in the attract mode and the story to the first race, with
