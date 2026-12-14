@@ -1224,3 +1224,22 @@ the race's timing drifts by about a frame against the reference although the fra
 (why isn't known: something the game reads depends on how the GPU work runs), so race frames
 were compared by eye.
 
+## Frames that miss 240 (2026-12-14)
+Attract races at 2x 21:9, 240 limit, MSAA off (the user's settings), frame by frame (race spans
+minus their last 260 frames): 93%, 93% and 98% of frames at the limit. Of the ~250 slow frames,
+~180 are GPU-bound (the frame's GPU work over 4 ms), ~60 CP-bound (CP busy over 4 ms, ~1 ms over
+each), 5 had texture uploads. The GPU-bound ones come in stretches of ~100 frames (one per race,
+where the camera runs along the perforated sound barriers under the lamps) at 9-14 ms of GPU time,
+with the same draw counts as frames at 3 ms.
+- Per pass (`ITC_GPU_PASSES=10`): the scene pass (pitch 1040, format 3) goes from 1.3 to 9.4 ms.
+- Per draw (`ITC_GPU_DRAWS=1`, new): two shader pairs, VS ebd0f214/PS 82d3801f (0.27 → 4.4 ms) and
+  VS 51a9b940/PS ffe4ad2c (0.12 → 3.2 ms). Both are the lit environment material: 24 texture
+  fetches, 16 of them shadow-map taps (slot 8) inside a predicated branch taken in a light's area,
+  translated as a `pc` dispatch loop (forward `cjmp`s) with an `if (p0)` around each instruction.
+- Not the cause: anisotropy (the game asks for at most 2x; capping it at 1x changed nothing).
+  Dropping the `discard` every pixel shader ends with (alpha test, kill) for shaders without kill
+  was inconclusive: attract camera paths differ run to run even with the frame clock, so the heavy
+  stretch didn't line up (means over the run 2.36 vs 2.29 ms).
+- At 1x the same stretch is ~4x fewer pixels, so this is the cost of 2x 21:9 (4.8 Mpixels) at 240
+  for this material; the game's design budget was 720p at 30/60.
+

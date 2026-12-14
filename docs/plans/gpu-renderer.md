@@ -230,7 +230,8 @@ draws are counted and skipped and resolves fill their destination with the last 
 - `ITC_GPU_PASSES=N`: GPU time per pass and per kind of copy (timestamp queries), averaged over N
   frames, in `itc.log`: render passes by their first target (pitch, format, MSAA), resolves, scaled
   surface copies, texture loads, present, clears, EDRAM copies; plus the GPU's idle time between
-  batches.
+  batches. With `ITC_GPU_DRAWS=1` too, a timestamp per draw: the table lists the vertex/pixel shader
+  pairs that cost the most.
 - `ITC_GPU_FEED=N` (default 16, 0 = off): every N draws, the batch recorded so far is submitted if
   the GPU has finished everything before it, so the GPU doesn't sit idle while the CP decodes the
   rest of a long ring segment.
@@ -297,7 +298,11 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
 
 ## Left
 - **Performance ideas** (2026-12-13): at the 240 limit, frame by frame inside the attract races,
-  2x 21:9 holds 240 in 97-99% of frames, as 1x does (GPU ~3.1 ms busy of a 4.17 ms frame). An
+  2x 21:9 holds 240 in 93-98% of frames (GPU ~3.1 ms busy of a 4.17 ms frame). The misses are
+  GPU-bound stretches of ~100 frames where two lit road/wall pixel shaders (16 shadow-map taps
+  inside a light's area) go from ~0.4 to ~7.5 ms a frame (notes.md "Frames that miss 240");
+  ideas there: structured control flow instead of the `pc` dispatch loop for forward jumps, no
+  `discard` in shaders that neither kill nor alpha test (early depth test). An
   optional lower resolution for offscreen passes at 3x/4x (the two 1024x1024 shadow
   maps and the environment map are 4096x4096 at 4x): a quality trade-off, as a setting. CP
   leftovers (notes.md "Renderer performance, round 3" and `d3d-mirror.md` results): the driver

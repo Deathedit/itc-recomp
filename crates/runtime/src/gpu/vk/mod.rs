@@ -3380,6 +3380,9 @@ impl Renderer {
             }
             c
         };
+        if passes::draws() {
+            self.mark(passes::Label::Draw { vs: shaders.vs.as_ref().map_or(0, |m| m.hash), ps: ps_m.hash });
+        }
         let d = &self.gpu.device;
         let sop = |f, fail, pass, zfail| {
             (vk::StencilOp::from_raw(fail as i32), vk::StencilOp::from_raw(pass as i32), vk::StencilOp::from_raw(zfail as i32), vk::CompareOp::from_raw(f as i32))

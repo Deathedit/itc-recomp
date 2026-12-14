@@ -3,6 +3,9 @@
 //! every N frames. A timestamp at each mark measures, at the bottom of the
 //! pipe, when everything recorded before it is done, so the time between two
 //! marks goes to the first one's label.
+//! With `ITC_GPU_DRAWS=1` too, each draw is a mark labelled by its vertex
+//! and pixel shaders, so the table lists the shader pairs that cost the
+//! most GPU time (consecutive draws with one pair share a mark).
 
 use ash::vk;
 use std::collections::HashMap;
@@ -24,6 +27,8 @@ pub enum Label {
     Present,
     Lazy,
     Readback,
+    /// Draws with these vertex and pixel shaders (`ITC_GPU_DRAWS`).
+    Draw { vs: u64, ps: u64 },
 }
 
 impl std::fmt::Display for Label {
@@ -32,17 +37,27 @@ impl std::fmt::Display for Label {
             Label::Pass { color, pitch, format, msaa } => {
                 write!(f, "pass {} pitch {pitch} format {format:#x} {}x", if *color { "colour" } else { "depth" }, 1 << msaa)
             }
+            Label::Draw { vs, ps } => write!(f, "draw vs {vs:016x} ps {ps:016x}"),
             l => write!(f, "{l:?}"),
         }
     }
 }
 
-/// Queries per batch, and batches in flight the pool covers.
+/// Queries per batch (more with a mark per draw), and batches in flight
+/// the pool covers.
 const PER_BATCH: u32 = 512;
+const PER_BATCH_DRAWS: u32 = 8192;
 const BATCHES: u64 = 64;
+
+/// `ITC_GPU_DRAWS=1`: a mark per draw (with `ITC_GPU_PASSES`).
+pub fn draws() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| every().is_some() && std::env::var("ITC_GPU_DRAWS").is_ok_and(|v| v == "1"))
+}
 
 pub struct PassTimer {
     pool: vk::QueryPool,
+    per_batch: u32,
     period_ns: f64,
     mask: u64,
     every: u64,
@@ -74,12 +89,14 @@ impl PassTimer {
                 tracing::warn!("[vk] ITC_GPU_PASSES: no timestamps on this queue");
                 return None;
             }
+            let per_batch = if draws() { PER_BATCH_DRAWS } else { PER_BATCH };
             let pool = device
-                .create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(PER_BATCH * BATCHES as u32), None)
+                .create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(per_batch * BATCHES as u32), None)
                 .ok()?;
             tracing::info!("[vk] GPU time per pass, logged every {every} frames");
             Some(PassTimer {
                 pool,
+                per_batch,
                 period_ns: props.limits.timestamp_period as f64,
                 mask: if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 },
                 every,
@@ -96,28 +113,29 @@ impl PassTimer {
         }
     }
 
-    fn base(value: u64) -> u32 {
-        (value % BATCHES) as u32 * PER_BATCH
+    fn base(&self, value: u64) -> u32 {
+        (value % BATCHES) as u32 * self.per_batch
     }
 
     /// At the start of batch `value`'s command buffer (outside any pass).
     pub fn begin(&mut self, d: &ash::Device, cmd: vk::CommandBuffer, value: u64) {
-        unsafe { d.cmd_reset_query_pool(cmd, self.pool, Self::base(value), PER_BATCH) };
+        unsafe { d.cmd_reset_query_pool(cmd, self.pool, self.base(value), self.per_batch) };
         self.current = Some((value, Vec::new()));
         self.mark(d, cmd, Label::Start);
     }
 
     /// From here on the GPU does `label`'s work.
     pub fn mark(&mut self, d: &ash::Device, cmd: vk::CommandBuffer, label: Label) {
+        let per_batch = self.per_batch;
         let Some((value, labels)) = self.current.as_mut() else { return };
         if labels.last() == Some(&label) {
             return;
         }
-        if labels.len() as u32 >= PER_BATCH - 1 {
+        if labels.len() as u32 >= per_batch - 1 {
             self.dropped += 1;
             return;
         }
-        let q = Self::base(*value) + labels.len() as u32;
+        let q = (*value % BATCHES) as u32 * per_batch + labels.len() as u32;
         unsafe { d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.pool, q) };
         labels.push(label);
     }
@@ -125,7 +143,7 @@ impl PassTimer {
     /// Before batch `value`'s command buffer ends.
     pub fn end(&mut self, d: &ash::Device, cmd: vk::CommandBuffer) {
         let Some((value, labels)) = self.current.take() else { return };
-        let q = Self::base(value) + labels.len() as u32;
+        let q = self.base(value) + labels.len() as u32;
         unsafe { d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.pool, q) };
         self.pending.push((value, labels));
         if self.pending.len() as u64 >= BATCHES - 2 {
@@ -140,7 +158,7 @@ impl PassTimer {
         self.pending = rest;
         for (value, labels) in ready {
             let mut ts = vec![0u64; labels.len() + 1];
-            if unsafe { d.get_query_pool_results(self.pool, Self::base(value), &mut ts, vk::QueryResultFlags::TYPE_64) }.is_err() {
+            if unsafe { d.get_query_pool_results(self.pool, self.base(value), &mut ts, vk::QueryResultFlags::TYPE_64) }.is_err() {
                 continue;
             }
             let (first, last) = (ts[0] & self.mask, ts[labels.len()] & self.mask);

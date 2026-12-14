@@ -857,10 +857,11 @@ pub fn disasm_fetch(f: &Fetch) -> String {
                 }
                 let _ = write!(
                     s,
-                    " filter={}/{}/{}",
+                    " filter={}/{}/{} aniso={}",
                     f.tf_mag_filter(),
                     f.tf_min_filter(),
-                    f.tf_mip_filter()
+                    f.tf_mip_filter(),
+                    f.tf_aniso_filter()
                 );
                 if !f.tf_use_computed_lod() {
                     s += " no_comp_lod";
