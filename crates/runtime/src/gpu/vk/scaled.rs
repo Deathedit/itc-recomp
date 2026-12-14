@@ -138,6 +138,7 @@ impl Renderer {
         let g = watch::snapshot();
         watch::protect(start, end);
         self.scaled_version += 1;
+        self.tex_memo_resolved(start, end);
         let (version, frame) = (self.scaled_version, self.frame);
         let s = self.scaled.get_mut(&base).unwrap();
         s.generation = g;
@@ -208,6 +209,8 @@ impl Renderer {
     /// keeps every texel's offset) the scaled surface at `base`, and drops
     /// the surfaces another base overlaps.
     fn new_scaled_surface(&mut self, base: u32, pitch: u32, rows: u32, log_bpp: u32, tiled: bool, endian: u32) -> Result<()> {
+        // Surfaces it overlaps are retired: memoised textures may change.
+        self.tex_epoch += 1;
         // The rows kept below come from the buffer.
         self.repair_scaled(base)?;
         let q = self.scale;
@@ -307,6 +310,7 @@ impl Renderer {
                 d.free_memory(memory, None);
             }
         }
+        self.tex_epoch += 1;
         let keys: Vec<TexKey> = self.textures.keys().filter(|k| !k.scale.is_one()).copied().collect();
         for k in keys {
             let t = self.textures.remove(&k).unwrap();

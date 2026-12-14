@@ -344,6 +344,15 @@ struct ShaderMemo {
     vs_layout: Option<Arc<xenos::generic::FetchLayout>>,
 }
 
+/// A memoised `texture` result (see `Renderer::tex_memo`): the view and
+/// sampler, the fetch's size if it was loaded from a scaled surface, and
+/// the guest ranges it was loaded from (a resolve over them drops it).
+struct TexMemo {
+    view: (vk::ImageView, vk::Sampler),
+    scaled: Option<(u32, u32)>,
+    ranges: Arc<(texture::Layout, Vec<(u32, u32)>)>,
+}
+
 /// A generic vertex part's push constants (`xenos::generic`).
 type GenericPush = Arc<[[u32; 4]; xenos::generic::MAX_FETCHES]>;
 
@@ -481,6 +490,9 @@ struct Stats {
     textures_clean: u64,
     /// Set 1 descriptor sets written.
     set1_writes: u64,
+    /// Texture uses answered by `tex_memo`, and looked up in full.
+    tex_memo_hits: u64,
+    tex_lookups: u64,
     ns_protect: u64,
     /// Nanoseconds of us_draw in: EDRAM overlap syncs, index conversion,
     /// constant blocks, set 1, command recording.
@@ -527,6 +539,13 @@ impl Ring {
     fn write(&mut self, offset: u64, data: &[u8]) {
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(offset as usize), data.len()) };
     }
+}
+
+/// `ITC_TEX_MEMO=0`: every texture use is looked up in full (no per-frame
+/// memo of fetch constant to view).
+fn tex_memo_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ITC_TEX_MEMO").map_or(true, |v| v != "0"))
 }
 
 /// `ITC_STATE_SKIP=0`: every draw binds and sets all its state again.
@@ -676,6 +695,12 @@ pub struct Renderer {
     last_draw_state: Option<DrawState>,
     /// Texture layouts and their guest ranges by fetch constant.
     layouts: HashMap<[u32; 6], Arc<(texture::Layout, Vec<(u32, u32)>)>>,
+    /// `texture`'s results by fetch constant and dimension, while
+    /// `tex_memo_stamp` holds; a resolve drops the entries it overlaps.
+    tex_memo: HashMap<[u32; 7], TexMemo>,
+    tex_memo_stamp: [u64; 3],
+    /// Bumped when textures or their views are destroyed.
+    tex_epoch: u64,
     /// The texture bindings list, reused by every draw.
     scratch_bindings: Vec<(u32, vk::ImageView, vk::Sampler)>,
     /// The last uniform blocks uploaded in this batch (bytes, ring offset).
@@ -1483,6 +1508,9 @@ impl Renderer {
                 last_set1: None,
                 last_draw_state: None,
                 layouts: HashMap::default(),
+                tex_memo: HashMap::default(),
+                tex_memo_stamp: [u64::MAX; 3],
+                tex_epoch: 0,
                 scratch_bindings: Vec::new(),
                 last_blocks: Default::default(),
                 draw_gens: Default::default(),
@@ -2348,7 +2376,69 @@ impl Renderer {
     /// `dim` (1 = 1D/2D, 2 = 3D, 3 = cube): mips, cube faces and volumes,
     /// loaded on the CPU, or on the GPU from the shadow when this frame's
     /// resolves wrote it.
+    /// What decides `texture`'s result besides the fetch constant and
+    /// resolves (`tex_memo_resolved`): the frame (textures are checked once
+    /// a frame; other GPU writes are seen at the next), CPU writes to watched
+    /// pages (scaled surfaces see them at once), and textures, views or
+    /// scaled surfaces dropped.
+    fn tex_stamp(&self) -> [u64; 3] {
+        [self.frame, watch::FAULTS.load(Ordering::Relaxed), self.tex_epoch]
+    }
+
+    /// A resolve wrote [start, end): textures loaded from there are stale.
+    fn tex_memo_resolved(&mut self, start: u32, end: u32) {
+        if !self.tex_memo.is_empty() {
+            self.tex_memo.retain(|_, m| !m.ranges.1.iter().any(|&(a, b)| start < b && a < end));
+        }
+    }
+
+    /// The view and sampler for texture fetch `slot` sampled with `dim`
+    /// (`texture_lookup`), memoised within a frame by the fetch constant.
     fn texture(&mut self, regs: &[u32], slot: u32, dim: u32) -> Result<Option<(vk::ImageView, vk::Sampler)>> {
+        if !tex_memo_on() || gaps_on() || hazards::on() {
+            return self.texture_lookup(regs, slot, dim);
+        }
+        let base = (regs::SHADER_CONSTANT_FETCH_00_0 + slot * 6) as usize;
+        let mut k = [0u32; 7];
+        k[..6].copy_from_slice(&regs[base..base + 6]);
+        k[6] = dim;
+        let stamp = self.tex_stamp();
+        if stamp != self.tex_memo_stamp {
+            self.tex_memo.clear();
+            self.tex_memo_stamp = stamp;
+        } else if let Some(m) = self.tex_memo.get(&k) {
+            let (view, scaled) = (m.view, m.scaled);
+            self.frame_stats.tex_memo_hits += 1;
+            if let Some((w, h)) = scaled {
+                self.scaled_slots |= 1 << slot;
+                self.scaled_width = self.scaled_width.max(w);
+                self.scaled_height = self.scaled_height.max(h);
+            }
+            return Ok(Some(view));
+        }
+        let (slots, resolves) = (self.scaled_slots, self.resolve_gen);
+        self.scaled_slots &= !(1 << slot);
+        let r = self.texture_lookup(regs, slot, dim)?;
+        let scaled = self.scaled_slots & (1 << slot) != 0;
+        self.scaled_slots |= slots;
+        // Only a result nothing changed under (a lookup may wait for
+        // resolves or retire surfaces).
+        if let Some(view) = r
+            && self.tex_stamp() == stamp
+            && self.resolve_gen == resolves
+            && let Some(ranges) = self.layouts.get(&<[u32; 6]>::try_from(&k[..6]).unwrap()).cloned()
+        {
+            let scaled = scaled.then(|| {
+                let t = TextureFetch::decode(&k[..6]);
+                (t.width, t.height)
+            });
+            self.tex_memo.insert(k, TexMemo { view, scaled, ranges });
+        }
+        Ok(r)
+    }
+
+    fn texture_lookup(&mut self, regs: &[u32], slot: u32, dim: u32) -> Result<Option<(vk::ImageView, vk::Sampler)>> {
+        self.frame_stats.tex_lookups += 1;
         let base = (regs::SHADER_CONSTANT_FETCH_00_0 + slot * 6) as usize;
         let words: [u32; 6] = regs[base..base + 6].try_into().unwrap();
         let t = TextureFetch::decode(&words);
@@ -3620,6 +3710,7 @@ impl Renderer {
             self.resolve_src.insert(r.dest_base & 0x1FFF_FFFF, src_key);
             self.resolve_gen += 1;
             self.resolved.push((start, end, self.resolve_gen));
+            self.tex_memo_resolved(start, end);
         } else if copy && !depth && samples > 1 {
             // vkCmdCopyImageToBuffer can't read a multisampled image (the
             // compute path takes every format the readback would, except
@@ -3658,6 +3749,7 @@ impl Renderer {
             self.resolve_src.insert(r.dest_base & 0x1FFF_FFFF, src_key);
             self.resolve_gen += 1;
             self.resolved.push((start, end, self.resolve_gen));
+            self.tex_memo_resolved(start, end);
             watch::mark_written(start, end);
             self.barrier();
         }
@@ -3923,7 +4015,7 @@ impl Backend for Renderer {
         // Overlay hook: the stats panel's draw counters, VRAM, Vulkan version.
         crate::overlay::vk::renderer_frame(&self.gpu.instance, self.gpu._physical, s.drawn, s.resolves, self.pipelines.len(), self.textures.len());
         let line = format!(
-            "frame {frame}: {} drawn, {} skipped (shader {}, other {}), {} no-op, {} resolves, {} pipelines, {} textures uploaded ({} on the GPU, {} scaled, {} hashed), {} resolved into textures; {} submits, {} GPU fences, {} waits ({} for textures); ms: draws {:.1} (textures {:.1}: hash {:.1}, untile {:.1}) resolves {:.1} submits {:.1} waits {:.1}; of draws: sync {:.1} idx {:.1} consts {:.1} set1 {:.1} record {:.1}; watch: {} clean, protect {:.2} ms, faults {}; {} set1 writes; gpu {:.1}",
+            "frame {frame}: {} drawn, {} skipped (shader {}, other {}), {} no-op, {} resolves, {} pipelines, {} textures uploaded ({} on the GPU, {} scaled, {} hashed), {} resolved into textures; {} submits, {} GPU fences, {} waits ({} for textures); ms: draws {:.1} (textures {:.1}: hash {:.1}, untile {:.1}) resolves {:.1} submits {:.1} waits {:.1}; of draws: sync {:.1} idx {:.1} consts {:.1} set1 {:.1} record {:.1}; watch: {} clean, protect {:.2} ms, faults {}; {} set1 writes; texture memo {} hits, {} lookups; gpu {:.1}",
             s.drawn,
             s.skipped_shader + s.skipped_other,
             s.skipped_shader,
@@ -3956,6 +4048,8 @@ impl Backend for Renderer {
             s.ns_protect as f64 / 1e6,
             watch::FAULTS.load(std::sync::atomic::Ordering::Relaxed) - self.faults_seen,
             s.set1_writes,
+            s.tex_memo_hits,
+            s.tex_lookups,
             (self.overlay_timer.as_ref().map_or(0, |t| t.busy_ns) - self.gpu_ns_seen) as f64 / 1e6,
         );
         self.gpu_ns_seen = self.overlay_timer.as_ref().map_or(0, |t| t.busy_ns);

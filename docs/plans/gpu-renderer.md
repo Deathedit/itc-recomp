@@ -199,6 +199,7 @@ draws are counted and skipped and resolves fill their destination with the last 
   `ITC_SHADER_PACK=0|path`: no shader pack / another one than the user dir's `shaders.pack` (`vk/pack.rs`).
   `ITC_GENERIC_FETCH=0|keep`: no generic vertex parts for patched vertex shaders / never replace
   pipelines drawn with them (`xenos::generic`).
+- `ITC_TEX_MEMO=0`: every texture use looked up in full (no per-frame memo by fetch constant).
 - `ITC_PARTIAL_SET1=0`: write all 96 bindings of every texture set (dummies for the unused ones),
   not only the draw's textures (descriptorBindingPartiallyBound).
 - `ITC_GAPS=1`: counts draws, textures and resolves that hit a known gap (the Left list), logs the
@@ -305,9 +306,9 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
   that neither kill nor alpha test (early depth test); the 9 dumped pixel shaders with loops
   still use the `pc` dispatch loop (none costly in the races). An optional lower resolution for offscreen passes at 3x/4x (the two 1024x1024 shadow
   maps and the environment map are 4096x4096 at 4x): a quality trade-off, as a setting. CP
-  leftovers (notes.md "CP leftovers: texture sets"; race frames ~2.1 ms of CP): the driver (~23%
-  of the CP), texture lookups per draw (~10%), PM4 decoding (~13%), memmove (~5%), shader loads
-  from memory with a byte compare per IM_LOAD (~6%).
+  leftovers (notes.md "CP leftovers: texture sets"; race frames ~1.9 ms of CP): the driver (~23%
+  of the CP), PM4 decoding (~13%), memmove (~5%), shader loads from memory with a byte compare per
+  IM_LOAD (~6%).
 - 21:9: elements the game anchors to 3D points (none seen in the first race) are narrowed like the
   rest of the UI; 2D drawn into other targets that isn't a screen-space image pasted at most half
   the target's size (the cockpit mirror, "Pasted images" above) would be wide (none seen). Live

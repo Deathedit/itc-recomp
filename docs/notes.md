@@ -1284,3 +1284,21 @@ Attract at 2x 21:9, 240 limit (the slow frames left after the lit-material fix w
   `execute_type3`, `set_registers`), memmove 5%, shader loads from memory ~6% (byte compare per
   IM_LOAD).
 
+**Texture memo** (same day). A texture use already checked this frame still decoded the fetch
+constant, looked up its layout, built its key, looked for a scaled surface (at 2x recomputing the
+scaled layout every time), and looked up the texture, sampler and view: ~10% of the CP for ~2,860
+uses a frame. `texture` now memoises the result by the six fetch words and the dimension.
+- **Valid while** the frame, the CPU write-fault count (`watch::FAULTS`; scaled surfaces see CPU
+  writes at once) and a texture epoch (bumped when scaled textures are dropped or a new scaled
+  surface retires others) are unchanged. A resolve drops only the entries whose guest ranges it
+  overlaps; other GPU writes are seen at the next frame, as before. A lookup that resolved or loaded
+  something isn't stored; None results aren't either. Off with `ITC_GAPS`, `ITC_D3D_HAZARDS` and
+  `ITC_TEX_MEMO=0`. The frame line counts hits and full lookups.
+- **Hits:** 2,497 of 2,856 uses a race frame (87%). Stamping with every write (resolves and GPU
+  memory writes) instead gave 42%.
+- **Results** (race frames, memo / previous / memo): CP per frame 1.91 / 1.72 / 1.92 and 1.87 /
+  2.03 / 1.92 ms against 2.10 / 2.24 / 2.23; p99 2.6-3.3 against 3.1-3.7 ms.
+- **Checks:** story menu frames 2380-3180 byte-identical to the previous commit; validation clean
+  through the first attract race; runtime tests (`gpu::tests::wait_reg_mem_waits_for_memory`
+  failed once in a full parallel run and passed in 4 more full runs and 6 alone: a flaky test).
+
