@@ -248,7 +248,7 @@ const READBACK_SIZE: u64 = 64 << 20;
 const POOL_SETS: u32 = 256;
 /// Texture sets kept across batches before they're all retired.
 const SET1_CACHE_MAX: usize = 4096;
-const TEX_BINDINGS: u32 = 96;
+const TEX_BINDINGS: u32 = xenos::binding::TEX_SLOTS;
 
 /// A render target key: EDRAM base, pitch, format (colour format, or
 /// 0x100 | depth format), MSAA.
@@ -736,6 +736,9 @@ pub struct Renderer {
     tex_epoch: u64,
     /// The texture bindings list, reused by every draw.
     scratch_bindings: Vec<(u32, vk::ImageView, vk::Sampler)>,
+    /// The textures last pushed in this command buffer (push descriptors;
+    /// pushed again whenever `last_draw_state` is gone).
+    pushed: Vec<(u32, vk::ImageView, vk::Sampler)>,
     /// The last uniform blocks uploaded in this batch (bytes, ring offset).
     last_blocks: [(Vec<u8>, Option<u32>); 4],
     /// The float constants written into `last_blocks[0]`'s block: the
@@ -1294,6 +1297,11 @@ impl Renderer {
             if gpu.partially_bound {
                 info1 = info1.push_next(&mut flags1_info);
             }
+            if gpu.push_descriptor.is_some() {
+                // Draws push their textures (`Renderer::push_textures`).
+                info1 = info1.flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR);
+                tracing::info!("[vk] textures go to draws as push descriptors");
+            }
             let set1_layout = d.create_descriptor_set_layout(&info1, None)?;
             let layouts = [set0_layout, set1_layout];
             // Generic vertex parts' fetch layouts (`xenos::generic`).
@@ -1554,6 +1562,7 @@ impl Renderer {
                 tex_memo_stamp: [u64::MAX; 3],
                 tex_epoch: 0,
                 scratch_bindings: Vec::new(),
+                pushed: Vec::new(),
                 last_blocks: Default::default(),
                 last_floats: [(0, 0); 2],
                 draw_gens: Default::default(),
@@ -3094,7 +3103,8 @@ impl Renderer {
             }
             unsafe { self.gpu.device.update_descriptor_sets(&writes[..bindings.len()], &[]) };
         } else {
-            let mut list: Vec<(vk::ImageView, vk::Sampler)> = (0..TEX_BINDINGS).map(|i| (self.dummy[(i / 32) as usize].2, self.dummy_sampler)).collect();
+            // Unused bindings: the 2D dummy (they aren't sampled).
+            let mut list: Vec<(vk::ImageView, vk::Sampler)> = (0..TEX_BINDINGS).map(|_| (self.dummy[0].2, self.dummy_sampler)).collect();
             for &(b, v, s) in bindings {
                 list[b as usize] = (v, s);
             }
@@ -3356,11 +3366,20 @@ impl Renderer {
                     }
                 }
                 for &u in vs_c.info.textures.iter().chain(ps_c.info.textures.iter()) {
+                    // One binding per slot (`xenos::binding::TEX_SET`).
                     let (binding, dim) = match u.dim {
                         xenos::TextureDim::D1 | xenos::TextureDim::D2 => (u.slot as u32, 1),
-                        xenos::TextureDim::D3 => (xenos::binding::TEX3D + u.slot as u32, 2),
-                        xenos::TextureDim::Cube => (xenos::binding::TEXCUBE + u.slot as u32, 3),
+                        xenos::TextureDim::D3 => (u.slot as u32, 2),
+                        xenos::TextureDim::Cube => (u.slot as u32, 3),
                     };
+                    if tex_bindings.iter().any(|b| b.0 == binding) {
+                        // Sampled by both shaders. With two dimensions (a
+                        // fetch constant has one) the first one's view.
+                        if vs_c.info.textures.iter().chain(ps_c.info.textures.iter()).any(|o| o.slot == u.slot && o.dim != u.dim) {
+                            self.log_once(format!("texture slot {} sampled with two dimensions: the first one's view", u.slot));
+                        }
+                        continue;
+                    }
                     let signs = (regs[(regs::SHADER_CONSTANT_FETCH_00_0 + u.slot as u32 * 6) as usize] >> 2) & 0xFF;
                     shader_signs |= (0..4).any(|c| (signs >> (2 * c)) & 2 != 0);
                     if binding < TEX_BINDINGS {
@@ -3371,7 +3390,7 @@ impl Renderer {
                         }
                         // A texture that can't be loaded samples the dummy
                         // (written: unused bindings may be left unwritten).
-                        let (v, s) = r.unwrap_or((self.dummy[(binding / 32) as usize].2, self.dummy_sampler));
+                        let (v, s) = r.unwrap_or((self.dummy[dim as usize - 1].2, self.dummy_sampler));
                         tex_bindings.push((binding, v, s));
                     }
                 }
@@ -3502,8 +3521,10 @@ impl Renderer {
         }
         self.begin()?;
         // Set 1 after the last possible submit (its pool belongs to the batch).
+        // With push descriptors there is none: the textures are pushed when
+        // the draw is recorded.
         let t1 = tc.map(|_| std::time::Instant::now());
-        let set1 = self.set1(&tex_bindings);
+        let set1 = if self.gpu.push_descriptor.is_some() { Ok(vk::DescriptorSet::null()) } else { self.set1(&tex_bindings) };
         self.scratch_bindings = tex_bindings;
         let set1 = set1?;
         let t1_end = tc.map(|_| std::time::Instant::now());
@@ -3705,8 +3726,15 @@ impl Renderer {
                 let bytes = std::slice::from_raw_parts(g.as_ptr() as *const u8, std::mem::size_of_val(&**g));
                 d.cmd_push_constants(self.cmd, self.layout, vk::ShaderStageFlags::VERTEX, 0, bytes);
             }
+            let nsets = if set1 == vk::DescriptorSet::null() { 1 } else { 2 };
             if changed(&|l| l.sets != state.sets || l.offsets != state.offsets) {
-                d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &state.sets, &offsets);
+                d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &state.sets[..nsets], &offsets);
+            }
+            if let Some(push) = &self.gpu.push_descriptor
+                && (last.is_none() || self.pushed != self.scratch_bindings)
+            {
+                push_textures(push, self.cmd, self.layout, &self.scratch_bindings);
+                self.pushed.clone_from(&self.scratch_bindings);
             }
             if changed(&|l| l.index_buffer != state.index_buffer) {
                 d.cmd_bind_index_buffer(self.cmd, index_buffer, 0, vk::IndexType::UINT32);
@@ -3759,9 +3787,9 @@ impl Renderer {
                 self.ring.write(o, bytes);
                 let mut fill_offsets = offsets;
                 fill_offsets[3] = o as u32;
-                d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &state.sets, &fill_offsets);
+                d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &state.sets[..nsets], &fill_offsets);
                 d.cmd_draw_indexed(self.cmd, index_count, 1, first_index, 0, 0);
-                d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &state.sets, &offsets);
+                d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &state.sets[..nsets], &offsets);
             }
             d.cmd_draw_indexed(self.cmd, index_count, 1, first_index, 0, 0);
         }
@@ -4472,6 +4500,22 @@ fn untile_bytes(level: &texture::Level, bpb: u32) -> u64 {
 fn untile_small_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("ITC_UNTILE_SMALL").map_or(true, |v| v != "0"))
+}
+
+/// Pushes a draw's textures as set 1 (`bindings`: binding, view, sampler).
+fn push_textures(push: &ash::khr::push_descriptor::Device, cmd: vk::CommandBuffer, layout: vk::PipelineLayout, bindings: &[(u32, vk::ImageView, vk::Sampler)]) {
+    let mut infos = [[vk::DescriptorImageInfo::default()]; TEX_BINDINGS as usize];
+    let mut writes = [vk::WriteDescriptorSet::default(); TEX_BINDINGS as usize];
+    let n = bindings.len().min(TEX_BINDINGS as usize);
+    for (i, &(_, v, s)) in bindings[..n].iter().enumerate() {
+        infos[i] = [vk::DescriptorImageInfo { sampler: s, image_view: v, image_layout: vk::ImageLayout::GENERAL }];
+    }
+    for (i, &(b, _, _)) in bindings[..n].iter().enumerate() {
+        writes[i] = vk::WriteDescriptorSet::default().dst_binding(b).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&infos[i]);
+    }
+    if n > 0 {
+        unsafe { push.cmd_push_descriptor_set(cmd, vk::PipelineBindPoint::GRAPHICS, layout, xenos::binding::TEX_SET, &writes[..n]) };
+    }
 }
 
 /// `ITC_SURFACE_SIZES=0`: with the mirror, render targets are as tall as

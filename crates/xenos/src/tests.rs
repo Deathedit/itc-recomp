@@ -1034,27 +1034,30 @@ fn combined_image_samplers_in_spirv() {
         &[tfetch(1, 3, 0, 0), tfetch(3, 3, 0, 0)],
     );
     let t = compiles(&p, Stage::Pixel);
-    // Decorations: set 1 bindings 3 and 67; nothing in set 2.
+    // Decorations: set 1, both at binding 3 (one binding per fetch slot;
+    // cube is 67 in the WGSL); nothing in set 2.
     let s = &t.spirv;
-    let mut sets = Vec::new();
-    let mut bindings = Vec::new();
+    let mut set_of = std::collections::HashMap::new();
+    let mut binding_of = std::collections::HashMap::new();
     let mut sampled_image_types = 0;
     let mut i = 5;
     while i < s.len() {
         let n = (s[i] >> 16) as usize;
         match s[i] & 0xFFFF {
-            71 if s[i + 2] == 34 => sets.push(s[i + 3]),
-            71 if s[i + 2] == 33 => bindings.push(s[i + 3]),
+            71 if s[i + 2] == 34 => {
+                set_of.insert(s[i + 1], s[i + 3]);
+            }
+            71 if s[i + 2] == 33 => {
+                binding_of.insert(s[i + 1], s[i + 3]);
+            }
             27 => sampled_image_types += 1,
             _ => {}
         }
         i += n;
     }
-    assert!(!sets.contains(&2), "{sets:?}");
-    assert!(
-        bindings.contains(&3) && bindings.contains(&67),
-        "{bindings:?}"
-    );
+    assert!(!set_of.values().any(|&v| v == 2), "{set_of:?}");
+    let textures: Vec<u32> = set_of.iter().filter(|(_, v)| **v == 1).map(|(id, _)| binding_of[id]).collect();
+    assert_eq!(textures, [3, 3], "{set_of:?} {binding_of:?}");
     assert_eq!(sampled_image_types, 2);
 }
 

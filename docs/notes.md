@@ -1455,3 +1455,34 @@ to create (the driver's dedicated allocations, 13-92 MiB).
   earlier run's camera path; where they differ (0.1-0.3% of pixels) it is the opponent's name and
   number plate, which vary run to run. `ITC_VK_VALIDATION=1` clean through the story into the race
   with five resolution switches, and with the growth test build; runtime tests.
+
+## Textures as push descriptors (2026-12-15)
+The Left list's largest CP leftover was the driver, and its largest part `cmd_bind_descriptor_sets`
+(20% of the driver's samples; notes.md "Where the driver time comes from"). A draw bound set 0
+(physical memory and four dynamic uniform buffers: float, bool/loop, fetch and system constants)
+and set 1 (96 combined image samplers: 2D, 3D and cube for each of the 32 fetch slots).
+- **What the binds cost** (a test build that skipped binds and drew wrong pictures; the CP does the
+  same work; attract, CP ms per 1,000 race draws, two runs each): as before 0.722 / 0.732; set 1
+  never changed (set 0 per draw) 0.671 / 0.659; set 0 never rebound 0.715 / 0.695; nothing rebound
+  0.642 / 0.680. Changing texture sets was ~8% of the CP, the constant offsets ~3%. Skipping set 1
+  only works with every binding written: with only the draw's written, a stale set leaves bindings
+  another shader samples undefined and the GPU hangs.
+- **One binding per fetch slot:** the WGSL keeps 3D textures at `TEX3D + slot` and cubes at
+  `TEXCUBE + slot` (naga wants one variable per binding); the SPIR-V pass (`xenos/src/spv.rs`)
+  moves every texture to binding `slot`, so set 1 has 32 bindings. A fetch constant has one
+  dimension, so a draw sampling one slot with two takes the first one's view (logged once; not
+  seen in the story or attract runs).
+- **Push descriptors:** with VK_KHR_push_descriptor (maxPushDescriptors 32 here) set 1 is a push
+  descriptor set. A draw pushes its textures when they differ from the last ones pushed in the
+  command buffer (or the draw state was reset); set 0 is bound alone. No texture sets, pools or
+  cache on that path. `ITC_PUSH_TEXTURES=0` binds sets as before (now of 32 bindings).
+- **Results** (attract, warm caches, three interleaved runs each, CP ms per 1,000 race draws):
+  sets of 96 bindings 0.727 on average (the four runs above, same day); sets of 32 bindings 0.697 /
+  0.687 / 0.689; push descriptors 0.666 / 0.683 / 0.679. About 7% in all, close to the 8% of never
+  changing set 1. Frames at the 240 limit 99.8-100% in both.
+- **Checks:** story menu frames 2380-3160 byte-identical with push descriptors and with sets (race
+  frames follow the timing, checked by eye); `ITC_VK_VALIDATION=1` clean through the story into the
+  race with seven resolution switches (push) and with sets; xenos and runtime tests
+  (`combined_image_samplers_in_spirv` now checks both textures land on their slot).
+  `gpu::tests::wait_reg_mem_waits_for_memory` fails now and then when the tests run in parallel
+  (1 run in 3 here; unrelated to this change).

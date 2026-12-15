@@ -127,8 +127,11 @@ draws are counted and skipped and resolves fill their destination with the last 
   mode 1 (on X) picks the SNORM host format; modes 2 (biased) and 3 (gamma) on any component go to the
   shader (`FLAG_TEXTURE_SIGNS` when a bound texture uses them: 2x − 1, the Xenos piecewise-linear degamma,
   after filtering). The fetch constant swizzle is the image view's component mapping. Samplers: clamp, min/mag/mip
-  filter, aniso, border, LOD bias and min/max mip. Set 1 holds 96 combined image samplers with dummy
-  images (2D, 3D, cube) in unused slots or on a dimension mismatch.
+  filter, aniso, border, LOD bias and min/max mip. Set 1 holds 32 combined image samplers, one per
+  fetch slot whatever the dimension (the SPIR-V pass moves 3D and cube textures to their slot),
+  with dummy images (2D, 3D, cube) for textures that can't be loaded. With VK_KHR_push_descriptor
+  draws push their textures (when they differ from the previous draw's) instead of binding sets.
+  Two dimensions on one slot in a draw (a fetch constant has one) get the first one's view.
 - **Resolves.** Rectangle from vertex fetch 0 (three screen-space corners, half pixel undone, top-left
   rule), moved by the window offset; the result is both the source rectangle in the render target and the
   destination rectangle relative to RB_COPY_DEST_BASE (with predicated tiling D3D moves the base to each
@@ -200,8 +203,9 @@ draws are counted and skipped and resolves fill their destination with the last 
   `ITC_GENERIC_FETCH=0|keep`: no generic vertex parts for patched vertex shaders / never replace
   pipelines drawn with them (`xenos::generic`).
 - `ITC_TEX_MEMO=0`: every texture use looked up in full (no per-frame memo by fetch constant).
-- `ITC_PARTIAL_SET1=0`: write all 96 bindings of every texture set (dummies for the unused ones),
-  not only the draw's textures (descriptorBindingPartiallyBound).
+- `ITC_PARTIAL_SET1=0`: write all 32 bindings of every texture set (dummies for the unused ones),
+  not only the draw's textures (descriptorBindingPartiallyBound). Only without push descriptors.
+- `ITC_PUSH_TEXTURES=0`: texture sets bound per draw (cached across batches), not push descriptors.
 - `ITC_GAPS=1`: counts draws, textures and resolves that hit a known gap (the Left list), logs the
   first of each with its frame and shaders, and adds the counts to the stats line.
 - `ITC_SHADER_CACHE=0`: no `user/cache` (translated shaders, recorded pipelines, Vulkan pipeline
@@ -307,8 +311,9 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
   still use the `pc` dispatch loop (none costly in the races). An optional lower resolution for offscreen passes at 3x/4x (the two 1024x1024 shadow
   maps and the environment map are 4096x4096 at 4x): a quality trade-off, as a setting. CP
   leftovers (notes.md "CP leftovers: texture sets"; race frames ~1.7 ms of CP): the driver (~31%
-  of the CP, by call: descriptor binds 20%, draws 13%, pipeline binds 11%, notes.md "Where the
-  driver time comes from"), PM4 decoding (~13%, less since the reads lost their divisions), memmove
+  of the CP, by call before push descriptors: descriptor binds 20%, draws 13%, pipeline binds 11%,
+  notes.md "Where the driver time comes from"; texture sets are pushed now, notes.md "Textures as
+  push descriptors", and the constant buffers' offsets cost ~3% at most), PM4 decoding (~13%, less since the reads lost their divisions), memmove
   (~5%, mostly the ring's constant blocks; per-constant masks were slower than one range per
   shader, notes.md). Locked instructions on the CP wait for its earlier writes to write-combined memory, so
   removing one mostly moves the wait to the next; the upload ring in cached memory instead is

@@ -73,6 +73,10 @@ pub struct Gpu {
     /// are left unwritten (only what a draw samples is written).
     /// `ITC_PARTIAL_SET1=0` off.
     pub partially_bound: bool,
+    /// VK_KHR_push_descriptor with room for the 32 texture bindings: draws
+    /// push their textures instead of binding cached sets.
+    /// `ITC_PUSH_TEXTURES=0` off.
+    pub push_descriptor: Option<ash::khr::push_descriptor::Device>,
 }
 
 pub const PHYSICAL_SIZE: u64 = 512 << 20;
@@ -131,6 +135,15 @@ impl Gpu {
                 instance.get_physical_device_properties2(physical, &mut p2);
                 gf.graphics_pipeline_library == vk::TRUE && gp.graphics_pipeline_library_fast_linking == vk::TRUE
             };
+            let push_ext = has(ash::khr::push_descriptor::NAME) && std::env::var("ITC_PUSH_TEXTURES").map_or(true, |v| v != "0") && {
+                let mut pp = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut pp);
+                instance.get_physical_device_properties2(physical, &mut p2);
+                pp.max_push_descriptors >= 32
+            };
+            if push_ext {
+                dev_exts.push(ash::khr::push_descriptor::NAME.as_ptr());
+            }
             if pipeline_libraries {
                 dev_exts.push(ash::khr::pipeline_library::NAME.as_ptr());
                 dev_exts.push(ash::ext::graphics_pipeline_library::NAME.as_ptr());
@@ -178,6 +191,7 @@ impl Gpu {
             };
             let uuids = physical_uuids(&instance, physical);
             let memory_fd = fd_ext.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
+            let push_descriptor = push_ext.then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
             let host_memory = if host_ext {
                 let mut hp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
                 let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut hp);
@@ -204,6 +218,7 @@ impl Gpu {
                 uuids,
                 pipeline_libraries,
                 partially_bound,
+                push_descriptor,
             })
         }
     }

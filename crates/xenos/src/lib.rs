@@ -172,9 +172,13 @@ pub mod binding {
     pub const FETCH_CONSTANTS: u32 = 3;
     /// Uniform: `SystemConstants` below.
     pub const SYSTEM: u32 = 4;
-    /// Descriptor set 1: combined image samplers. 1D/2D textures at binding
-    /// `slot`, 3D at `TEX3D + slot`, cube at `TEXCUBE + slot`.
+    /// Descriptor set 1: combined image samplers, one at binding `slot`
+    /// (0..TEX_SLOTS) for each texture fetch slot sampled. In the WGSL 3D
+    /// textures are at `TEX3D + slot` and cubes at `TEXCUBE + slot`; the
+    /// SPIR-V pass moves them to `slot`.
     pub const TEX_SET: u32 = 1;
+    /// Texture fetch slots, and bindings in the texture set.
+    pub const TEX_SLOTS: u32 = 32;
     pub const TEX3D: u32 = 32;
     pub const TEXCUBE: u32 = 64;
 }

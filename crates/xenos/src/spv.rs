@@ -8,6 +8,10 @@
 //!   sampled image, loads it where naga built an `OpSampledImage`, takes
 //!   `OpImage` of it where naga used the bare image (size queries), and
 //!   deletes the sampler variables.
+//! - **One binding per fetch slot.** The WGSL gives 3D and cube textures
+//!   bindings of their own (`binding::TEX3D`, `TEXCUBE`: naga takes one
+//!   variable per binding); the pass puts every texture at its slot, so the
+//!   texture set has 32 bindings (and fits a push descriptor set).
 //! - **Point size.** The VS output at `POINT_SIZE_LOCATION` becomes the
 //!   `PointSize` builtin.
 
@@ -193,6 +197,12 @@ pub(crate) fn post_pass(words: Vec<u32>, stage: Stage) -> Result<Vec<u32>> {
             }
             OP_VARIABLE if samplers.contains(&w[2]) => continue,
             OP_DECORATE | OP_NAME | OP_MEMBER_NAME if samplers.contains(&w[1]) => continue,
+            // One binding per fetch slot, whatever the dimension.
+            OP_DECORATE if w.len() >= 4 && w[2] == DEC_BINDING && textures.contains_key(&w[1]) => {
+                let mut v = w.clone();
+                v[3] %= crate::binding::TEX_SLOTS;
+                out.push(Inst(v));
+            }
             OP_LOAD if samplers.contains(&w[3]) => continue,
             OP_LOAD if textures.contains_key(&w[3]) => {
                 let var = w[3];
