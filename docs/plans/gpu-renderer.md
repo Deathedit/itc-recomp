@@ -310,14 +310,13 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
   that neither kill nor alpha test (early depth test); the 9 dumped pixel shaders with loops
   still use the `pc` dispatch loop (none costly in the races). An optional lower resolution for offscreen passes at 3x/4x (the two 1024x1024 shadow
   maps and the environment map are 4096x4096 at 4x): a quality trade-off, as a setting. CP
-  leftovers (notes.md "CP leftovers: texture sets"; race frames ~1.7 ms of CP): the driver (~31%
-  of the CP, by call before push descriptors: descriptor binds 20%, draws 13%, pipeline binds 11%,
-  notes.md "Where the driver time comes from"; texture sets are pushed now, notes.md "Textures as
-  push descriptors", and the constant buffers' offsets cost ~3% at most), PM4 decoding (~13%, less since the reads lost their divisions), memmove
-  (~5%, mostly the ring's constant blocks; per-constant masks were slower than one range per
-  shader, notes.md). Locked instructions on the CP wait for its earlier writes to write-combined memory, so
-  removing one mostly moves the wait to the next; the upload ring in cached memory instead is
-  slower (notes.md).
+  leftovers (notes.md "CP profile after push descriptors"; race frames ~1.5 ms of CP, 240 held in
+  99.8-100% of attract race frames): spread thin, nothing over ~4% of the CP left to remove. The
+  driver 25% (pipeline binds and draws ~4% each, pushes 2.5%, constant binds 2%, 11% not
+  attributable), draw setup 23% (no line over 2%), PM4 decoding 16%, texture lookups 7.5%, shader
+  lookups on shader changes ~6%, memmove 4%. Locked instructions on the CP wait for its earlier
+  writes to write-combined memory, so removing one mostly moves the wait to the next; the upload
+  ring in cached memory instead is slower (notes.md).
 - 21:9: elements the game anchors to 3D points (none seen in the first race) are narrowed like the
   rest of the UI; 2D drawn into other targets that isn't a screen-space image pasted at most half
   the target's size (the cockpit mirror, "Pasted images" above) would be wide (none seen). Live

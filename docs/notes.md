@@ -1486,3 +1486,28 @@ and set 1 (96 combined image samplers: 2D, 3D and cube for each of the 32 fetch 
   (`combined_image_samplers_in_spirv` now checks both textures land on their slot).
   `gpu::tests::wait_reg_mem_waits_for_memory` fails now and then when the tests run in parallel
   (1 run in 3 here; unrelated to this change).
+
+## CP profile after push descriptors (2026-12-15)
+`perf record -t` on the CP thread, attract mode at 2x 21:9 with warm caches: 6 s of cycles in the
+first race, 6 s of call branches (`-j any_call,u`) in the second. The CP is ~1.5 ms a race frame
+(0.676 ms per 1,000 draws), and the attract races hold 240 in 99.8-100% of race frames.
+
+| part | share of the CP |
+|---|---|
+| NVIDIA driver (with its `feclearexcept` calls in libm) | 25% |
+| draw setup (`draw_with` 18%, `try_draw` 5%) | 23% |
+| PM4 decoding (`execute_buffer`, `set_registers`, type-3 packets, `write_register`) | 16% |
+| texture lookups (`texture`, `texture_lookup`, the per-frame memo's map) | 7.5% |
+| shader lookups when the shaders change (translations, modules, memo drops) | ~6% |
+| memmove (mostly the ring's constant blocks) | 4% |
+| write watch (`mark_written`, `protect`) | 3.5% |
+| render target lookups | 2.6% |
+
+- **The driver by our call** (newest call from `itc` into `libnvidia-glcore` in each branch
+  stack): pipeline binds 14% of its samples, draws 14%, texture pushes 8%, constant binds 7%,
+  resolves ~8%, not attributable 39%. That is ~4%, 4%, 2.5% and 2% of the CP.
+- **`draw_with`** has no hot line: the largest is ~2% of the CP.
+- **Atomics** (`PackBuild::take`'s swap 0.8%, `Arc` counts in the shader memo) are the
+  write-combined wait from "Where the driver time comes from": a locked instruction waits for the
+  CP's earlier writes to the ring, so removing one moves the wait to the next.
+- Nothing left is a large single cost; trims of 1-3% each are within run-to-run noise (~3%).
