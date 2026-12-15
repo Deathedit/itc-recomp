@@ -329,5 +329,4 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
   default): Vulkan's standard sample positions, not the Xenos pattern; depth/stencil overlaps
   convert through the store/load passes.
 - A scene's first frame creates its render targets and scaled surfaces (~13 ms of CP at the
-  first race's start, notes.md "Texture uploads on the GPU"); EDRAM transfers cost ~3 ms of GPU
-  time a race frame (`ITC_NO_EDRAM_SYNC=1` measures it).
+  first race's start, notes.md "Texture uploads on the GPU").

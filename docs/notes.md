@@ -1416,3 +1416,11 @@ Story run to the first race (frames 0-6000, 2x 21:9, warm caches; `ITC_RENDER_TI
   byte-identical to earlier runs, the video frames among them; `ITC_VK_VALIDATION=1` clean through
   the story to the race with seven resolution switches; runtime and xenos tests.
 
+**EDRAM transfers: only off the mirror route** (same day). The Left list had "EDRAM transfers cost
+~3 ms of GPU time a race frame" from 2026-12-03, before the D3D mirror. With the mirror (the
+default) surfaces are images of their own and `rt_sync` returns at once: the attract race has 0
+EDRAM checks, copies or transfers, and the GPU is busy ~2.9 ms a race frame (the 2x colour pass
+33%, resolves 23%). With `ITC_D3D_MIRROR=0` the same race costs 7.2 ms: EDRAM transfers 2.5 ms
+(~9 a frame; 18,850 copied and 152,383 converted over 60 s), lazy copies 1.7 ms. Left as is: only
+that fallback pays it.
+
