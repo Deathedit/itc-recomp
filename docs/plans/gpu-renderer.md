@@ -307,7 +307,7 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
   still use the `pc` dispatch loop (none costly in the races). An optional lower resolution for offscreen passes at 3x/4x (the two 1024x1024 shadow
   maps and the environment map are 4096x4096 at 4x): a quality trade-off, as a setting. CP
   leftovers (notes.md "CP leftovers: texture sets"; race frames ~1.9 ms of CP): the driver (~23%
-  of the CP), PM4 decoding (~13%: `execute_buffer`, `execute_type3`, `set_registers`), memmove
+  of the CP), PM4 decoding (~13%, less since the reads lost their divisions), memmove
   (~5%, mostly the ring's constant blocks; per-constant masks were slower than one range per
   shader, notes.md). Locked instructions on the CP wait for its earlier writes to write-combined memory, so
   removing one mostly moves the wait to the next; the upload ring in cached memory instead is

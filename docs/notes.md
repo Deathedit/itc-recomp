@@ -1351,3 +1351,16 @@ memmove in `draw_with`'s ring writes, most of it the float constant block: 8 KB 
   frames vary run to run, but take one of a few paths; each matched one); `ITC_VK_VALIDATION=1`
   clean through the first attract race; runtime and xenos tests.
 
+**PM4 reads without divisions** (same day). PM4 decoding was ~20% of the CP thread
+(`execute_buffer` 8%, `execute_type3` 5.4%, `set_registers` 4.9%, `write_register` 2.2%). By source
+line, most of it was integer division: `Reader` wrapped its position with `% size` on every dword,
+and `execute_buffer` measured each packet with two more (one line, `used = (pos + size - start) %
+size`, was 41% of `execute_buffer`). Indirect buffers are `dwords + 1` long, so the divisor is no
+power of two. Positions now stay below the size and wrap by a compare; the ring's read and write
+positions are reduced once per segment.
+- **Results** (CP per 1,000 race draws, alternating with the previous commit): 0.791 / 0.796 ms
+  against 0.832 / 0.823, ~4%.
+- **Checks:** all 91 dumped story frames (2380-4180) byte-identical to earlier runs; runtime tests.
+- Also seen: ~1.4% of the CP is `feclearexcept` (libm), called from code without symbols (the
+  NVIDIA driver, by the branch stacks).
+

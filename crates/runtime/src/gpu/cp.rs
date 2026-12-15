@@ -237,10 +237,19 @@ struct Reader {
 }
 
 impl Reader {
+    // Positions stay below `size`, so wrapping is a compare, not a division
+    // (a division per dword was ~8% of the CP thread).
     fn read(&mut self) -> u32 {
         let v = unsafe { crate::memory::ld32(self.base.wrapping_add(self.pos * 4)) };
-        self.pos = (self.pos + 1) % self.size;
+        self.pos += 1;
+        if self.pos == self.size {
+            self.pos = 0;
+        }
         v
+    }
+    /// Dwords from `a` forward to `b`.
+    fn dist(&self, a: u32, b: u32) -> u32 {
+        if b >= a { b - a } else { b + self.size - a }
     }
     /// `out.len()` dwords at once (wrapping at the buffer's end).
     fn read_into(&mut self, out: &mut [u32]) {
@@ -252,11 +261,17 @@ impl Reader {
                 *d = u32::from_be(unsafe { src.add(k).read_unaligned() });
             }
             done += run;
-            self.pos = (self.pos + run as u32) % self.size;
+            self.pos += run as u32;
+            if self.pos == self.size {
+                self.pos = 0;
+            }
         }
     }
     fn skip(&mut self, n: u32) {
-        self.pos = (self.pos + n) % self.size;
+        self.pos += n;
+        if self.pos >= self.size {
+            self.pos = if self.pos - self.size < self.size { self.pos - self.size } else { self.pos % self.size };
+        }
     }
 }
 
@@ -401,7 +416,8 @@ impl Cp {
 
     /// Executes the ring from `read` to `write` (dwords); returns `write`.
     pub fn execute_ring(&mut self, host: &mut dyn Host, ring: u32, dwords: u32, read: u32, write: u32) -> u32 {
-        let mut r = Reader { base: physical_to_guest(physical(ring)), size: dwords, pos: read, end: write };
+        // Reader positions must be below the size (a ring resized since `read`).
+        let mut r = Reader { base: physical_to_guest(physical(ring)), size: dwords, pos: read % dwords, end: write % dwords };
         let t0 = Instant::now();
         self.seg_start = Some(t0);
         let waited = self.seg_end.map_or(0.0, |e| (t0 - e).as_secs_f64() * 1000.0);
@@ -438,9 +454,9 @@ impl Cp {
     fn execute_buffer(&mut self, host: &mut dyn Host, r: &mut Reader) {
         while r.pos != r.end {
             let start = r.pos;
-            let left = (r.end + r.size - start) % r.size;
+            let left = r.dist(start, r.end);
             self.execute_packet(host, r);
-            let used = (r.pos + r.size - start) % r.size;
+            let used = r.dist(start, r.pos);
             if used > left || (used == 0 && r.pos != r.end) {
                 tracing::warn!("[gpu] a packet at dword {start} runs past its buffer's end ({left} dwords left): the rest skipped");
                 r.pos = r.end;
