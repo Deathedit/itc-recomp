@@ -322,8 +322,7 @@ impl Renderer {
                 d.free_memory(t.memory, None);
             }
         }
-        self.set1_cache.clear();
-        self.last_set1 = None;
+        self.retire_set1_cache();
     }
 
     /// A texture that is exactly a current scaled surface: its key at the

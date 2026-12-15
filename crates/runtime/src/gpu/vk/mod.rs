@@ -246,6 +246,8 @@ const RING_SIZE: u64 = 256 << 20;
 const READBACK_SIZE: u64 = 64 << 20;
 /// Sets per descriptor pool (pools are recycled per batch).
 const POOL_SETS: u32 = 256;
+/// Texture sets kept across batches before they're all retired.
+const SET1_CACHE_MAX: usize = 4096;
 const TEX_BINDINGS: u32 = 96;
 
 /// A render target key: EDRAM base, pitch, format (colour format, or
@@ -569,6 +571,13 @@ fn covers(have: (u32, u32), need: (u32, u32)) -> bool {
     need.0 >= need.1 || (have.0 <= need.0 && need.1 <= have.1)
 }
 
+/// `ITC_SET1_KEEP=0`: texture sets are written again in every batch (the
+/// cache is cleared at each submit), not kept across batches.
+fn set1_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ITC_SET1_KEEP").map_or(true, |v| v != "0"))
+}
+
 /// `ITC_STATE_SKIP=0`: every draw binds and sets all its state again.
 fn state_skip() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -711,6 +720,9 @@ pub struct Renderer {
     free_pools: Vec<vk::DescriptorPool>,
     /// Set 1 contents already written in this batch.
     set1_cache: HashMap<Vec<(u32, vk::ImageView, vk::Sampler)>, vk::DescriptorSet>,
+    /// The pools of `set1_cache`'s sets: kept across batches (texture views
+    /// live until a scale change, which retires them all).
+    set1_pools: Vec<vk::DescriptorPool>,
     last_set1: Option<(Vec<(u32, vk::ImageView, vk::Sampler)>, vk::DescriptorSet)>,
     /// What the last draw in this command buffer bound and set (None: unknown).
     last_draw_state: Option<DrawState>,
@@ -1529,6 +1541,7 @@ impl Renderer {
                 batch_pools: Vec::new(),
                 free_pools: Vec::new(),
                 set1_cache: HashMap::default(),
+                set1_pools: Vec::new(),
                 last_set1: None,
                 last_draw_state: None,
                 layouts: HashMap::default(),
@@ -1764,6 +1777,28 @@ impl Renderer {
         Ok(unsafe { self.gpu.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(p).set_layouts(&layouts))? }[0])
     }
 
+    /// A texture set from the pools kept across batches.
+    fn alloc_set1(&mut self) -> Result<vk::DescriptorSet> {
+        let layouts = [self.set1_layout];
+        if let Some(&p) = self.set1_pools.last() {
+            if let Ok(s) = unsafe { self.gpu.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(p).set_layouts(&layouts)) } {
+                return Ok(s[0]);
+            }
+        }
+        let p = self.new_pool()?;
+        self.set1_pools.push(p);
+        Ok(unsafe { self.gpu.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(p).set_layouts(&layouts))? }[0])
+    }
+
+    /// Forgets every cached texture set: their pools go with the batch
+    /// being recorded, reset once the GPU has finished it (and every batch
+    /// before it, which may use them too).
+    pub(super) fn retire_set1_cache(&mut self) {
+        self.batch_pools.extend(self.set1_pools.drain(..));
+        self.set1_cache.clear();
+        self.last_set1 = None;
+    }
+
     fn begin(&mut self) -> Result<()> {
         if self.recording {
             return Ok(());
@@ -1964,8 +1999,9 @@ impl Renderer {
         self.submitted = value;
         self.in_flight.push_back(Batch { value, cmd: self.cmd, pools: std::mem::take(&mut self.batch_pools), ring_end: self.ring.head });
         self.recording = false;
-        self.set1_cache.clear();
-        self.last_set1 = None;
+        if !set1_keep() {
+            self.retire_set1_cache();
+        }
         for b in &mut self.last_blocks {
             b.1 = None;
         }
@@ -2947,7 +2983,10 @@ impl Renderer {
             self.last_set1 = Some((bindings.to_vec(), set));
             return Ok(set);
         }
-        let set = self.alloc_set(self.set1_layout)?;
+        if self.set1_cache.len() >= SET1_CACHE_MAX {
+            self.retire_set1_cache();
+        }
+        let set = self.alloc_set1()?;
         let info = |v, s| [vk::DescriptorImageInfo { sampler: s, image_view: v, image_layout: vk::ImageLayout::GENERAL }];
         fn write(set: vk::DescriptorSet, b: u32, info: &[vk::DescriptorImageInfo; 1]) -> vk::WriteDescriptorSet<'_> {
             vk::WriteDescriptorSet::default().dst_set(set).dst_binding(b).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(info)
@@ -4296,7 +4335,7 @@ impl Drop for Renderer {
             for b in self.in_flight.drain(..) {
                 self.batch_pools.extend(b.pools);
             }
-            for p in self.batch_pools.drain(..).chain(self.free_pools.drain(..)) {
+            for p in self.batch_pools.drain(..).chain(self.free_pools.drain(..)).chain(self.set1_pools.drain(..)) {
                 d.destroy_descriptor_pool(p, None);
             }
             d.destroy_descriptor_pool(self.static_pool, None);

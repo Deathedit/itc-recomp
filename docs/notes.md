@@ -1364,3 +1364,25 @@ positions are reduced once per segment.
 - Also seen: ~1.4% of the CP is `feclearexcept` (libm), called from code without symbols (the
   NVIDIA driver, by the branch stacks).
 
+**Where the driver time comes from** (same day). The driver is ~31-35% of the CP thread. DWARF
+call graphs don't unwind out of it, and plain branch stacks (32 branches) reach our code for only
+~20% of its samples; recording calls only (`perf record -j any_call,u`) reaches it for ~68%. By our
+call site, of the driver's samples: `cmd_bind_descriptor_sets` 20%, `cmd_draw_indexed` 13%,
+`cmd_bind_pipeline` 11%, `allocate_descriptor_sets` 6% and `update_descriptor_sets` 4.5% (the
+texture sets), resolves ~8%, the rest unattributed (each sample counted at the newest call
+from the `itc` binary into `libnvidia-glcore` in its stack, mapped with `addr2line`).
+- **Binds:** ~1,550 a race frame (of ~2,500 draws), over 80% with both new constant offsets and a
+  new texture set, so binding only the set that changed made no difference (~1%, noise; not kept).
+- **Texture sets kept across batches:** the set-1 cache was cleared at every submit (8-12 a race
+  frame), so 600-760 sets a frame were allocated and written again. Texture views live until a
+  scale change, so the sets now come from pools of their own and stay cached across batches. A
+  scale change (`drop_scaled`) or 4,096 cached sets retire them all: the pools go with the batch
+  being recorded and are reset once the GPU has finished it. Race frames now write 0 sets.
+  `ITC_SET1_KEEP=0` clears the cache at each submit as before.
+- **Results:** CP per 1,000 race draws, four pairs alternating on and off: 0.745 / 0.764 / 0.796 /
+  0.731 ms against 0.805 / 0.818 / 0.777 / 0.770, ~4% on average (one pair the other way round:
+  run-to-run noise is about as large as the gain).
+- **Checks:** all 91 dumped story frames (2380-4180) byte-identical to earlier runs;
+  `ITC_VK_VALIDATION=1` clean through the first attract race with seven resolution switches
+  (`ITC_RES_SWITCH`, 1x to 4x, during the race); runtime tests.
+
