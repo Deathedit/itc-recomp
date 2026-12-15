@@ -5,6 +5,45 @@ use anyhow::{Context, Result, anyhow};
 use ash::vk;
 use std::ffi::CStr;
 
+/// Device-local memory for images that live until shutdown, handed out
+/// from 64 MiB blocks (one allocation per texture was ~50 us of the CP
+/// each, and drivers cap the allocation count, often at 4,096).
+#[derive(Default)]
+pub struct Arena {
+    /// Memory type, block, bytes used.
+    blocks: Vec<(u32, vk::DeviceMemory, u64)>,
+}
+
+impl Arena {
+    const BLOCK: u64 = 64 << 20;
+
+    /// Memory for `req` at an offset, or None when it's large enough for an
+    /// allocation of its own (over a quarter of a block).
+    fn alloc(&mut self, gpu: &Gpu, req: &vk::MemoryRequirements, ty: u32) -> Result<Option<(vk::DeviceMemory, u64)>> {
+        if req.size > Self::BLOCK / 4 {
+            return Ok(None);
+        }
+        for b in self.blocks.iter_mut().rev().filter(|b| b.0 == ty) {
+            let at = b.2.next_multiple_of(req.alignment.max(1));
+            if at + req.size <= Self::BLOCK {
+                b.2 = at + req.size;
+                return Ok(Some((b.1, at)));
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let memory = unsafe { gpu.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(Self::BLOCK).memory_type_index(ty), None)? };
+        self.blocks.push((ty, memory, req.size));
+        tracing::debug!("[vk] texture memory block {} (type {ty}): {:.2} ms", self.blocks.len(), t0.elapsed().as_secs_f64() * 1e3);
+        Ok(Some((memory, 0)))
+    }
+
+    pub fn free(&mut self, d: &ash::Device) {
+        for (_, m, _) in self.blocks.drain(..) {
+            unsafe { d.free_memory(m, None) };
+        }
+    }
+}
+
 pub struct Gpu {
     _entry: ash::Entry,
     pub instance: ash::Instance,
@@ -359,6 +398,49 @@ impl Gpu {
         extra: vk::ImageCreateFlags,
     ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
         self.image_samples(ty, format, w, h, depth, layers, levels, usage, view_type, extra, vk::SampleCountFlags::TYPE_1)
+    }
+
+    /// A single-sample image for a texture, with no view: memory from the
+    /// arena (the returned memory is null then) or its own allocation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn texture_image(
+        &self,
+        arena: &mut Arena,
+        ty: vk::ImageType,
+        format: vk::Format,
+        w: u32,
+        h: u32,
+        depth: u32,
+        layers: u32,
+        levels: u32,
+        usage: vk::ImageUsageFlags,
+        flags: vk::ImageCreateFlags,
+    ) -> Result<(vk::Image, vk::DeviceMemory)> {
+        unsafe {
+            let d = &self.device;
+            let image = d.create_image(
+                &vk::ImageCreateInfo::default()
+                    .flags(flags)
+                    .image_type(ty)
+                    .format(format)
+                    .extent(vk::Extent3D { width: w, height: h, depth })
+                    .mip_levels(levels)
+                    .array_layers(layers)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(usage),
+                None,
+            )?;
+            let req = d.get_image_memory_requirements(image);
+            let mt = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::empty())?;
+            if let Some((memory, offset)) = arena.alloc(self, &req, mt)? {
+                d.bind_image_memory(image, memory, offset)?;
+                return Ok((image, vk::DeviceMemory::null()));
+            }
+            let memory = d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None)?;
+            d.bind_image_memory(image, memory, 0)?;
+            Ok((image, memory))
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

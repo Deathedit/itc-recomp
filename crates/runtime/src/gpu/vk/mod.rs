@@ -794,6 +794,8 @@ pub struct Renderer {
     rts: HashMap<RtKey, RenderTarget>,
     pass: Option<PassKey>,
     textures: HashMap<TexKey, Texture>,
+    /// Memory of the unscaled textures (they live until shutdown).
+    tex_arena: device::Arena,
     samplers: HashMap<SamplerKey, vk::Sampler>,
     dummy: [(vk::Image, vk::DeviceMemory, vk::ImageView); 3],
     dummy_sampler: vk::Sampler,
@@ -1583,6 +1585,7 @@ impl Renderer {
                 rts: HashMap::default(),
                 pass: None,
                 textures: HashMap::default(),
+                tex_arena: device::Arena::default(),
                 samplers: HashMap::default(),
                 dummy,
                 dummy_sampler,
@@ -2626,7 +2629,8 @@ impl Renderer {
             if any_resolved && covered && self.gpu_untile_ok(&layout) {
                 self.ensure_texture(key, &t, &layout, signed)?;
                 let g = watch_texture(self);
-                self.untile_on_gpu(key, &t, &layout)?;
+                let shadow = self.resolve_cs.as_ref().unwrap().shadow;
+                self.untile_on_gpu(key, &t, &layout, shadow)?;
                 if let Some(tex) = self.textures.get_mut(&key) {
                     tex.hash = None;
                     tex.watch_gen = g;
@@ -2662,16 +2666,48 @@ impl Renderer {
                         tex.watch_gen = 0;
                     }
                 }
+                let direct = !any_resolved && direct_untile_on() && self.gpu_untile_ok(&layout);
                 match self.textures.get_mut(&key) {
                     Some(tex) if tex.hash == Some(hash) => {}
                     // Loaded on the GPU from what these bytes now hold.
                     Some(tex) if tex.hash.is_none() && !cpu_dirty => tex.hash = Some(hash),
+                    // Written by the CPU, in a format the untile shader
+                    // loads: untiled on the GPU straight from guest memory
+                    // (as the Xenos reads it, when the batch runs).
+                    _ if direct => {
+                        let tc = std::time::Instant::now();
+                        let new = !self.textures.contains_key(&key);
+                        self.ensure_texture(key, &t, &layout, signed)?;
+                        let tw = std::time::Instant::now();
+                        let physical = self.physical;
+                        self.untile_on_gpu(key, &t, &layout, physical)?;
+                        if tex_log() {
+                            tracing::info!(
+                                "[vk] TEXLOG frame {} GPU {}x{} levels {} bytes 0 new {} convert 0 create {:.3} upload {:.3}",
+                                self.frame, t.width, t.height, layout.levels.len(), new,
+                                (tw - tc).as_secs_f64() * 1e3, tw.elapsed().as_secs_f64() * 1e3
+                            );
+                        }
+                        if let Some(tex) = self.textures.get_mut(&key) {
+                            tex.hash = Some(hash);
+                        }
+                    }
                     _ => {
                         let tu = std::time::Instant::now();
                         let (data, subs) = texture::convert(&t, &layout);
                         self.frame_stats.us_untile += tu.elapsed().as_micros() as u64;
+                        let tc = std::time::Instant::now();
+                        let new = !self.textures.contains_key(&key);
                         self.ensure_texture(key, &t, &layout, signed)?;
+                        let tw = std::time::Instant::now();
                         self.upload_texture(key, &t, &layout, &data, &subs)?;
+                        if tex_log() {
+                            tracing::info!(
+                                "[vk] TEXLOG frame {} {:?} {}x{} levels {} bytes {} new {} convert {:.3} create {:.3} upload {:.3}",
+                                self.frame, layout.info.convert, t.width, t.height, layout.levels.len(), data.len(), new,
+                                (tc - tu).as_secs_f64() * 1e3, (tw - tc).as_secs_f64() * 1e3, tw.elapsed().as_secs_f64() * 1e3
+                            );
+                        }
                         if let Some(tex) = self.textures.get_mut(&key) {
                             tex.hash = Some(hash);
                         }
@@ -2762,19 +2798,25 @@ impl Renderer {
         } else {
             (vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, vk::ImageCreateFlags::empty())
         };
-        let (image, memory, view) = self.gpu.image_flags(
-            ty,
-            host_vk_format(host),
-            t.width,
-            t.height,
-            depth,
-            layers,
-            levels,
-            usage,
-            if view_type == vk::ImageViewType::TYPE_2D && layers > 1 { vk::ImageViewType::TYPE_2D_ARRAY } else { view_type },
-            flags,
-        )?;
-        unsafe { self.gpu.device.destroy_image_view(view, None) };
+        let (image, memory) = if key.scale.is_one() && texture_arena_on() {
+            let cube = if view_type == vk::ImageViewType::CUBE { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() };
+            self.gpu.texture_image(&mut self.tex_arena, ty, host_vk_format(host), t.width, t.height, depth, layers, levels, usage, flags | cube)?
+        } else {
+            let (image, memory, view) = self.gpu.image_flags(
+                ty,
+                host_vk_format(host),
+                t.width,
+                t.height,
+                depth,
+                layers,
+                levels,
+                usage,
+                if view_type == vk::ImageViewType::TYPE_2D && layers > 1 { vk::ImageViewType::TYPE_2D_ARRAY } else { view_type },
+                flags,
+            )?;
+            unsafe { self.gpu.device.destroy_image_view(view, None) };
+            (image, memory)
+        };
         let b = [vk::ImageMemoryBarrier::default()
             .image(image)
             .old_layout(vk::ImageLayout::UNDEFINED)
@@ -2860,14 +2902,16 @@ impl Renderer {
         Ok(())
     }
 
-    /// Whether the untile shader can load this texture from the shadow.
+    /// Whether the untile shader can load this texture (from the shadow,
+    /// or guest memory).
     fn gpu_untile_ok(&self, layout: &texture::Layout) -> bool {
         let i = &layout.info;
-        let convert_ok = i.convert == texture::Convert::Copy || matches!(i.convert, texture::Convert::Depth24Unorm | texture::Convert::Depth24Float);
-        if self.resolve_cs.is_none() || layout.volume || !convert_ok || !matches!(i.bpb, 4 | 8 | 16) {
+        let depth = matches!(i.convert, texture::Convert::Depth24Unorm | texture::Convert::Depth24Float);
+        let copy_ok = i.convert == texture::Convert::Copy && (matches!(i.bpb, 4 | 8 | 16) || (matches!(i.bpb, 1 | 2) && untile_small_on()));
+        if self.resolve_cs.is_none() || layout.volume || !(copy_ok || (depth && i.bpb == 4)) {
             return false;
         }
-        let bytes: u64 = layout.levels.iter().map(|l| (l.width_blocks as u64 * l.height_blocks as u64 * i.bpb as u64).next_multiple_of(256)).sum();
+        let bytes: u64 = layout.levels.iter().map(|l| untile_bytes(l, i.bpb)).sum();
         bytes * layout.slices as u64 <= UNTILE_SCRATCH
     }
 
@@ -2906,7 +2950,7 @@ impl Renderer {
 
     /// Untiles every subresource from the shadow into the scratch rows on
     /// the GPU, then copies them into the image.
-    fn untile_on_gpu(&mut self, key: TexKey, t: &TextureFetch, layout: &texture::Layout) -> Result<()> {
+    fn untile_on_gpu(&mut self, key: TexKey, t: &TextureFetch, layout: &texture::Layout, src: vk::Buffer) -> Result<()> {
         let count = layout.levels.len() as u64 * layout.slices as u64;
         self.ensure_ring(count * (self.ubo_align + 64))?;
         self.begin()?;
@@ -2935,7 +2979,7 @@ impl Renderer {
                     endian: t.endian,
                     log_bpb: i.bpb.trailing_zeros(),
                     dst_word: (offset / 4) as u32,
-                    row_blocks: level.width_blocks,
+                    row_blocks: untile_row_blocks(level, i.bpb),
                     convert: match i.convert {
                         texture::Convert::Depth24Unorm => 1,
                         texture::Convert::Depth24Float => 2,
@@ -2943,11 +2987,11 @@ impl Renderer {
                     },
                 };
                 self.mark(passes::Label::TextureUntile);
-                self.dispatch_untile(&params)?;
+                self.dispatch_untile_from(&params, src)?;
                 regions.push(
                     vk::BufferImageCopy::default()
                         .buffer_offset(offset)
-                        .buffer_row_length(level.width_blocks * i.block_w)
+                        .buffer_row_length(untile_row_blocks(level, i.bpb) * i.block_w)
                         .buffer_image_height(level.height_blocks * i.block_h)
                         .image_subresource(
                             vk::ImageSubresourceLayers::default()
@@ -2958,7 +3002,7 @@ impl Renderer {
                         )
                         .image_extent(Self::level_extent(t, layout, li as u32)),
                 );
-                offset += (level.width_blocks as u64 * level.height_blocks as u64 * i.bpb as u64).next_multiple_of(256);
+                offset += untile_bytes(level, i.bpb);
             }
         }
         self.barrier();
@@ -4323,6 +4367,7 @@ impl Drop for Renderer {
                 d.destroy_image(t.image, None);
                 d.free_memory(t.memory, None);
             }
+            self.tex_arena.free(d);
             for (img, mem, view) in self.dummy {
                 d.destroy_image_view(view, None);
                 d.destroy_image(img, None);
@@ -4357,6 +4402,44 @@ impl Drop for Renderer {
 /// ITC_RENDER_TIMERS=1: the frame line splits draw time into indices,
 /// constants, set 1 and recording (off by default: ~0.5 ms of clock reads a
 /// race frame).
+/// A level's row in the untile output, in blocks: whole words (blocks of
+/// 1 or 2 bytes are packed 4 or 2 to a word).
+fn untile_row_blocks(level: &texture::Level, bpb: u32) -> u32 {
+    level.width_blocks.next_multiple_of((4 / bpb).max(1))
+}
+
+/// A level slice's bytes in the untile output (256-aligned).
+fn untile_bytes(level: &texture::Level, bpb: u32) -> u64 {
+    (untile_row_blocks(level, bpb) as u64 * level.height_blocks as u64 * bpb as u64).next_multiple_of(256)
+}
+
+/// `ITC_UNTILE_SMALL=0`: textures with 1 or 2 bytes a block are untiled on
+/// the CPU, not by the untile shader.
+fn untile_small_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ITC_UNTILE_SMALL").map_or(true, |v| v != "0"))
+}
+
+/// `ITC_TEXTURE_ARENA=0`: every texture gets an allocation of its own.
+fn texture_arena_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ITC_TEXTURE_ARENA").map_or(true, |v| v != "0"))
+}
+
+/// `ITC_DIRECT_UNTILE=0`: textures the CPU wrote are untiled on the CPU,
+/// not on the GPU from guest memory.
+fn direct_untile_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ITC_DIRECT_UNTILE").map_or(true, |v| v != "0"))
+}
+
+/// `ITC_TEX_LOG=1`: a line per texture load (format, size, CPU convert,
+/// image creation and upload recording times), for upload bursts.
+fn tex_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ITC_TEX_LOG").is_ok_and(|v| v != "0"))
+}
+
 fn fine_timers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("ITC_RENDER_TIMERS").is_ok_and(|v| v != "0"))
@@ -4491,6 +4574,88 @@ mod tests {
         heap::physical().free(dest);
         heap::physical().free(expect);
         heap::physical().free(verts);
+    }
+
+    /// The untile shader reading guest memory matches the CPU untile for
+    /// 1, 2, 4, 8 and 16 bytes a block, tiled and linear, every endian
+    /// mode, and widths whose rows don't fill whole words. Skipped without a
+    /// Vulkan device that imports host memory.
+    #[test]
+    fn gpu_untile_matches_the_cpu() {
+        use super::texture::fmt;
+        use crate::heap;
+        use crate::memory::physical;
+        crate::memory::init().unwrap();
+        let mut r = match Renderer::new() {
+            Ok(r) if r.resolve_cs.is_some() && r.imported => r,
+            _ => {
+                eprintln!("no Vulkan renderer with host import: skipped");
+                return;
+            }
+        };
+        let size = 256 * 1024;
+        let (src, dest) = (heap::physical().alloc(size, 0x1000), heap::physical().alloc(size, 0x1000));
+        for format in [fmt::K_8, fmt::K_8_8, fmt::K_16, fmt::K_8_8_8_8, fmt::K_DXT1, fmt::K_DXT4_5] {
+            for (w, h) in [(37, 19), (64, 32), (130, 7)] {
+                for tiled in [true, false] {
+                    for endian in 0..4 {
+                        let mut t = TextureFetch::decode(&[0; 6]);
+                        t.format = format;
+                        t.tiled = tiled;
+                        t.endian = endian;
+                        t.base = physical(src);
+                        (t.width, t.height, t.depth, t.dimension) = (w, h, 1, 1);
+                        t.pitch = w.next_multiple_of(32);
+                        (t.mip_min, t.mip_max, t.packed_mips) = (0, 0, false);
+                        let layout = texture::layout(&t).unwrap();
+                        let (level, info) = (layout.levels[0], layout.info);
+                        assert!(r.gpu_untile_ok(&layout), "format {format}");
+                        for i in 0..size {
+                            unsafe { crate::memory::slice_mut(src, size as usize)[i as usize] = (i * 13 + i / 251 + format) as u8 };
+                            unsafe { crate::memory::slice_mut(dest, size as usize)[i as usize] = 0xEE };
+                        }
+                        let (cpu, subs) = texture::convert(&t, &layout);
+                        r.begin().unwrap();
+                        r.end_pass();
+                        r.barrier();
+                        let (scratch, pipeline) = {
+                            let c = r.resolve_cs.as_ref().unwrap();
+                            (c.scratch, c.untile_pipeline)
+                        };
+                        unsafe { r.gpu.device.cmd_bind_pipeline(r.cmd, vk::PipelineBindPoint::COMPUTE, pipeline) };
+                        let params = UntileParams {
+                            src_word: level.address / 4,
+                            pitch: level.pitch_blocks,
+                            width: level.width_blocks,
+                            height: level.height_blocks,
+                            off_x: level.offset_x,
+                            off_y: level.offset_y,
+                            tiled: tiled as u32,
+                            endian,
+                            log_bpb: info.bpb.trailing_zeros(),
+                            dst_word: 0,
+                            row_blocks: untile_row_blocks(&level, info.bpb),
+                            convert: 0,
+                        };
+                        let physical_buffer = r.physical;
+                        r.dispatch_untile_from(&params, physical_buffer).unwrap();
+                        r.barrier();
+                        let bytes = untile_bytes(&level, info.bpb);
+                        r.copy_to_guest(scratch, &[vk::BufferCopy { src_offset: 0, dst_offset: physical(dest) as u64, size: bytes }]);
+                        r.flush();
+                        let got = unsafe { crate::memory::slice(dest, bytes as usize) };
+                        let stride = (untile_row_blocks(&level, info.bpb) * info.bpb) as usize;
+                        let row = (level.width_blocks * info.bpb) as usize;
+                        for y in 0..level.height_blocks as usize {
+                            let want = &cpu[subs[0].offset + y * row..][..row];
+                            assert_eq!(&got[y * stride..][..row], want, "format {format} {w}x{h} tiled {tiled} endian {endian}: block row {y}");
+                        }
+                    }
+                }
+            }
+        }
+        heap::physical().free(src);
+        heap::physical().free(dest);
     }
 
     /// EDRAM transfers and multisampled resolves: an 80x32 k_8_8_8_8 target

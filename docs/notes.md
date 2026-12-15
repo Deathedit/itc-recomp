@@ -1386,3 +1386,33 @@ from the `itc` binary into `libnvidia-glcore` in its stack, mapped with `addr2li
   `ITC_VK_VALIDATION=1` clean through the first attract race with seven resolution switches
   (`ITC_RES_SWITCH`, 1x to 4x, during the race); runtime tests.
 
+## Texture uploads on the GPU (2026-12-15)
+Story run to the first race (frames 0-6000, 2x 21:9, warm caches; `ITC_RENDER_TIMERS=1`, and
+`ITC_TEX_LOG=1` for a line per load). Texture loads cost the CP 3.6 s over the run, and up to
+~19 ms in one frame at the start of the race (65-120 new textures a frame).
+- **Where it went:** nearly all in `texture::convert` for same-format (`Copy`) textures: untile
+  and endian swap one block at a time, ~512 MB/s; 1.26 GB of loads in frames 2000-6000. A third
+  of it was a video's three 8-bit planes, re-uploaded every frame (~7 ms a frame, ~200 MB/s for
+  1-byte blocks). Creating each image was ~50 us more: an allocation of its own, plus a view made
+  and destroyed at once.
+- **Untiled on the GPU from guest memory:** with guest memory imported (the resolve compute
+  path), a texture the CPU wrote, in a format the untile shader loads, is untiled by it straight
+  from guest memory when the batch runs, as the Xenos reads textures at draw time; the CP only
+  hashes it. The shader now also takes 1- and 2-byte blocks (one invocation packs a word, rows
+  padded to whole words). `ITC_DIRECT_UNTILE=0` and `ITC_UNTILE_SMALL=0` turn these off.
+- **Texture memory from an arena:** unscaled textures live until shutdown, so their memory comes
+  from 64 MiB blocks (bump allocation; over 16 MiB gets its own), without the throwaway view;
+  drivers also cap the allocation count, often at 4,096. Two blocks for the whole story run.
+  `ITC_TEXTURE_ARENA=0` gives every texture its own allocation.
+- **Results** (same run): texture CP time 3,616 → 190 ms (hashing 152 of it); frames with over
+  2 ms of texture work 939 → 5. The race-start burst (frames 3165-3195): 65-69 → 21-28 ms, worst
+  frame 18-19 → 4-9 ms. 413 new images there: creation 19.8 → 1.2 ms. Attract races: slow frames
+  from texture uploads 7 → 0 over two runs each, CP per 1,000 race draws 0.730 / 0.722 → 0.708 /
+  0.712 ms, no GPU-bound frames.
+- **Left at the race start:** its first frame (3172) still spends ~13 ms outside textures,
+  creating the scene's render targets and scaled surfaces (dedicated allocations).
+- **Checks:** a GPU test (`gpu_untile_matches_the_cpu`: 1-16 bytes a block, tiled and linear,
+  every endian mode, widths not filling words) against the CPU untile; all 91 dumped story frames
+  byte-identical to earlier runs, the video frames among them; `ITC_VK_VALIDATION=1` clean through
+  the story to the race with seven resolution switches; runtime and xenos tests.
+

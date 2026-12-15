@@ -389,8 +389,9 @@ pub fn resolve_depth_image_cs(ms: bool) -> Result<Vec<u32>> {
 /// Texture untile: one invocation per block of a level slice; reads the
 /// device-local copy of guest memory (where resolves leave their output),
 /// swaps and untiles, and writes tight rows for vkCmdCopyBufferToImage.
-/// Same-format textures with 4, 8 or 16 bytes per block, and 24-bit depth
-/// to float (`convert` 1 unorm, 2 20e4).
+/// Same-format textures with 1, 2, 4, 8 or 16 bytes per block (1 and 2:
+/// an invocation packs one output word, rows padded to whole words), and
+/// 24-bit depth to float (`convert` 1 unorm, 2 20e4).
 const UNTILE_CS: &str = r#"
 struct Params {
     src_word: u32,
@@ -429,8 +430,32 @@ fn tiled_offset(x: i32, y: i32, width: i32, log_bpb: u32) -> i32 {
     return bytes >> log_bpb;
 }
 
+fn block_at(x: u32, y: u32) -> u32 {
+    if (p.tiled != 0u) {
+        return u32(tiled_offset(i32(x), i32(y), i32(p.pitch), p.log_bpb));
+    }
+    return y * p.pitch + x;
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (p.log_bpb < 2u) {
+        // 1 or 2 bytes a block: `per` blocks to one output word.
+        let per = 4u >> p.log_bpb;
+        let bits = 8u << p.log_bpb;
+        let x0 = id.x * per;
+        if (x0 >= p.width || id.y >= p.height) { return; }
+        var word = 0u;
+        for (var j = 0u; j < per; j++) {
+            if (x0 + j < p.width) {
+                let byte = block_at(x0 + j + p.off_x, id.y + p.off_y) << p.log_bpb;
+                let w = swap_endian(src[p.src_word + (byte >> 2u)], p.endian);
+                word |= ((w >> ((byte & 3u) * 8u)) & ((1u << bits) - 1u)) << (j * bits);
+            }
+        }
+        dst[p.dst_word + (id.y * p.row_blocks + x0) / per] = word;
+        return;
+    }
     if (id.x >= p.width || id.y >= p.height) { return; }
     let gx = id.x + p.off_x;
     let gy = id.y + p.off_y;
