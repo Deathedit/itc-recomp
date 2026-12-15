@@ -307,14 +307,15 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
 | GPU idle between batches (2x) | ~1.0 ms a frame | ~0.5 |
 
 ## Left
+- **Frame dumps and the host present at 4x 21:9** (2026-12-15): the present's host path (frame
+  dumps, or no shared image) untiles the frame into the 64 MiB untile scratch, and a 4x 21:9 frame
+  (6720x2880, 77 MB) doesn't fit: validation reports the copy (`VUID-vkCmdCopyBuffer-size-00115`)
+  and the dump's bottom rows are lost. The window's shared-image path reads the scaled surface
+  directly and isn't affected.
 - **Performance ideas** (2026-12-14): at the 240 limit, frame by frame inside the attract races,
   2x 21:9 holds 240 in 96-99% of frames; the misses left are CP-bound (CP busy over 4 ms,
   ~1 ms over each; notes.md "Frames that miss 240"). The 9 dumped pixel shaders with loops
-  still use the `pc` dispatch loop (none costly in the races). An optional lower resolution for offscreen passes at 3x/4x, a quality trade-off as a
-  setting: at 4x 21:9 the square targets (1024x1024 shadow map depth and colour, 512x512) cost
-  ~1.1 ms of a ~5.9 ms GPU frame, passes and resolves together; drawn at 2x they'd save
-  ~0.8 ms of it. Needs
-  a scale per target (draws, resolves and scaled surfaces use the one global scale now). CP
+  still use the `pc` dispatch loop (none costly in the races). CP
   leftovers (notes.md "CP profile after push descriptors"; race frames ~1.5 ms of CP, 240 held in
   99.8-100% of attract race frames): spread thin, nothing over ~4% of the CP left to remove. The
   driver 25% (pipeline binds and draws ~4% each, pushes 2.5%, constant binds 2%, 11% not

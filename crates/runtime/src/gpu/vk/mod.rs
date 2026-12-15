@@ -41,7 +41,7 @@ use device::Gpu;
 use super::fx::{HashMap, HashSet};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// The overlay's Settings > MSAA: true = the game's sample counts (2X/4X),
 /// false = every target 1x. The renderer applies a change at the next frame
@@ -806,6 +806,9 @@ pub struct Renderer {
     /// `d3d::SURFACE_GEN` when the targets were last checked against the
     /// game's surfaces.
     surface_gen: u64,
+    /// The most resolution scale of the shadow and reflection targets
+    /// (Settings > Shadows / Reflections), as applied.
+    detail: (u32, u32),
     /// Memory of the unscaled textures (they live until shutdown).
     tex_arena: device::Arena,
     samplers: HashMap<SamplerKey, vk::Sampler>,
@@ -1605,6 +1608,7 @@ impl Renderer {
                 textures: HashMap::default(),
                 tex_arena: device::Arena::default(),
                 surface_gen: 0,
+                detail: detail_wanted(),
                 samplers: HashMap::default(),
                 dummy,
                 dummy_sampler,
@@ -2076,6 +2080,18 @@ impl Renderer {
         (key.pitch.clamp(1, 8192), rows.clamp(16, 4096))
     }
 
+    /// The scale a new target `key` is drawn at: the frame's, or lower for
+    /// targets a setting draws at a lower resolution (`ITC_TARGET_RES`).
+    fn target_scale(&self, key: &RtKey) -> Scale {
+        let cap = match target_res_env().iter().find(|(k, _)| k == key) {
+            Some(&(_, r)) => r,
+            None if SHADOW_TARGETS.contains(key) => self.detail.0,
+            None if REFLECTION_TARGETS.contains(key) => self.detail.1,
+            None => u32::MAX,
+        };
+        if cap < self.scale.y { Scale::new(cap.max(1), self.scale.x32 / self.scale.y) } else { self.scale }
+    }
+
     /// At a frame's end: targets shorter than a surface the game has since
     /// made at their placement are dropped (made again, taller, at their next
     /// use). Waits for the GPU once; contents aren't carried over (the game
@@ -2084,6 +2100,21 @@ impl Renderer {
     /// clipped to the old height.
     fn grow_targets(&mut self) -> Result<()> {
         let short: Vec<RtKey> = self.rts.iter().filter(|(k, rt)| rt.height < Self::rt_size(k).1).map(|(k, _)| *k).collect();
+        self.drop_targets(&short, "made taller for new surfaces")
+    }
+
+    /// At a frame's end, after Shadows or Reflections changed: their targets
+    /// at another scale than the setting's are dropped (made again at the
+    /// new one at their next use; the game draws them every frame).
+    fn rescale_targets(&mut self) -> Result<()> {
+        let keys: Vec<RtKey> = self.rts.iter().filter(|(k, rt)| rt.scale != self.target_scale(k)).map(|(k, _)| *k).collect();
+        self.drop_targets(&keys, "dropped for the Shadows/Reflections setting")
+    }
+
+    /// Drops the targets `keys` after one GPU wait (made again at their next
+    /// use; contents aren't kept).
+    fn drop_targets(&mut self, keys: &[RtKey], why: &str) -> Result<()> {
+        let short = keys;
         if short.is_empty() {
             return Ok(());
         }
@@ -2106,7 +2137,7 @@ impl Renderer {
                 d.free_memory(rt.memory, None);
             }
         }
-        tracing::info!("[vk] {} render targets made taller for new surfaces ({short:X?}) in {:.1} ms", old.len(), t0.elapsed().as_secs_f64() * 1000.0);
+        tracing::info!("[vk] {} render targets {why} ({short:X?}) in {:.1} ms", old.len(), t0.elapsed().as_secs_f64() * 1000.0);
         Ok(())
     }
 
@@ -2207,7 +2238,7 @@ impl Renderer {
         if !self.rts.contains_key(&key) {
             let t0 = std::time::Instant::now();
             let (w, h) = Self::rt_size(&key);
-            let scale = self.scale;
+            let scale = self.target_scale(&key);
             let max = self.gpu.limits.max_image_dimension2_d;
             if scale.w(w) > max || scale.h(h) > max {
                 return Err(anyhow!("render target {key:X?} at {scale} ({}x{}) is over the device's {max}", scale.w(w), scale.h(h)));
@@ -3418,10 +3449,15 @@ impl Renderer {
 
         // Pipeline.
         let first = pass.colors.iter().flatten().chain(pass.depth.iter()).next().copied().unwrap();
-        let (tw, th, samples) = {
+        let (tw, th, samples, pass_scale) = {
             let rt = &self.rts[&first];
-            (rt.width, rt.height, rt.samples)
+            (rt.width, rt.height, rt.samples, rt.scale)
         };
+        // A depth target at a higher scale than the colour is fine (the pass
+        // uses its top left); a lower one clips the pass.
+        if pass.colors.iter().flatten().chain(pass.depth.iter()).any(|k| self.rts[k].scale.y < pass_scale.y) {
+            self.log_once(format!("a pass has a target at a lower scale than its first ({pass:?}): clipped"));
+        }
         let pkey = PipelineKey { vs: vs_id, ps: ps_id, topology, colors, masks, blend, depth: depth_format, samples };
         let (pipeline, generic_push) = match &self.pipeline_memo {
             Some((k, p, g)) if *k == pkey => (*p, g.clone()),
@@ -3471,13 +3507,13 @@ impl Renderer {
             point_size: ((regs[regs::PA_SU_POINT_SIZE as usize] & 0xFFFF) as f32 / 8.0).max(1.0),
             // Point sprites are sized against this: wider in x by the frame's
             // x/y scale ratio, so they stay square in a 21:9 frame.
-            target_size: [vw as f32 * (self.scale.x() / self.scale.y as f32), vh as f32],
+            target_size: [vw as f32 * (pass_scale.x() / pass_scale.y as f32), vh as f32],
             _pad: [0.0; 2],
             color_exp_scale: exp_scale,
             color_clamp: clamps,
             point_size_xy: point_xy,
             point_minmax,
-            res_scale: [self.scale.x(), self.scale.y as f32],
+            res_scale: [pass_scale.x(), pass_scale.y as f32],
             ui_squeeze,
             scaled_textures: self.scaled_slots,
             ui_centre: squeeze.map_or(0.0, |(_, c, _)| c),
@@ -3662,7 +3698,7 @@ impl Renderer {
         let (x0, y0) = (x0.max(ax0).clamp(0, tw as i32), y0.max(ay0).clamp(0, th as i32));
         let (x1, y1) = (x1.min(ax1).clamp(x0, tw as i32), y1.min(ay1).clamp(y0, th as i32));
         // The image's pixels from here on (the resolution scale).
-        let sc_ = self.scale;
+        let sc_ = pass_scale;
         let (svw, svh) = (sc_.w(vw), sc_.h(vh));
         if self.tracked_pass != Some(pass) {
             self.flush_tracked_pass();
@@ -3913,11 +3949,11 @@ impl Renderer {
                 self.dirty = true;
                 self.barrier();
             }
-            let scaled = !self.scale.is_one() && log_bpp >= 2 && watch::enabled();
+            let scaled = !self.rts[&src_key].scale.is_one() && log_bpp >= 2 && watch::enabled();
             let mut one = params;
             one.point = (scaled && !resolve_average()) as u32;
             self.dispatch_resolve(&one, shadow, src_key, depth, samples)?;
-            if !self.scale.is_one() {
+            if !self.rts[&src_key].scale.is_one() {
                 self.scaled_resolve(&params, start, end, height, src_key, depth, samples)?;
             }
             watch::mark_written(start, end);
@@ -4293,6 +4329,15 @@ impl Backend for Renderer {
                 self.log_once(format!("MSAA switch failed: {e:#}"));
             }
         }
+        detail_switch_schedule(frame);
+        let detail = detail_wanted();
+        if detail != self.detail {
+            tracing::info!("[vk] shadows at most {}x, reflections at most {}x (frame {frame})", detail.0.min(MAX_SCALE), detail.1.min(MAX_SCALE));
+            self.detail = detail;
+            if let Err(e) = self.rescale_targets() {
+                self.log_once(format!("Shadows/Reflections switch failed: {e:#}"));
+            }
+        }
         let surfaces = crate::d3d::SURFACE_GEN.load(std::sync::atomic::Ordering::Acquire);
         if surfaces != self.surface_gen {
             self.surface_gen = surfaces;
@@ -4527,6 +4572,92 @@ fn push_textures(push: &ash::khr::push_descriptor::Device, cmd: vk::CommandBuffe
     if n > 0 {
         unsafe { push.cmd_push_descriptor_set(cmd, vk::PipelineBindPoint::GRAPHICS, layout, xenos::binding::TEX_SET, &writes[..n]) };
     }
+}
+
+/// Settings > Shadows: the shadow maps' targets (1024x1024 depth and colour)
+/// and the 512x512 ones drawn with them, by EDRAM placement.
+const SHADOW_TARGETS: [RtKey; 5] = [
+    RtKey { base: 0, pitch: 0x410, format: 0x101, msaa: 0 },
+    RtKey { base: 0x340, pitch: 0x410, format: 0x101, msaa: 0 },
+    RtKey { base: 0, pitch: 0x410, format: 0, msaa: 0 },
+    RtKey { base: 0, pitch: 0x230, format: 0, msaa: 0 },
+    RtKey { base: 0xE0, pitch: 0x230, format: 0x101, msaa: 0 },
+];
+/// Settings > Reflections: the cars' reflection map (256x256 4X, 16-bit
+/// float). Its depth target is the minimap's too, so it keeps the frame's
+/// scale (a larger depth target is fine).
+const REFLECTION_TARGETS: [RtKey; 1] = [RtKey { base: 0, pitch: 0x118, format: 3, msaa: 2 }];
+
+static SHADOW_SETTING: AtomicU32 = AtomicU32::new(u32::MAX);
+static REFLECTION_SETTING: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Settings > Shadows and Reflections: the most resolution scale of their
+/// targets (`Detail::cap`), applied at the next frame boundary.
+pub fn set_detail_settings(shadows: u32, reflections: u32) {
+    SHADOW_SETTING.store(shadows, Ordering::Relaxed);
+    REFLECTION_SETTING.store(reflections, Ordering::Relaxed);
+}
+
+/// `ITC_SHADOWS` / `ITC_REFLECTIONS` = low|medium|high win over the settings.
+fn detail_env(name: &'static str) -> Option<u32> {
+    let v = std::env::var(name).ok()?;
+    match v.as_str() {
+        "low" => Some(1),
+        "medium" => Some(2),
+        "high" => Some(u32::MAX),
+        _ => None,
+    }
+}
+
+fn detail_wanted() -> (u32, u32) {
+    static ENV: std::sync::OnceLock<(Option<u32>, Option<u32>)> = std::sync::OnceLock::new();
+    let (s, r) = *ENV.get_or_init(|| (detail_env("ITC_SHADOWS"), detail_env("ITC_REFLECTIONS")));
+    (s.unwrap_or_else(|| SHADOW_SETTING.load(Ordering::Relaxed)), r.unwrap_or_else(|| REFLECTION_SETTING.load(Ordering::Relaxed)))
+}
+
+/// `ITC_DETAIL_SWITCH=frame:SR,...` (S and R each l, m or h): sets Shadows
+/// and Reflections at those presented frames, as the overlay would (a test
+/// hook for the live switch).
+fn detail_switch_schedule(frame: u64) {
+    static PLAN: std::sync::OnceLock<Vec<(u64, u32, u32)>> = std::sync::OnceLock::new();
+    let plan = PLAN.get_or_init(|| {
+        let cap = |c: char| match c {
+            'l' => Some(1),
+            'm' => Some(2),
+            'h' => Some(u32::MAX),
+            _ => None,
+        };
+        std::env::var("ITC_DETAIL_SWITCH")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|e| {
+                let (f, v) = e.split_once(':')?;
+                let mut c = v.chars();
+                Some((f.parse().ok()?, cap(c.next()?)?, cap(c.next()?)?))
+            })
+            .collect()
+    });
+    if let Some(&(_, s, r)) = plan.iter().find(|(f, _, _)| *f == frame) {
+        set_detail_settings(s, r);
+    }
+}
+
+/// `ITC_TARGET_RES=pitch:msaa:base:format=res,...` (hex but res): those
+/// render targets at resolution `res` (at most the frame's), the 21:9
+/// widening as the rest. A test hook for per-target scales.
+fn target_res_env() -> &'static [(RtKey, u32)] {
+    static V: std::sync::OnceLock<Vec<(RtKey, u32)>> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let Ok(s) = std::env::var("ITC_TARGET_RES") else { return Vec::new() };
+        s.split(',')
+            .filter_map(|e| {
+                let (k, r) = e.split_once('=')?;
+                let f: Vec<u32> = k.split(':').map(|x| u32::from_str_radix(x, 16).ok()).collect::<Option<_>>()?;
+                let [pitch, msaa, base, format] = f[..] else { return None };
+                Some((RtKey { base, pitch, format, msaa }, r.parse().ok()?))
+            })
+            .collect()
+    })
 }
 
 /// `ITC_RESOLVE_AVERAGE=1`: a scaled resolve's 1x copy averages the

@@ -74,7 +74,7 @@ impl Renderer {
     /// written its memory since the last resolve into it.
     pub(super) fn scaled_surface(&self, base: u32) -> Option<&ScaledSurface> {
         let s = self.scaled.get(&base)?;
-        (s.scale == self.scale && !watch::cpu_written_since(s.start, s.end, s.generation)).then_some(s)
+        (!watch::cpu_written_since(s.start, s.end, s.generation)).then_some(s)
     }
 
     /// The resolve in `p` (already written to the shadow at 1x) again into
@@ -85,13 +85,14 @@ impl Renderer {
         if p.log_bpp < 2 || !watch::enabled() {
             return Ok(());
         }
-        let q = self.scale;
+        // The source target's scale (a setting may draw it lower).
+        let q = self.rts[&src_key].scale;
         let base = p.dest_word * 4;
         let rows = height.next_multiple_of(32).max(32);
         let tiled = p.tiled != 0;
         let fits = self.scaled.get(&base).is_some_and(|s| s.pitch == p.pitch && s.tiled == tiled && s.log_bpp == p.log_bpp && s.scale == q && s.rows >= rows);
         if !fits {
-            self.new_scaled_surface(base, p.pitch, rows, p.log_bpp, tiled, p.endian)?;
+            self.new_scaled_surface(base, p.pitch, rows, p.log_bpp, tiled, p.endian, q)?;
         }
         let buffer = self.scaled[&base].buffer;
         let mut sp = *p;
@@ -208,13 +209,12 @@ impl Renderer {
     /// Creates (or grows, keeping the rows written so far: the same pitch
     /// keeps every texel's offset) the scaled surface at `base`, and drops
     /// the surfaces another base overlaps.
-    fn new_scaled_surface(&mut self, base: u32, pitch: u32, rows: u32, log_bpp: u32, tiled: bool, endian: u32) -> Result<()> {
+    fn new_scaled_surface(&mut self, base: u32, pitch: u32, rows: u32, log_bpp: u32, tiled: bool, endian: u32, q: Scale) -> Result<()> {
         let t0 = std::time::Instant::now();
         // Surfaces it overlaps are retired: memoised textures may change.
         self.tex_epoch += 1;
         // The rows kept below come from the buffer.
         self.repair_scaled(base)?;
-        let q = self.scale;
         let (start, end, _) = resolve::dest_span(base, pitch, rows, tiled, 1 << log_bpp, (0, 0, pitch, rows));
         let overlapping: Vec<u32> = self.scaled.iter().filter(|(b, s)| **b != base && s.start < end && start < s.end).map(|(b, _)| *b).collect();
         let size = q.w(pitch).next_multiple_of(32) as u64 * q.h(rows) as u64 * (1u64 << log_bpp);
@@ -335,11 +335,12 @@ impl Renderer {
             self.scaled_gap(t, layout, "mips, cube, array, volume or blocks");
             return Ok(None);
         }
-        let q = self.scale;
         let Some(s) = self.scaled_surface(t.base) else {
             self.scaled_gap(t, layout, "at an offset into the surface");
             return Ok(None);
         };
+        // The surface's scale (its source target's).
+        let q = s.scale;
         if s.pitch != t.pitch || s.tiled != t.tiled || s.endian != t.endian || (1u32 << s.log_bpp) != i.bpb || t.width > s.pitch || t.height > s.rows {
             self.scaled_gap(t, layout, "another pitch, tiling, endian or texel size");
             return Ok(None);
@@ -393,7 +394,7 @@ impl Renderer {
             return;
         }
         let ranges = layout.ranges();
-        let hit = self.scaled.values().find(|s| s.scale == self.scale && ranges.iter().any(|&(a, b)| a < s.end && s.start < b)).map(|s| (s.start, s.pitch, s.log_bpp));
+        let hit = self.scaled.values().find(|s| ranges.iter().any(|&(a, b)| a < s.end && s.start < b)).map(|s| (s.start, s.pitch, s.log_bpp));
         if let Some((start, pitch, log_bpp)) = hit {
             let name = match why {
                 "at an offset into the surface" => "texture at an offset into a scaled surface (1x)",

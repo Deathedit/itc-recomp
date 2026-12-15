@@ -70,6 +70,8 @@ small marked hooks elsewhere (`// overlay hook`).
 | Frame limit | 30 / 60 / 120 / 240: races run up to that rate at normal speed (a limit: below it the step follows the frames, down to 30); docs/framerate.md. `ITC_FIXED_STEP=1` keeps the old fixed step; `ITC_VBLANK_HZ` is a debug fast-forward |
 | MSAA | Off (1x) / Game (2X/4X, default): `gpu::vk::set_msaa_setting`, applied live at the next frame boundary (`Renderer::switch_msaa`: MSAA targets recreated, contents moved as EDRAM words, ~2 ms); `ITC_MSAA` (0 = 1x, else game) overrides; notes "MSAA setting" |
 | Aspect ratio | 16:9 (default) / 21:9: gameplay only (races, free roam) fills the window up to 2.4:1; menus and the HUD stay 16:9. `gpu::vk::set_aspect_setting`, applied at the next frame boundary; `ITC_ASPECT` overrides; gpu-renderer "21:9 gameplay" |
+| Shadows | Low / Medium / High (default): the shadow maps' render targets (1024x1024 depth and colour, the 512x512 pair) at 1x, at most 2x, or at the resolution. `gpu::vk::set_detail_settings`, applied at the next frame boundary (the targets are dropped and made again); `ITC_SHADOWS=low\|medium\|high` overrides; notes "Shadows and Reflections settings" |
+| Reflections | Low / Medium / High (default): the cars' 256x256 reflection map, as Shadows; `ITC_REFLECTIONS` overrides |
 | UI scale | `uiScale` |
 | Show stats | Off / Compact / Full |
 | Stats corner | the stats anchor |

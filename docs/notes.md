@@ -1547,3 +1547,48 @@ resolves' 1x copies alone took 0.70 ms, more than their scaled resolves (0.47 ms
 - **Offscreen passes at 4x** (same table, after this change): the square targets, 1024x1024
   shadow map depth (pass 0.13 ms, resolves ~0.3-0.6 ms) and colour (0.10 + ~0.2 ms) and 512x512
   (0.12 + ~0.16 ms), ~1.1 ms of ~5.9. Left on the Left list as a setting to decide on.
+
+## Shadows and Reflections settings (2026-12-15)
+The Left item "lower resolution for offscreen passes at 3x/4x", as two PC-style settings in the F1
+panel (DISPLAY), each **Low / Medium / High** (default High): Low draws the effect's render targets
+at 1x, Medium at most 2x, High at the resolution. The 21:9 widening stays on every target (Low at
+4x 21:9 is 1.3125x1). Saved as `shadows` / `reflections` = `"low" | "medium" | "high"`;
+`ITC_SHADOWS` / `ITC_REFLECTIONS` override. Applied live at a frame boundary: targets whose scale
+no longer matches are dropped (one GPU wait, ~5-10 ms) and made again at their next use; the game
+draws them every frame.
+- **A scale per target**: `RenderTarget.scale` comes from `Renderer::target_scale(key)`. A pass
+  draws at its first attachment's scale (a larger depth target is fine, its top left is used; a
+  smaller one is logged once). Resolves take the source target's scale, and scaled surfaces keep
+  the scale they were resolved at, so the textures made from them sample at that scale.
+  `ITC_TARGET_RES=pitch:msaa:base:format=res,...` (hex but res) caps any target, for experiments.
+- **Which targets** (by EDRAM placement, from `ITC_DUMP_RESOLVES` of an attract race frame and by
+  dropping each group to 1x and diffing frames):
+  - Shadows: the 1024x1024 shadow map, depth (pitch 0x410 at base 0 and 0x340) and colour
+    (pitch 0x410 base 0, 8888), and the 512x512 pair drawn with it (pitch 0x230: colour at base 0,
+    depth at 0xE0, a blur ping-pong). At 1x the differences are soft shadow edges under the car
+    and in the distance, ~0.3-2% of pixels.
+  - Reflections: the cars' 256x256 4X reflection map (pitch 0x118 base 0, 16-bit float). Its depth
+    (0x118 at 0xE0) is also the minimap's, whose colour target (0x118 base 0, 8888) is the same
+    placement in another format, so the depth keeps the frame's scale. Differences: the car body,
+    ~0.1-2.6% of pixels.
+  - Not touched: the scene, the 512x288 motion vectors (pitch 0x230 format 4), the bloom chain,
+    the minimap.
+- **GPU ms per race frame**, attract at 4x 21:9, MSAA Game, two interleaved runs each (first race;
+  second race):
+
+  | Shadows / Reflections | run 1 | run 2 |
+  |---|---|---|
+  | High / High | 5.91; 5.58 | 5.99; 5.35 |
+  | Low / High | 4.98; 4.83 | 5.23; 5.20 |
+  | High / Low | 5.90; 5.42 | 6.15; 5.95 |
+  | Low / Low | 4.94; 4.93 | 5.13; 5.14 |
+  | Medium / Medium | 5.20; 4.92 | 5.36; 5.11 |
+
+  Shadows Low saves ~0.7 ms (12%), Medium ~0.5 ms; Reflections changes nothing measurable (a
+  256x256 target). At 2x Medium is High; at 1x all three are the same.
+- **Checks:** with no setting changed, the 1x story run's menu frames 2380-3180 are byte-identical
+  to the reference (race frames differ run to run since 2026-12-14). `ITC_DETAIL_SWITCH=frame:SR,...`
+  (S and R each l/m/h; a test hook that sets both at presented frames) switched five times in an
+  attract race at 4x: the expected 5-6 targets dropped each time, no mixed-scale passes, and no
+  validation errors from the switch (`ITC_VK_VALIDATION=1`). That run's only errors were the frame
+  dump's host copy at 4x 21:9: see the Left list. Overlay and settings tests cover the new rows.

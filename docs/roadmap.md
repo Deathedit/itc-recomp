@@ -16,6 +16,7 @@ Plan: `docs/plans/abi.md` (contract), the approved plan's milestones:
 - [x] Race post-processing: the reddish washed-out haze was 16-bit fixed resolves packed snorm and sampled unorm (fixed; see notes "Renderer round 3")
 - [x] Overlay: F1 / Back+Start panel (Settings persisted to `<user>/settings.toml`, Achievements: 27 / 1000 G from the XDBF, unlocks via XUserWriteAchievements per profile), stats (fps graph, CPU, GPU timestamps, RAM, VRAM budget, renderer counters), achievement toasts; Vulkan quads over the swapchain, CPU raster in frame dumps (`docs/plans/overlay.md`, notes "Overlay")
 - [x] Settings › MSAA live (Off 1x / Game 2X/4X: targets recreated at a frame boundary, contents moved through the EDRAM transfer path; notes "MSAA setting")
+- [x] Settings › Shadows and Reflections, Low / Medium / High (their render targets at 1x, at most 2x, or the resolution; live; notes "Shadows and Reflections settings")
 - [x] Frame rate investigated: fixed step per frame, paced by D3D interval 2 and a two-vblank wait (notes "Frame rate", 2026-12-02)
 - [x] Frame limit 30 / 60 / 120 / 240: per-frame quantities scaled by the measured step, a host limiter in place of the vblank wait; 60 experimental, 120/240 physics checked in the attract race (`docs/framerate.md`, notes "Frame limiter")
 - [x] Resolution scale 1x-4x (notes "Resolution scale", "GPU time at 2x and 3x") and 21:9 gameplay with the HUD, menus and the cockpit mirror kept 16:9 (notes "21:9 gameplay")

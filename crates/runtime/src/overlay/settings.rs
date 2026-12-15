@@ -4,7 +4,8 @@
 //! scale, show stats, stats corner, master / music / effects volume (the
 //! audio mixer's master gain and XAudio's two voice categories), Frame limit
 //! and Menu limit (game::framerate, live), Resolution (the renderer's scale,
-//! live), Aspect ratio (21:9 gameplay, the renderer, live). Shown as "SOON" and only stored: controller mapping, keyboard
+//! live), Aspect ratio (21:9 gameplay, the renderer, live), Shadows and
+//! Reflections (their render targets' resolution, the renderer, live). Shown as "SOON" and only stored: controller mapping, keyboard
 //! bindings.
 
 use serde::{Deserialize, Serialize};
@@ -150,6 +151,30 @@ pub enum Msaa {
     Game,
 }
 
+/// The resolution of an offscreen effect's render targets: High at the
+/// frame's resolution, Medium at most 2x, Low at the game's own (1x).
+/// Applied live by the renderer at the next frame boundary; `ITC_SHADOWS` /
+/// `ITC_REFLECTIONS` in the environment override them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Detail {
+    Low,
+    Medium,
+    #[default]
+    High,
+}
+
+impl Detail {
+    /// The most resolution scale the targets get.
+    pub fn cap(self) -> u32 {
+        match self {
+            Detail::Low => 1,
+            Detail::Medium => 2,
+            Detail::High => u32::MAX,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -159,6 +184,8 @@ pub struct Settings {
     pub menu_limit: MenuLimit,
     pub msaa: Msaa,
     pub aspect: Aspect,
+    pub shadows: Detail,
+    pub reflections: Detail,
     pub ui_scale: UiScale,
     pub show_stats: StatsMode,
     pub stats_corner: Corner,
@@ -177,6 +204,8 @@ impl Default for Settings {
             menu_limit: MenuLimit::default(),
             msaa: Msaa::default(),
             aspect: Aspect::default(),
+            shadows: Detail::default(),
+            reflections: Detail::default(),
             ui_scale: UiScale::Auto,
             show_stats: StatsMode::Off,
             stats_corner: Corner::TopLeft,
@@ -246,6 +275,7 @@ impl Settings {
     pub fn apply_resolution(&self) {
         crate::gpu::vk::set_resolution_setting(self.resolution.scale());
         crate::gpu::vk::set_aspect_setting(self.aspect == Aspect::Wide);
+        crate::gpu::vk::set_detail_settings(self.shadows.cap(), self.reflections.cap());
     }
 }
 

@@ -1,6 +1,6 @@
 use super::*;
 use ash::vk;
-use settings::FrameLimit;
+use settings::{Detail, FrameLimit, Settings};
 
 fn forced(o: &mut Overlay, stats: Option<StatsMode>, panel: Option<Tab>, toast: bool) {
     o.forced = Forced { stats: Some(stats), panel, toast };
@@ -70,24 +70,24 @@ fn panel_navigation_changes_settings() {
     assert!(is_open());
     assert!(o.build(1920, 1080));
     o.focus = [0, 0];
-    // Down to "Show stats" (row 7), right twice: Off -> Compact -> Full.
-    for _ in 0..7 {
+    // Down to "Show stats" (row 9), right twice: Off -> Compact -> Full.
+    for _ in 0..9 {
         o.move_focus(1);
     }
-    assert_eq!(o.focus[0], 7);
+    assert_eq!(o.focus[0], 9);
     o.change(1);
     assert_eq!(o.settings.show_stats, StatsMode::Compact);
     o.change(1);
     assert_eq!(o.settings.show_stats, StatsMode::Full);
     o.change(1);
     assert_eq!(o.settings.show_stats, StatsMode::Full);
-    // Master volume (row 9): left lowers by 5.
+    // Master volume (row 11): left lowers by 5.
     o.move_focus(2);
     o.change(-1);
     assert_eq!(o.settings.master_volume, 95);
     // A click on the "Compact" segment of Show stats.
     assert!(o.build(1920, 1080));
-    let (r, _) = *o.hits.iter().find(|(_, h)| *h == Hit::Seg(7, 1)).expect("Show stats segment drawn");
+    let (r, _) = *o.hits.iter().find(|(_, h)| *h == Hit::Seg(9, 1)).expect("Show stats segment drawn");
     o.click(r.x + 2.0, r.y + 2.0);
     assert_eq!(o.settings.show_stats, StatsMode::Compact);
     // Frame limit (row 2): all four rates, and no further.
@@ -105,6 +105,20 @@ fn panel_navigation_changes_settings() {
     assert_eq!(o.settings.aspect, super::settings::Aspect::Wide);
     o.change(-1);
     assert_eq!(o.settings.aspect, super::settings::Aspect::Standard);
+    // Shadows (row 6) and Reflections (row 7): High (default), Medium, Low.
+    for (row, get) in [(6, (|s: &Settings| s.shadows) as fn(&Settings) -> Detail), (7, |s: &Settings| s.reflections)] {
+        o.focus = [row, 0];
+        assert_eq!(get(&o.settings), Detail::High);
+        o.change(-1);
+        assert_eq!(get(&o.settings), Detail::Medium);
+        o.change(-1);
+        assert_eq!(get(&o.settings), Detail::Low);
+        o.change(-1);
+        assert_eq!(get(&o.settings), Detail::Low);
+        o.change(1);
+        o.change(1);
+        assert_eq!(get(&o.settings), Detail::High);
+    }
     // Menu limit (row 3): 30 (default), 60.
     o.focus = [3, 0];
     assert_eq!(o.settings.menu_limit, super::settings::MenuLimit::F30);
