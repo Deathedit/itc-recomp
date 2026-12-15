@@ -1511,3 +1511,14 @@ first race, 6 s of call branches (`-j any_call,u`) in the second. The CP is ~1.5
   write-combined wait from "Where the driver time comes from": a locked instruction waits for the
   CP's earlier writes to the ring, so removing one moves the wait to the next.
 - Nothing left is a large single cost; trims of 1-3% each are within run-to-run noise (~3%).
+
+## No `discard` without alpha test or kill: not worth it (2026-12-15)
+Every pixel shader writing colour 0 ends with the alpha test (set per draw in the system
+constants) and `if (killed) { discard; }`, so the driver may test depth late. An upper bound: a test
+build left the alpha test and the `discard` out of every shader without kill instructions
+(alpha-tested draws then draw wrong). Attract at 4x 21:9, where the GPU is the limit, no shader
+cache, three interleaved runs each, GPU ms per race frame: first race 6.96 / 6.92 / 6.96 with it
+against 6.76 / 6.58 / 6.82 without; second race 6.45 / 6.22 / 6.66 against 6.56 / 6.45 / 6.62. About
+-3% and +1.5%, inside the run-to-run spread (the camera paths differ). Done properly it would need
+a shader variant per alpha-test state (twice the pack's fragment parts, first-use stalls for the
+new variants) for ~1% at most: not done.

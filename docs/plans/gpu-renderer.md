@@ -306,8 +306,7 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
 ## Left
 - **Performance ideas** (2026-12-14): at the 240 limit, frame by frame inside the attract races,
   2x 21:9 holds 240 in 96-99% of frames; the misses left are CP-bound (CP busy over 4 ms,
-  ~1 ms over each; notes.md "Frames that miss 240"). Untried GPU idea: no `discard` in shaders
-  that neither kill nor alpha test (early depth test); the 9 dumped pixel shaders with loops
+  ~1 ms over each; notes.md "Frames that miss 240"). The 9 dumped pixel shaders with loops
   still use the `pc` dispatch loop (none costly in the races). An optional lower resolution for offscreen passes at 3x/4x (the two 1024x1024 shadow
   maps and the environment map are 4096x4096 at 4x): a quality trade-off, as a setting. CP
   leftovers (notes.md "CP profile after push descriptors"; race frames ~1.5 ms of CP, 240 held in
