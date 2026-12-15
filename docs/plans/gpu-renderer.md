@@ -325,9 +325,8 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
   ring in cached memory instead is slower (notes.md).
 - 21:9: elements the game anchors to 3D points (none seen in the first race) are narrowed like the
   rest of the UI; 2D drawn into other targets that isn't a screen-space image pasted at most half
-  the target's size (the cockpit mirror, "Pasted images" above) would be wide (none seen). Live
-  switching from the overlay mid-race uses the resolution scale's switch but hasn't been run in a
-  window yet; free roam not checked.
+  the target's size (the cockpit mirror, "Pasted images" above) would be wide (none seen). Free
+  roam not checked.
 - Gaps the game hasn't hit in the story to the first race and the attract races, at 1x and 2x 21:9
   with MSAA on (`ITC_GAPS=1` counts each and logs the first; notes.md "Left-list gaps checked"),
   to re-check on content not run yet (free roam, other tracks and modes): resolution-scale 1x
