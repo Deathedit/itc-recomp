@@ -151,9 +151,11 @@ draws are counted and skipped and resolves fill their destination with the last 
 - **Resolution scale** (overlay "Resolution" 1x-4x, `ITC_RES_SCALE`; needs the D3D mirror, else 1x).
   Render targets are `scale` times their size (`RenderTarget::scale`; `width`/`height` stay in game
   pixels). The NDC transform is computed at 1x; the Vulkan viewport, scissor, clear rectangles and
-  depth-bias slope are multiplied by the scale. A resolve still writes 1x texels to the shadow (the
-  shader averages each scale x scale block; depth takes the block's first pixel), so guest memory,
-  lazy resolves, the CPU readback path and every fallback see what they would at 1x. It also writes
+  depth-bias slope are multiplied by the scale. A resolve still writes 1x texels to the shadow, so
+  guest memory, lazy resolves, the CPU readback path and every fallback see what they would at 1x:
+  the pixel at each texel's centre when a scaled surface gets the resolve too (32-128 bpp), else
+  the average of the scale x scale block (`ITC_RESOLVE_AVERAGE=1`: always averaged); depth takes
+  the block's first pixel. It also writes
   the destination at the scale into a **scaled surface** (`vk/scaled.rs`: a device-local buffer laid
   out at scale x pitch and rows, by destination base; 32/64/128 bpp only), valid while the CPU hasn't
   written the range since (`watch`). A 2D single-level texture that matches a current surface (base,
@@ -235,7 +237,8 @@ draws are counted and skipped and resolves fill their destination with the last 
 - `ITC_FRAMES_AHEAD=N` (default 2, 1-4): frames the game may record ahead of the GPU (D3D's own
   limit is 1; `d3d/hooks.rs` `frames_ahead`).
 - `ITC_GPU_PASSES=N`: GPU time per pass and per kind of copy (timestamp queries), averaged over N
-  frames, in `itc.log`: render passes by their first target (pitch, format, MSAA), resolves, scaled
+  frames, in `itc.log`: render passes by their first target (pitch, format, MSAA), resolves (by
+  source target and size: the 1x copy in game pixels, the scaled one in host pixels), scaled
   surface copies, texture loads, present, clears, EDRAM copies; plus the GPU's idle time between
   batches. With `ITC_GPU_DRAWS=1` too, a timestamp per draw: the table lists the vertex/pixel shader
   pairs that cost the most.
@@ -307,8 +310,11 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
 - **Performance ideas** (2026-12-14): at the 240 limit, frame by frame inside the attract races,
   2x 21:9 holds 240 in 96-99% of frames; the misses left are CP-bound (CP busy over 4 ms,
   ~1 ms over each; notes.md "Frames that miss 240"). The 9 dumped pixel shaders with loops
-  still use the `pc` dispatch loop (none costly in the races). An optional lower resolution for offscreen passes at 3x/4x (the two 1024x1024 shadow
-  maps and the environment map are 4096x4096 at 4x): a quality trade-off, as a setting. CP
+  still use the `pc` dispatch loop (none costly in the races). An optional lower resolution for offscreen passes at 3x/4x, a quality trade-off as a
+  setting: at 4x 21:9 the square targets (1024x1024 shadow map depth and colour, 512x512) cost
+  ~1.1 ms of a ~5.9 ms GPU frame, passes and resolves together; drawn at 2x they'd save
+  ~0.8 ms of it. Needs
+  a scale per target (draws, resolves and scaled surfaces use the one global scale now). CP
   leftovers (notes.md "CP profile after push descriptors"; race frames ~1.5 ms of CP, 240 held in
   99.8-100% of attract race frames): spread thin, nothing over ~4% of the CP left to remove. The
   driver 25% (pipeline binds and draws ~4% each, pushes 2.5%, constant binds 2%, 11% not

@@ -682,6 +682,12 @@ struct ResolveParams {
     /// The depth resolve writing a texture too: 24-bit depth to float (1
     /// unorm, 2 20e4) or not (0).
     convert: u32,
+    /// A scaled target's 1x copy when a scaled surface gets the resolve
+    /// too: one pixel per texel, not the block's average (the scaled
+    /// surface is what textures sample; the copy serves CPU reads and 1x
+    /// fallbacks). `ITC_RESOLVE_AVERAGE=1` averages as before.
+    point: u32,
+    pad: u32,
 }
 
 pub struct Renderer {
@@ -3879,6 +3885,8 @@ impl Renderer {
                 res: self.rts[&src_key].scale.y,
                 res_x: self.rts[&src_key].scale.x(),
                 convert: 0,
+                point: 0,
+                pad: 0,
             };
             // The destination span in the shadow: what the dispatch won't
             // overwrite comes from guest memory first (unless a resolve this
@@ -3905,7 +3913,10 @@ impl Renderer {
                 self.dirty = true;
                 self.barrier();
             }
-            self.dispatch_resolve(&params, shadow, src_key, depth, samples)?;
+            let scaled = !self.scale.is_one() && log_bpp >= 2 && watch::enabled();
+            let mut one = params;
+            one.point = (scaled && !resolve_average()) as u32;
+            self.dispatch_resolve(&one, shadow, src_key, depth, samples)?;
             if !self.scale.is_one() {
                 self.scaled_resolve(&params, start, end, height, src_key, depth, samples)?;
             }
@@ -4020,7 +4031,7 @@ impl Renderer {
             }
         };
         let set = self.alloc_set(set_layout)?;
-        self.mark(passes::Label::Resolve);
+        self.mark(passes::Label::Resolve { pitch: src_key.pitch, format: src_key.format, msaa: src_key.msaa, w: p.size[0], h: p.size[1] });
         let d = &self.gpu.device;
         let buf = [vk::DescriptorBufferInfo { buffer: dest, offset: 0, range: vk::WHOLE_SIZE }];
         let img = [vk::DescriptorImageInfo { sampler: vk::Sampler::null(), image_view: view, image_layout: vk::ImageLayout::GENERAL }];
@@ -4516,6 +4527,13 @@ fn push_textures(push: &ash::khr::push_descriptor::Device, cmd: vk::CommandBuffe
     if n > 0 {
         unsafe { push.cmd_push_descriptor_set(cmd, vk::PipelineBindPoint::GRAPHICS, layout, xenos::binding::TEX_SET, &writes[..n]) };
     }
+}
+
+/// `ITC_RESOLVE_AVERAGE=1`: a scaled resolve's 1x copy averages the
+/// scaled pixels under each texel (`ResolveParams::point`).
+fn resolve_average() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ITC_RESOLVE_AVERAGE").is_ok_and(|v| v != "0"))
 }
 
 /// `ITC_SURFACE_SIZES=0`: with the mirror, render targets are as tall as

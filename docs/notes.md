@@ -1522,3 +1522,28 @@ against 6.76 / 6.58 / 6.82 without; second race 6.45 / 6.22 / 6.66 against 6.56 
 -3% and +1.5%, inside the run-to-run spread (the camera paths differ). Done properly it would need
 a shader variant per alpha-test state (twice the pack's fragment parts, first-use stalls for the
 new variants) for ~1% at most: not done.
+
+## Resolves: one pixel per texel for the 1x copy (2026-12-15)
+Looking at the offscreen passes for the Left item "lower resolution for offscreen passes at
+3x/4x", the per-pass table (`ITC_GPU_PASSES`, now with resolves by source target and size) showed
+resolves at 42% of the GPU at 4x 21:9 (2.77 of 6.6 ms a race frame, 26 resolves). Every resolve at
+a scale dispatches twice: the 1x copy into the shadow (guest memory's image of the resolve) and the
+scaled resolve into the scaled surface or texture. The 1x copy averaged every scaled pixel under a
+texel: 5.25 x 4 pixels times 2 samples, 42 reads a texel for the 2x MSAA scene, and the four scene
+resolves' 1x copies alone took 0.70 ms, more than their scaled resolves (0.47 ms).
+- **The copy only feeds CPU reads and 1x fallbacks** (textures the scaled surfaces don't cover):
+  with a scaled surface written by the same resolve, textures sample the scaled one. So the 1x
+  copy now reads the pixel at each texel's centre (`ResolveParams::point`; MSAA samples are still
+  averaged as the resolve asks), as a 1x render would give. Without a scaled surface (8/16 bpp, no
+  write watch) it averages as before. `ITC_RESOLVE_AVERAGE=1` always averages.
+- **Results**, attract at 4x 21:9, three interleaved runs each, GPU ms per race frame: first race
+  6.82 / 6.61 / 7.02 averaged against 5.84 / 5.78 / 5.76; second race 6.47 / 6.54 / 6.71 against
+  5.70 / 5.45 / 5.07. About 1 ms (15%) less; frames 6.7-7.3 → 5.3-6.1 ms. In the per-pass table the
+  scene's 1x copies went 0.70 → 0.11 ms. At 2x (GPU not the limit) 2.76-2.80 against 2.63-2.96 ms,
+  within noise.
+- **Checks:** all 91 dumped story frames (2380-4180, menus and race) byte-identical to earlier runs:
+  nothing seen there reads the 1x copies at 2x. `ITC_VK_VALIDATION=1` clean through the story into
+  the race with seven resolution switches; runtime tests.
+- **Offscreen passes at 4x** (same table, after this change): the square targets, 1024x1024
+  shadow map depth (pass 0.13 ms, resolves ~0.3-0.6 ms) and colour (0.10 + ~0.2 ms) and 512x512
+  (0.12 + ~0.16 ms), ~1.1 ms of ~5.9. Left on the Left list as a setting to decide on.

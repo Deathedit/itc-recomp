@@ -18,7 +18,9 @@ pub enum Label {
     /// A render pass, by its first colour target (EDRAM pitch, format,
     /// samples) or depth target.
     Pass { color: bool, pitch: u32, format: u32, msaa: u32 },
-    Resolve,
+    /// A resolve, by its source target (EDRAM pitch, format, samples) and
+    /// size in game pixels.
+    Resolve { pitch: u32, format: u32, msaa: u32, w: u32, h: u32 },
     Clear,
     TextureLoad,
     TextureUntile,
@@ -36,6 +38,9 @@ impl std::fmt::Display for Label {
         match self {
             Label::Pass { color, pitch, format, msaa } => {
                 write!(f, "pass {} pitch {pitch} format {format:#x} {}x", if *color { "colour" } else { "depth" }, 1 << msaa)
+            }
+            Label::Resolve { pitch, format, msaa, w, h } => {
+                write!(f, "resolve from pitch {pitch} format {format:#x} {}x, {w}x{h}", 1 << msaa)
             }
             Label::Draw { vs, ps } => write!(f, "draw vs {vs:016x} ps {ps:016x}"),
             l => write!(f, "{l:?}"),

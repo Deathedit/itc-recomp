@@ -31,6 +31,10 @@ struct Params {
     // Writing a texture image too (`resolve_image_cs`): 24-bit depth to
     // float as the store shader converts it (1 unorm, 2 20e4), or 0.
     convert: u32,
+    // A scaled target's 1x copy when a scaled surface gets the resolve too:
+    // the pixel at each 1x texel's centre, not the block's average.
+    point: u32,
+    pad: u32,
 }
 @group(0) @binding(0) var<storage, read_write> mem: array<u32>;
 @group(0) @binding(1) var src_image: texture_2d<f32>;
@@ -111,6 +115,7 @@ fn load_src(at: vec2<i32>) -> vec4<f32> {
     let r = i32(max(p.res, 1u));
     let rx = max(p.res_x, 1.0);
     if (r == 1 && rx == 1.0) { return load1(at); }
+    if (p.point != 0u) { return load1(vec2<i32>(i32((f32(at.x) + 0.5) * rx), at.y * r + r / 2)); }
     let x0 = i32(f32(at.x) * rx);
     let x1 = max(i32(f32(at.x + 1) * rx), x0 + 1);
     var sum = vec4<f32>(0.0);
@@ -196,6 +201,10 @@ struct Params {
     // Writing a texture image too (`resolve_image_cs`): 24-bit depth to
     // float as the store shader converts it (1 unorm, 2 20e4), or 0.
     convert: u32,
+    // A scaled target's 1x copy when a scaled surface gets the resolve too:
+    // the pixel at each 1x texel's centre, not the block's average.
+    point: u32,
+    pad: u32,
 }
 @group(0) @binding(0) var<storage, read_write> mem: array<u32>;
 @group(0) @binding(1) var depth_image: texture_depth_2d;
