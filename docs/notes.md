@@ -1320,4 +1320,9 @@ the CP's earlier writes to write-combined memory.
   between runs with the attract camera, so per-draw time is the steadier measure). The removed
   waits partly move to the next locked instruction.
 - **Checks:** story menu frames 2380-3180 byte-identical to the previous commit; runtime tests.
+- **Tried, slower: the upload ring in cached memory.** The ring (constants, indices, system
+  constants) is host-visible coherent memory, which on the RTX 5080 is type 2, system memory
+  write-combined. Type 3 (the same plus HOST_CACHED) as a test (`host_buffer(.., cached)`):
+  CP per 1,000 race draws 0.986 / 0.972 ms cached against 0.835 / 0.823 write-combined
+  (alternating runs, 2x 21:9, 240), ~18% worse. Kept write-combined.
 
