@@ -493,6 +493,8 @@ struct Stats {
     /// Texture uses answered by `tex_memo`, and looked up in full.
     tex_memo_hits: u64,
     tex_lookups: u64,
+    /// Uniform blocks written to the ring (floats, bools, fetch, system).
+    block_uploads: [u64; 4],
     ns_protect: u64,
     /// Nanoseconds of us_draw in: EDRAM overlap syncs, index conversion,
     /// constant blocks, set 1, command recording.
@@ -546,6 +548,25 @@ impl Ring {
 fn tex_memo_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("ITC_TEX_MEMO").map_or(true, |v| v != "0"))
+}
+
+/// `ITC_CONST_RANGES=0`: every float constant block uploaded whole, not
+/// only the constants the draw's shaders read.
+fn const_ranges_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ITC_CONST_RANGES").map_or(true, |v| v != "0"))
+}
+
+/// `ITC_CONST_POISON=1` (a test): the float constants the upload skips are
+/// NaN instead of stale, so a shader reading one shows.
+fn const_poison() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ITC_CONST_POISON").is_ok_and(|v| v == "1"))
+}
+
+/// Whether constants [have) hold every constant in [need) (`fc` indices).
+fn covers(have: (u32, u32), need: (u32, u32)) -> bool {
+    need.0 >= need.1 || (have.0 <= need.0 && need.1 <= have.1)
 }
 
 /// `ITC_STATE_SKIP=0`: every draw binds and sets all its state again.
@@ -705,6 +726,9 @@ pub struct Renderer {
     scratch_bindings: Vec<(u32, vk::ImageView, vk::Sampler)>,
     /// The last uniform blocks uploaded in this batch (bytes, ring offset).
     last_blocks: [(Vec<u8>, Option<u32>); 4],
+    /// The float constants written into `last_blocks[0]`'s block: the
+    /// vertex and pixel ranges (`fc` indices; the rest of it is stale).
+    last_floats: [(u32, u32); 2],
     /// The constant counters of the draw being recorded, and those of the
     /// blocks at `last_blocks`' offsets (`cp::ConstGens`).
     draw_gens: crate::gpu::cp::ConstGens,
@@ -1513,6 +1537,7 @@ impl Renderer {
                 tex_epoch: 0,
                 scratch_bindings: Vec::new(),
                 last_blocks: Default::default(),
+                last_floats: [(0, 0); 2],
                 draw_gens: Default::default(),
                 last_gens: [0; 3],
                 set0_layout,
@@ -3356,6 +3381,15 @@ impl Renderer {
             self.frame_stats.ns_set1 += (b - a).as_nanos() as u64;
         }
         let mut offsets = [0u32; 4];
+        // The float constants the shaders read, vertex and pixel (only those
+        // are written: ~1,300 8 KB blocks a race frame otherwise).
+        let floats: [(u32, u32); 2] = match ps_info {
+            Some((v, p)) if test_floats.is_none() && self.test_modules.is_none() && const_ranges_on() => [
+                v.info.float_constants.map_or((0, 256), |(a, b)| (a as u32, b as u32)),
+                p.info.float_constants.map_or((256, 512), |(a, b)| (a as u32, b as u32)),
+            ],
+            _ => [(0, 256), (256, 512)],
+        };
         // Blocks 0-2 are cp::CONST_BLOCKS in the order floats, bools, fetch.
         const GEN_OF_BLOCK: [Option<usize>; 4] = [Some(0), Some(2), Some(1), None];
         for (i, b) in blocks.into_iter().enumerate() {
@@ -3368,14 +3402,30 @@ impl Renderer {
                 let same = match counter {
                     Some(g) => self.last_gens[GEN_OF_BLOCK[i].unwrap()] == g,
                     None => last.0 == b,
-                };
+                } && (i != 0 || (covers(self.last_floats[0], floats[0]) && covers(self.last_floats[1], floats[1])));
                 if same {
                     offsets[i] = o;
                     continue;
                 }
             }
             let o = self.ring.alloc(b.len() as u64, self.ubo_align).unwrap();
-            self.ring.write(o, b);
+            if i == 0 && const_poison() {
+                // Test: what isn't written below reads as NaN.
+                let nan = [0xFF, 0xFF, 0xC0, 0x7F].repeat(b.len() / 4);
+                self.ring.write(o, &nan);
+            }
+            if i == 0 {
+                for &(lo, hi) in &floats {
+                    if lo < hi {
+                        let (a, z) = (lo as usize * 16, hi as usize * 16);
+                        self.ring.write(o + a as u64, &b[a..z]);
+                    }
+                }
+                self.last_floats = floats;
+            } else {
+                self.ring.write(o, b);
+            }
+            self.frame_stats.block_uploads[i] += 1;
             offsets[i] = o as u32;
             let last = &mut self.last_blocks[i];
             last.1 = Some(o as u32);
@@ -4017,7 +4067,7 @@ impl Backend for Renderer {
         // Overlay hook: the stats panel's draw counters, VRAM, Vulkan version.
         crate::overlay::vk::renderer_frame(&self.gpu.instance, self.gpu._physical, s.drawn, s.resolves, self.pipelines.len(), self.textures.len());
         let line = format!(
-            "frame {frame}: {} drawn, {} skipped (shader {}, other {}), {} no-op, {} resolves, {} pipelines, {} textures uploaded ({} on the GPU, {} scaled, {} hashed), {} resolved into textures; {} submits, {} GPU fences, {} waits ({} for textures); ms: draws {:.1} (textures {:.1}: hash {:.1}, untile {:.1}) resolves {:.1} submits {:.1} waits {:.1}; of draws: sync {:.1} idx {:.1} consts {:.1} set1 {:.1} record {:.1}; watch: {} clean, protect {:.2} ms, faults {}; {} set1 writes; texture memo {} hits, {} lookups; gpu {:.1}",
+            "frame {frame}: {} drawn, {} skipped (shader {}, other {}), {} no-op, {} resolves, {} pipelines, {} textures uploaded ({} on the GPU, {} scaled, {} hashed), {} resolved into textures; {} submits, {} GPU fences, {} waits ({} for textures); ms: draws {:.1} (textures {:.1}: hash {:.1}, untile {:.1}) resolves {:.1} submits {:.1} waits {:.1}; of draws: sync {:.1} idx {:.1} consts {:.1} set1 {:.1} record {:.1}; watch: {} clean, protect {:.2} ms, faults {}; {} set1 writes; texture memo {} hits, {} lookups; blocks uploaded {:?}; gpu {:.1}",
             s.drawn,
             s.skipped_shader + s.skipped_other,
             s.skipped_shader,
@@ -4052,6 +4102,7 @@ impl Backend for Renderer {
             s.set1_writes,
             s.tex_memo_hits,
             s.tex_lookups,
+            s.block_uploads,
             (self.overlay_timer.as_ref().map_or(0, |t| t.busy_ns) - self.gpu_ns_seen) as f64 / 1e6,
         );
         self.gpu_ns_seen = self.overlay_timer.as_ref().map_or(0, |t| t.busy_ns);
@@ -4288,6 +4339,16 @@ pub fn create() -> Result<Box<Renderer>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constant_ranges_cover() {
+        assert!(covers((0, 256), (10, 20)));
+        assert!(covers((10, 20), (10, 20)));
+        assert!(covers((30, 40), (0, 0)));
+        assert!(!covers((10, 20), (9, 20)));
+        assert!(!covers((10, 20), (10, 21)));
+        assert!(!covers((0, 0), (5, 6)));
+    }
 
     #[test]
     fn aliased_colour_formats_share_storage() {

@@ -308,7 +308,8 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
   maps and the environment map are 4096x4096 at 4x): a quality trade-off, as a setting. CP
   leftovers (notes.md "CP leftovers: texture sets"; race frames ~1.9 ms of CP): the driver (~23%
   of the CP), PM4 decoding (~13%: `execute_buffer`, `execute_type3`, `set_registers`), memmove
-  (~5%). Locked instructions on the CP wait for its earlier writes to write-combined memory, so
+  (~5%, mostly the ring's constant blocks; per-constant masks were slower than one range per
+  shader, notes.md). Locked instructions on the CP wait for its earlier writes to write-combined memory, so
   removing one mostly moves the wait to the next; the upload ring in cached memory instead is
   slower (notes.md).
 - 21:9: elements the game anchors to 3D points (none seen in the first race) are narrowed like the

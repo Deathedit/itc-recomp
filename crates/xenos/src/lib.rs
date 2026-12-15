@@ -92,6 +92,10 @@ pub struct ShaderInfo {
     pub writes_point_size: bool,
     /// Highest interpolator register exported (VS) or read (PS), plus one.
     pub interpolators: u8,
+    /// The float constants read, as `fc` indices [lo, hi) (vertex 0-255,
+    /// pixel 256-511; a relative read covers its stage's 256; (0, 0) none).
+    /// None: unknown, treat every constant as read.
+    pub float_constants: Option<(u16, u16)>,
     /// Approximations and unsupported features this shader hit (for logs):
     /// memexport, unknown opcodes, emulated filtering, ...
     pub notes: Vec<String>,

@@ -190,6 +190,7 @@ fn enc_shader(key: &ShaderKey, c: &Compiled) -> Vec<u8> {
         e.u8(t.slot).u8(dim);
     }
     e.u8(i.color_targets).u8(i.writes_depth as u8).u8(i.uses_kill as u8).u8(i.writes_point_size as u8).u8(i.interpolators);
+    e.u32(i.float_constants.map_or(u32::MAX, |(lo, hi)| (lo as u32) << 16 | hi as u32));
     e.u32(i.notes.len() as u32);
     for n in &i.notes {
         e.bytes(n.as_bytes());
@@ -223,6 +224,10 @@ fn dec_shader(b: &[u8]) -> Option<(ShaderKey, Compiled)> {
         textures.push(xenos::TextureUse { slot, dim });
     }
     let (color_targets, writes_depth, uses_kill, writes_point_size, interpolators) = (d.u8()?, d.u8()? != 0, d.u8()? != 0, d.u8()? != 0, d.u8()?);
+    let float_constants = match d.u32()? {
+        u32::MAX => None,
+        v => Some(((v >> 16) as u16, v as u16)),
+    };
     let n = d.u32()?;
     let mut notes = Vec::new();
     for _ in 0..n {
@@ -233,11 +238,11 @@ fn dec_shader(b: &[u8]) -> Option<(ShaderKey, Compiled)> {
         return None;
     }
     let spirv = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
-    let info = xenos::ShaderInfo { vertex_fetch_constants, textures, color_targets, writes_depth, uses_kill, writes_point_size, interpolators, notes };
+    let info = xenos::ShaderInfo { vertex_fetch_constants, textures, color_targets, writes_depth, uses_kill, writes_point_size, interpolators, float_constants, notes };
     Some((ShaderKey { hash, stage, opts }, Compiled { spirv, info }))
 }
 
-const SHADERS_MAGIC: [u8; 8] = *b"ITCSHD01";
+const SHADERS_MAGIC: [u8; 8] = *b"ITCSHD02";
 
 /// Translations read from `shaders.bin`.
 pub type Loaded = Vec<(ShaderKey, Arc<Compiled>)>;
@@ -289,6 +294,7 @@ mod tests {
             uses_kill: false,
             writes_point_size: true,
             interpolators: 4,
+            float_constants: Some((256, 300)),
             notes: vec!["memexport".into()],
         };
         (key, Compiled { spirv: vec![0x0723_0203, 1, 2, hash as u32], info })

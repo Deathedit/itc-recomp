@@ -1326,3 +1326,28 @@ the CP's earlier writes to write-combined memory.
   CP per 1,000 race draws 0.986 / 0.972 ms cached against 0.835 / 0.823 write-combined
   (alternating runs, 2x 21:9, 240), ~18% worse. Kept write-combined.
 
+**Only the float constants read** (2026-12-15). Branch stacks (`perf record -e cycles:u -b`;
+LBR call graphs aren't allowed at paranoid 2, plain branch stacks are) put ~70% of the CP's
+memmove in `draw_with`'s ring writes, most of it the float constant block: 8 KB (512 vec4) written
+~1,290 times a race frame, ~10 MB into write-combined memory.
+- **Ranges:** the translator records the `fc` range each shader reads (`ShaderInfo::
+  float_constants`, [lo, hi); a relative read covers its stage's 256; kept in `shaders.bin` and the
+  pack, format `ITCSHD02`). The block is still allocated whole at its offset, but only the vertex
+  and pixel shaders' ranges are copied in; the rest is stale. Reusing the previous block also needs
+  its written ranges to cover this draw's. `ITC_CONST_RANGES=0` copies everything;
+  `ITC_CONST_POISON=1` (a test) fills the skipped constants with NaN first.
+- **Widths:** vertex shaders read 28 constants on average; pixel shaders 162, because the ones
+  with lights read a few low constants and a few at 501-511, so a single range spans most of the
+  stage.
+- **Tried, slower: per-constant masks.** A 512-bit mask per shader, copied in runs (with the fetch
+  constant block masked the same way by texture slots and vertex fetch constants) left only the
+  words read: CP per 1,000 race draws 1.03 against 0.83 for main. In 8-constant chunks: 0.861 /
+  0.867 against 0.844 / 0.841. More, smaller copies into write-combined memory cost more than the
+  bytes they skip.
+- **Results** (CP per 1,000 race draws, two pairs alternating with the previous commit): 0.822 /
+  0.797 / 0.809 / 0.813 ms against 0.829 / 0.829 / 0.828 / 0.828, ~2.5%; every run lower.
+- **Checks:** with `ITC_CONST_POISON=1`, generic vertex fetch both off and on, all 91 dumped
+  story frames (2380-4180, races included) byte-identical to earlier full-upload runs (race
+  frames vary run to run, but take one of a few paths; each matched one); `ITC_VK_VALIDATION=1`
+  clean through the first attract race; runtime and xenos tests.
+

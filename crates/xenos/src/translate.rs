@@ -47,6 +47,8 @@ struct Gen<'a> {
     exported_interps: u32,
     loop_depth_max: usize,
     uses_calls: bool,
+    /// Float constants read: [lo, hi) of `fc` indices.
+    consts: (u32, u32),
     /// Generic vertex fetches (`crate::generic`): each vertex fetch's slot
     /// in the push constants, by address.
     generic: Option<BTreeMap<u32, usize>>,
@@ -88,12 +90,15 @@ pub(crate) fn generate(
         exported_interps: 0,
         loop_depth_max: 0,
         uses_calls: false,
+        consts: (u32::MAX, 0),
         generic,
         cur_addr: 0,
         opcodes: BTreeSet::new(),
     };
     g.prescan();
     g.emit_program();
+    let (lo, hi) = g.consts;
+    g.info.float_constants = Some(if lo < hi { (lo as u16, hi as u16) } else { (0, 0) });
     let wgsl = g.assemble();
     let opcodes = std::mem::take(&mut g.opcodes);
     Ok((Output { wgsl, info: g.info }, opcodes))
@@ -241,6 +246,8 @@ impl<'a> Gen<'a> {
 
     fn const_read(&mut self, n: u32, rel: bool, a0: bool) -> String {
         let base = if self.pixel { 256 } else { 0 };
+        let (lo, hi) = if rel { (base, base + 256) } else { (base + n, base + n + 1) };
+        self.consts = (self.consts.0.min(lo), self.consts.1.max(hi));
         if rel {
             let addr = if a0 { "a0" } else { "aL" };
             format!("fc[{base}u + (u32({n} + {addr}) & 255u)]")
