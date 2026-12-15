@@ -31,3 +31,25 @@ pub fn short_idle() -> bool {
 /// The game's front buffer height: with the mirror, no render target is
 /// shorter (a tiled pass then fits in one image).
 pub const SCREEN_ROWS: u32 = 720;
+
+/// The tallest surface the game created for each EDRAM placement (pitch,
+/// MSAA, base): with the mirror a render target is sized by it, not by the
+/// EDRAM rows below its base (up to 4096).
+static SURFACE_ROWS: std::sync::Mutex<Option<std::collections::HashMap<(u32, u32, u32), u32>>> = std::sync::Mutex::new(None);
+/// Bumped when a placement's tallest surface grows.
+pub static SURFACE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A surface of `rows` rows at this placement was created.
+pub fn surface_created(pitch: u32, msaa: u32, base: u32, rows: u32) {
+    let mut t = SURFACE_ROWS.lock().unwrap();
+    let e = t.get_or_insert_with(Default::default).entry((pitch, msaa, base)).or_insert(0);
+    if rows > *e {
+        *e = rows;
+        SURFACE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The tallest surface created at this placement, if any.
+pub fn surface_rows(pitch: u32, msaa: u32, base: u32) -> Option<u32> {
+    SURFACE_ROWS.lock().unwrap().as_ref()?.get(&(pitch, msaa, base)).copied()
+}

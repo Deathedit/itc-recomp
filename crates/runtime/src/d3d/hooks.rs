@@ -190,6 +190,9 @@ hooks! {
         // D3DDevice_CreateSurface(width, height, format, msaa, parameters)
         let (w, h, f, m, from) = (arg(ctx, 0), arg(ctx, 1), arg(ctx, 2), arg(ctx, 3), caller(ctx));
         orig_sub_822A5E28(ctx);
+        if let Some(s) = Surface::read(arg(ctx, 0)) {
+            super::surface_created(s.pitch(), s.msaa(), s.target & 0xFFF, h);
+        }
         tracing::debug!("[d3d] CreateSurface {w}x{h} format {f:08X} msaa {m}: {}, {from}", surface(arg(ctx, 0)));
     }
     orig_sub_822A6210 => fn sub_822A6210(ctx) {

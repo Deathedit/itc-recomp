@@ -45,7 +45,8 @@ another surface left there; the overlaps only matter to a renderer that emulates
        bands of 256/256/208 rows (no race does). BeginTiling gets one tile, the union of the game's,
        so D3D records and replays the pass once and EndTiling resolves it in one go. With the mirror
        a target is an image of at least `SCREEN_ROWS` (720) rows, not the EDRAM's capacity (256 rows
-       for this one). `ITC_D3D_TILING=1` keeps the game's tiles.
+       for this one); otherwise as tall as the tallest surface the game created at that EDRAM
+       placement (notes.md "Render targets sized by the game's surfaces"). `ITC_D3D_TILING=1` keeps the game's tiles.
 
 ## What the short idle relies on
 After the CP has caught up, the GPU still reads vertex buffers straight from guest memory. (Indices,

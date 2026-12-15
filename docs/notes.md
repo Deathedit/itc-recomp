@@ -1410,7 +1410,8 @@ Story run to the first race (frames 0-6000, 2x 21:9, warm caches; `ITC_RENDER_TI
   from texture uploads 7 → 0 over two runs each, CP per 1,000 race draws 0.730 / 0.722 → 0.708 /
   0.712 ms, no GPU-bound frames.
 - **Left at the race start:** its first frame (3172) still spends ~13 ms outside textures,
-  creating the scene's render targets and scaled surfaces (dedicated allocations).
+  creating the scene's render targets and scaled surfaces (dedicated allocations; see "Render
+  targets sized by the game's surfaces").
 - **Checks:** a GPU test (`gpu_untile_matches_the_cpu`: 1-16 bytes a block, tiled and linear,
   every endian mode, widths not filling words) against the CPU untile; all 91 dumped story frames
   byte-identical to earlier runs, the video frames among them; `ITC_VK_VALIDATION=1` clean through
@@ -1424,3 +1425,33 @@ EDRAM checks, copies or transfers, and the GPU is busy ~2.9 ms a race frame (the
 (~9 a frame; 18,850 copied and 152,383 converted over 60 s), lazy copies 1.7 ms. Left as is: only
 that fallback pays it.
 
+## Render targets sized by the game's surfaces (2026-12-15)
+The Left item "a scene's first frame creates its render targets and scaled surfaces (~13 ms of CP
+at the first race's start)". Most of it was the size of the targets. A render target (a placement
+in EDRAM: base, pitch, MSAA, format) was an image as tall as the EDRAM rows below its base, up
+to 4,096, also with the mirror, where at least 720 rows was the only rule. At the race's 2.625x2
+scale that made 1280x2048, 560x4096 and 1040x2512 targets: 823 MiB for the race, 0.4-6 ms each
+to create (the driver's dedicated allocations, 13-92 MiB).
+
+- **Sized by the game's surfaces:** `D3DDevice_CreateSurface` (822A5E28, already hooked) records
+  the tallest surface the game made at each placement (pitch, MSAA, EDRAM base;
+  `d3d::surface_created`). With the mirror a target is that tall, and still at least 720 rows (a
+  tiled pass fits whole). Placements without a surface keep the EDRAM rows. The game makes its
+  surfaces at startup and while loading a race, before drawing into them. In the story run every
+  race target is now 720 rows (1040x1024 for the 1024x1024 ones): 308 MiB instead of 823.
+  `ITC_SURFACE_SIZES=0` sizes them by EDRAM as before.
+- **A surface made later and taller:** checked at a frame's end, beside the scale switch. Targets
+  shorter than their placement's tallest surface are dropped after one GPU wait and made again at
+  their next use; contents aren't kept. A pass into the new rows before then is clipped to the old
+  height for at most a frame. The story run never needs it. A test build that lifted the sizes at
+  frame 2000 remade 3 targets in 1.2 ms, validation clean, menu frames unchanged.
+- **Results** (story run, race start): the first visible frame (3173, end of the fade-in) creates
+  11 targets in 3.5 ms instead of 12.7 and 14 scaled surfaces in 1.7 ms instead of 3.0. Frames
+  3167-3168 (8.0 + 1.3 ms, was 11.1 + 2.6) and the 21:9 scale switch at 3166 (14 targets dropped,
+  42 → 26 ms) fall in black frames. The switch back after the race: 9.0 → 6.2 ms. All target
+  creation after the load: 31.9 → 16.3 ms. The render-target and scaled-surface log lines now
+  give their creation time.
+- **Checks:** menu frames 2380-3180 byte-identical to earlier runs. The race frames follow an
+  earlier run's camera path; where they differ (0.1-0.3% of pixels) it is the opponent's name and
+  number plate, which vary run to run. `ITC_VK_VALIDATION=1` clean through the story into the race
+  with five resolution switches, and with the growth test build; runtime tests.

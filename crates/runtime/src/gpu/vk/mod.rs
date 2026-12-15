@@ -794,6 +794,9 @@ pub struct Renderer {
     rts: HashMap<RtKey, RenderTarget>,
     pass: Option<PassKey>,
     textures: HashMap<TexKey, Texture>,
+    /// `d3d::SURFACE_GEN` when the targets were last checked against the
+    /// game's surfaces.
+    surface_gen: u64,
     /// Memory of the unscaled textures (they live until shutdown).
     tex_arena: device::Arena,
     samplers: HashMap<SamplerKey, vk::Sampler>,
@@ -1586,6 +1589,7 @@ impl Renderer {
                 pass: None,
                 textures: HashMap::default(),
                 tex_arena: device::Arena::default(),
+                surface_gen: 0,
                 samplers: HashMap::default(),
                 dummy,
                 dummy_sampler,
@@ -2046,11 +2050,49 @@ impl Renderer {
         let tiles_per_row = ((key.pitch * samples_x).div_ceil(80) * if wide { 2 } else { 1 }).max(1);
         let mut rows = (2048u32.saturating_sub(key.base) / tiles_per_row) * (16 / samples_y);
         if crate::d3d::mirror() {
-            // Surfaces are independent images, not EDRAM: at least the
-            // screen's height, so a pass D3D would tile fits whole.
+            // Surfaces are independent images, not EDRAM: as tall as the
+            // tallest surface the game made here (when it made one) and at
+            // least the screen's height, so a pass D3D would tile fits whole.
+            if let Some(h) = crate::d3d::surface_rows(key.pitch, key.msaa, key.base).filter(|_| surface_sizes_on()) {
+                rows = h;
+            }
             rows = rows.max(crate::d3d::SCREEN_ROWS);
         }
         (key.pitch.clamp(1, 8192), rows.clamp(16, 4096))
+    }
+
+    /// At a frame's end: targets shorter than a surface the game has since
+    /// made at their placement are dropped (made again, taller, at their next
+    /// use). Waits for the GPU once; contents aren't carried over (the game
+    /// made the surface to draw into it). The game makes its surfaces while
+    /// loading, so until then a pass into the new rows is at most one frame
+    /// clipped to the old height.
+    fn grow_targets(&mut self) -> Result<()> {
+        let short: Vec<RtKey> = self.rts.iter().filter(|(k, rt)| rt.height < Self::rt_size(k).1).map(|(k, _)| *k).collect();
+        if short.is_empty() {
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        self.begin()?;
+        self.end_pass();
+        self.flush_tracked_pass();
+        let old: Vec<RenderTarget> = short.iter().filter_map(|k| self.rts.remove(k)).collect();
+        self.last_draw_state = None;
+        self.submit(true)?;
+        unsafe {
+            let d = &self.gpu.device;
+            for rt in &old {
+                for v in [rt.view, rt.srgb_view, rt.depth_view, rt.stencil_view] {
+                    if v != vk::ImageView::null() {
+                        d.destroy_image_view(v, None);
+                    }
+                }
+                d.destroy_image(rt.image, None);
+                d.free_memory(rt.memory, None);
+            }
+        }
+        tracing::info!("[vk] {} render targets made taller for new surfaces ({short:X?}) in {:.1} ms", old.len(), t0.elapsed().as_secs_f64() * 1000.0);
+        Ok(())
     }
 
     /// Settings > MSAA changed: every target with an EDRAM MSAA mode gets a new
@@ -2148,6 +2190,7 @@ impl Renderer {
 
     fn render_target(&mut self, key: RtKey) -> Result<&RenderTarget> {
         if !self.rts.contains_key(&key) {
+            let t0 = std::time::Instant::now();
             let (w, h) = Self::rt_size(&key);
             let scale = self.scale;
             let max = self.gpu.limits.max_image_dimension2_d;
@@ -2202,7 +2245,11 @@ impl Renderer {
                 }
             }
             self.barrier();
-            tracing::info!("[vk] render target {key:X?}: {format:?} {w}x{h}, {samples} sample(s){}", if !scale.is_one() { format!(", at {scale}") } else { String::new() });
+            tracing::info!(
+                "[vk] render target {key:X?}: {format:?} {w}x{h}, {samples} sample(s){}, {:.2} ms",
+                if !scale.is_one() { format!(", at {scale}") } else { String::new() },
+                t0.elapsed().as_secs_f64() * 1e3
+            );
             self.rts.insert(
                 key,
                 RenderTarget {
@@ -4207,6 +4254,13 @@ impl Backend for Renderer {
                 self.log_once(format!("MSAA switch failed: {e:#}"));
             }
         }
+        let surfaces = crate::d3d::SURFACE_GEN.load(std::sync::atomic::Ordering::Acquire);
+        if surfaces != self.surface_gen {
+            self.surface_gen = surfaces;
+            if let Err(e) = self.grow_targets() {
+                self.log_once(format!("growing render targets failed: {e:#}"));
+            }
+        }
         res_switch_schedule(frame);
         let want = Scale::new(res_wanted(), wide_wanted());
         if want != self.scale {
@@ -4418,6 +4472,13 @@ fn untile_bytes(level: &texture::Level, bpb: u32) -> u64 {
 fn untile_small_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("ITC_UNTILE_SMALL").map_or(true, |v| v != "0"))
+}
+
+/// `ITC_SURFACE_SIZES=0`: with the mirror, render targets are as tall as
+/// the EDRAM rows below their base (up to 4096), not as the game's surfaces.
+fn surface_sizes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ITC_SURFACE_SIZES").map_or(true, |v| v != "0"))
 }
 
 /// `ITC_TEXTURE_ARENA=0`: every texture gets an allocation of its own.

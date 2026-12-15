@@ -209,6 +209,7 @@ impl Renderer {
     /// keeps every texel's offset) the scaled surface at `base`, and drops
     /// the surfaces another base overlaps.
     fn new_scaled_surface(&mut self, base: u32, pitch: u32, rows: u32, log_bpp: u32, tiled: bool, endian: u32) -> Result<()> {
+        let t0 = std::time::Instant::now();
         // Surfaces it overlaps are retired: memoised textures may change.
         self.tex_epoch += 1;
         // The rows kept below come from the buffer.
@@ -262,7 +263,7 @@ impl Renderer {
         if !self.logged.contains("scaled surfaces") {
             self.log_once("scaled surfaces".into());
         }
-        tracing::debug!("[vk] scaled surface {base:08X}: {pitch}x{rows} at {q}, {} bpp, {} KiB", 8 << log_bpp, size >> 10);
+        tracing::debug!("[vk] scaled surface {base:08X}: {pitch}x{rows} at {q}, {} bpp, {} KiB, {:.2} ms", 8 << log_bpp, size >> 10, t0.elapsed().as_secs_f64() * 1e3);
         Ok(())
     }
 
