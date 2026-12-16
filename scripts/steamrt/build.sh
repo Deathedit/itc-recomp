@@ -6,7 +6,8 @@
 #   nix-shell -p podman --run scripts/steamrt/build.sh     # NixOS
 #   scripts/steamrt/build.sh                               # podman installed
 #
-# Writes build/steamrt/dist/{itc,itc-shaderpack}. The SDK image (3.9 GB) goes
+# Writes build/steamrt/dist: itc, itc-shaderpack and, if game/ is there, the
+# shader pack (user/shaders.pack). The SDK image (3.9 GB) goes
 # to podman's own storage; Rust and cargo's downloads to build/steamrt/home.
 set -euo pipefail
 
@@ -53,3 +54,12 @@ install /target/release/itc /target/release/itc-shaderpack /dist/
 needed=$(readelf -d /dist/itc | sed -n 's/.*NEEDED.*\[\(.*\)\]/\1/p' | grep -vE '^(libc|libm|libdl|libpthread|librt|libgcc_s|ld-linux-x86-64)\.so' || true)
 [[ -z $needed ]] || { echo "unexpected libraries: $needed" >&2; exit 1; }
 echo "built, needs $(readelf -V /dist/itc | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)"
+
+# The shader pack, where the game looks for it when started from dist/. The
+# tool works in generated/ of the current folder, and /src is read-only.
+if [[ -d /src/game/DATA/SHADERS ]]; then
+    cd /tmp
+    /dist/itc-shaderpack /src/game /dist/user
+else
+    echo "no game/ in the repository: no shader pack made (later: itc-shaderpack <game dir>)"
+fi
