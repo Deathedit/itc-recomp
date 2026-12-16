@@ -1,31 +1,18 @@
-//! Predicated tiling as one pass (D3D mirror step 7, docs/plans/d3d-mirror.md).
+//! Predicated tiling as one pass (docs/plans/d3d-mirror.md, step 7).
 //!
 //! The game tiles a pass when its targets don't fit in EDRAM (the hub's
 //! 1280x720 4X scene: three bands of 256/256/208 rows). D3D records the
 //! pass once and its worker replays it per band behind predication, each
 //! band moved to the top of EDRAM by the window offset and then resolved.
-//! With the mirror a surface is an image of at least the screen's height
+//! Here a surface is an image of at least the screen's height
 //! (`SCREEN_ROWS`), so BeginTiling gets one tile, the union of the game's:
-//! the pass is drawn once and EndTiling resolves it in one go. Everything
-//! else stays D3D's (recording, replay, predication, the resolve).
-//! `ITC_D3D_TILING=1` keeps the game's tiles.
+//! the pass is drawn once and EndTiling resolves it in one go.
 
 use super::guest::word;
-use super::direct::{self, Mode, dev};
-use super::state::Orig;
+use super::direct::{self, Orig, dev};
 use crate::memory::{ld8, ld32, st8, st32};
 use abi::PpcContext;
 use std::sync::OnceLock;
-
-/// Whether tiled passes become one tile (with the mirror, unless `ITC_D3D_TILING=1`).
-pub fn one_pass() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = super::mirror() && !std::env::var("ITC_D3D_TILING").is_ok_and(|v| v != "0");
-        tracing::info!("[d3d] tiled passes {}", if on { "drawn as one tile" } else { "tiled as D3D does" });
-        on
-    })
-}
 
 /// The union of `count` rectangles (x0, y0, x1, y1; 16 bytes each) at `rects`.
 fn union(rects: u32, count: u32) -> Option<[u32; 4]> {
@@ -44,13 +31,13 @@ fn union(rects: u32, count: u32) -> Option<[u32; 4]> {
 /// tile instead of several, when their union fits the targets.
 pub fn begin(ctx: &mut PpcContext) {
     let (count, rects) = (ctx.r[5] as u32, ctx.r[6] as u32);
-    if count < 2 || !one_pass() {
+    if count < 2 {
         return;
     }
     let Some(u) = union(rects, count) else { return };
     if u[3] > super::SCREEN_ROWS {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!("[d3d] a tiled pass {u:?} is taller than {} rows: tiled as D3D does", super::SCREEN_ROWS));
+        ONCE.call_once(|| tracing::warn!("[d3d] a tiled pass {u:?} is taller than {} rows: kept in tiles, not drawn", super::SCREEN_ROWS));
         return;
     }
     static RECT: OnceLock<u32> = OnceLock::new();
@@ -72,7 +59,7 @@ const LIST_END: u32 = 0x32E4;
 pub unsafe fn start_queue(ctx: &mut PpcContext, orig: Orig) {
     let d = ctx.r[3] as u32;
     unsafe {
-        if direct::mode() != Mode::On || ld32(d + dev::TILES) != 1 {
+        if ld32(d + dev::TILES) != 1 {
             return orig(ctx);
         }
         direct::kick_off(ctx, d);

@@ -1,18 +1,15 @@
-//! Draw packets: where the indices come from, reading them, and turning the
+//! Draws: where the indices come from, reading them, and turning the
 //! Xenos primitive types into what Vulkan draws (CPU index expansion; the
 //! rectangle list goes through a geometry shader).
 
-use super::regs::{self, DrawInitiator, prim, source};
+use super::regs::{DrawInitiator, prim, source};
 use crate::memory::{physical, physical_to_guest};
 
-/// The indices of a DRAW_INDX / DRAW_INDX_2 packet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IndexSource {
     /// An index buffer in guest physical memory.
     Dma { base: u32, count: u32, endian: u32 },
     Auto,
-    /// Indices in the packet (raw dwords, 16-bit indices packed low half first).
-    Immediate(Vec<u32>),
 }
 
 #[derive(Clone, Debug)]
@@ -59,13 +56,6 @@ pub fn read_indices(packet: &DrawPacket) -> Vec<u32> {
                 out.truncate(count);
             }
             out
-        }
-        IndexSource::Immediate(words) => {
-            if packet.initiator.index_32bit {
-                words.iter().copied().take(n as usize).collect()
-            } else {
-                (0..n.min(words.len() as u32 * 2)).map(|i| (words[(i / 2) as usize] >> (16 * (i & 1))) & 0xFFFF).collect()
-            }
         }
     }
 }
@@ -215,42 +205,23 @@ pub fn expand(prim_type: u32, indices: &[u32]) -> Option<(Topology, Vec<u32>)> {
     Some((t, out))
 }
 
-/// Decodes the index part of a draw packet from its dwords after the
-/// initiator (DMA: base, size; immediate: the indices).
+/// Decodes a draw record: the initiator, then an index buffer's base and size.
 pub fn decode_packet(initiator: u32, rest: &[u32]) -> DrawPacket {
     let initiator = DrawInitiator::decode(initiator);
     let indices = match initiator.source_select {
         source::DMA if rest.len() >= 2 => {
             IndexSource::Dma { base: rest[0], count: rest[1] & 0x00FF_FFFF, endian: rest[1] >> 30 }
         }
-        source::IMMEDIATE => IndexSource::Immediate(rest.to_vec()),
         _ => IndexSource::Auto,
     };
     DrawPacket { initiator, indices }
 }
 
-/// The multi-primitive reset index if enabled.
 /// Point sprites without a geometry shader: each point index `i` becomes two
 /// triangles over the vertex indices `i << 2 | corner` (corner bit 0 = x,
 /// bit 1 = y), which the `xenos::Options::vs_point_sprite` VS decodes.
 pub fn point_sprite_indices(points: &[u32]) -> Vec<u32> {
     points.iter().flat_map(|&i| [0, 1, 2, 2, 1, 3].map(|c| i << 2 | c)).collect()
-}
-
-/// PA_SU_POINT_SIZE and PA_SU_POINT_MINMAX: the sprite (width, height) and
-/// the (min, max) diameter for a VS point size, in pixels (the registers hold
-/// radii in 12.4 fixed point).
-pub fn point_sizes(regs: &[u32]) -> ([f32; 2], [f32; 2]) {
-    let size = regs[regs::PA_SU_POINT_SIZE as usize];
-    let minmax = regs[regs::PA_SU_POINT_MINMAX as usize];
-    let px = |v: u32| (v & 0xFFFF) as f32 / 8.0;
-    ([px(size >> 16), px(size)], [px(minmax), px(minmax >> 16)])
-}
-
-pub fn reset_index(regs: &[u32]) -> Option<u32> {
-    regs::ScModeCntl::decode(regs[regs::PA_SU_SC_MODE_CNTL as usize])
-        .multi_prim_ib
-        .then_some(regs[regs::VGT_MULTI_PRIM_IB_RESET_INDX as usize])
 }
 
 #[cfg(test)]
@@ -289,11 +260,6 @@ mod tests {
         for t in point_sprite_indices(&[7]).chunks(3) {
             assert!(t.iter().all(|v| v >> 2 == 7));
         }
-        let mut regs = vec![0u32; 0x10000];
-        // Radius 1.0 (16 in 12.4) wide = 2 px, 1 px high; diameters 0.5..8.
-        regs[regs::PA_SU_POINT_SIZE as usize] = 16 << 16 | 8;
-        regs[regs::PA_SU_POINT_MINMAX as usize] = 64 << 16 | 4;
-        assert_eq!(point_sizes(&regs), ([2.0, 1.0], [0.5, 8.0]));
     }
 
     #[test]
@@ -317,8 +283,6 @@ mod tests {
             indices: IndexSource::Dma { base: physical(buf), count: 3, endian: 2 },
         };
         assert_eq!(read_indices(&p), vec![7, 0x10000, 9]);
-        let p = DrawPacket { initiator: DrawInitiator::decode(3 << 16 | 1 << 6 | 4), indices: IndexSource::Immediate(vec![0x0002_0001, 3]) };
-        assert_eq!(read_indices(&p), vec![1, 2, 3]);
         crate::heap::physical().free(buf);
     }
 }

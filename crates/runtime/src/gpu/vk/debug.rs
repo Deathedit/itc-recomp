@@ -36,18 +36,18 @@ impl Renderer {
         self.dump.as_ref().is_some_and(|d| (d.frame..=d.last).contains(&(self.frame + 1)))
     }
 
-    pub(super) fn trace_draw(&mut self, regs: &[u32], shaders: &ShaderState, pass: &PassKey, uses: &[xenos::TextureUse], prim: u32, count: usize) {
+    pub(super) fn trace_draw(&mut self, st: &State, shaders: &ShaderState, pass: &PassKey, uses: &[xenos::TextureUse], prim: u32, count: usize) {
         self.trace_seq += 1;
         let mut line = format!(
             "[trace] #{} draw vs {:016x} ps {:016x} prim {prim} n {count} vte {:03x}",
             self.trace_seq,
             shaders.vs.as_ref().map_or(0, |m| m.hash),
             shaders.ps.as_ref().map_or(0, |m| m.hash),
-            regs[regs::PA_CL_VTE_CNTL as usize]
+            st.viewport_on
         );
         for (i, c) in pass.colors.iter().enumerate() {
             if let Some(k) = c {
-                let ci = ColorInfo::decode(regs[regs::COLOR_INFO[i] as usize]);
+                let ci = st.colors[i];
                 line += &format!(
                     " | rt{i} base {} pitch {} fmt {} bias {} msaa {} mask {:x} blend {:08x}",
                     k.base,
@@ -55,8 +55,8 @@ impl Renderer {
                     ci.format,
                     ci.exp_bias,
                     k.msaa,
-                    (regs[regs::RB_COLOR_MASK as usize] >> (4 * i)) & 0xF,
-                    regs[regs::BLENDCONTROL[i] as usize]
+                    (st.color_mask >> (4 * i)) & 0xF,
+                    st.blend[i]
                 );
             }
         }
@@ -64,9 +64,8 @@ impl Renderer {
             line += &format!(" | depth base {} fmt {}", d.base, d.format & 0xFF);
         }
         for u in uses {
-            let base = (regs::SHADER_CONSTANT_FETCH_00_0 + u.slot as u32 * 6) as usize;
-            let d = &regs[base..base + 6];
-            let t = TextureFetch::decode(d);
+            let d = st.constants.texture(u.slot as usize);
+            let t = TextureFetch::decode(&d);
             let exp_adjust = ((d[3] >> 13) & 0x3F) as i32;
             let exp_adjust = (exp_adjust << 26) >> 26;
             line += &format!(
@@ -86,7 +85,7 @@ impl Renderer {
                 t.border_color
             );
         }
-        let c = |i: u32| [0, 1, 2, 3].map(|j| f32::from_bits(regs[(0x4400 + i * 4 + j) as usize]));
+        let c = |i: usize| st.constants.float4(256 + i);
         line += &format!(" | ps c0 {:?} c1 {:?} c2 {:?} c3 {:?}", c(0), c(1), c(2), c(3));
         if prim == regs::prim::RECTANGLE_LIST {
             // Full-screen passes: every non-zero pixel shader constant, and the bool constants.
@@ -96,9 +95,9 @@ impl Renderer {
                     line += &format!(" c{i} {v:?}");
                 }
             }
-            line += &format!(" bools {:08x?}", &regs[0x4900..0x4908]);
+            line += &format!(" bools {:08x?}", st.constants.bools());
             // The D3D rectangle's vertices (vertex fetch 95, 10 dwords each).
-            let (a, e, sz) = regs::vertex_fetch(regs, 95);
+            let (a, e, sz) = st.constants.vertex(95);
             if a != 0 {
                 let g = crate::memory::physical_to_guest(crate::memory::physical(a));
                 let v: Vec<f32> = (0..(sz / 4).min(30)).map(|i| f32::from_bits(super::super::tiling::gpu_load(g + i * 4, e))).collect();

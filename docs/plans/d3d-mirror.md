@@ -1,16 +1,18 @@
 # Mirroring Direct3D 9 onto Vulkan
 
-The game links D3D9 2.0.3215.1 statically. Until now the recompiled D3D wrote PM4 into a ring and our
-command processor emulated the GPU from it, including EDRAM. Here the game's D3D calls are taken over
-by the host (`crates/runtime/src/d3d/`), one area at a time; whatever isn't taken over yet still goes
-through the PM4 renderer, so the game runs at every step. `ITC_D3D_MIRROR=0` turns the mirror off.
+The game links D3D9 2.0.3215.1 statically. At first the recompiled D3D wrote PM4 into a ring and our
+command processor emulated the GPU from it, including EDRAM. D3D's calls were then taken over by the host
+(`crates/runtime/src/d3d/`) one area at a time. Since 2026-12-16 there is one route: D3D's draws, clears,
+resolves, fences and swaps reach the renderer as records, and no PM4 is read ("Draws without PM4" below).
+The sections before that one describe the way there; `ITC_D3D_MIRROR`, `ITC_D3D_DIRECT`, `ITC_D3D_DIRECT_CHECK`,
+`ITC_D3D_TILING` and `ITC_D3D_NATIVE_DRAW` no longer exist.
 
 ## How a call reaches the host
 - `config/hooks.toml` lists the D3D functions; the recompiler emits the originals as `orig_sub_X` and
   `d3d/hooks.rs` defines `sub_X`. Function addresses come from matching the SDK's library against the
   XEX; only names, addresses and field offsets are used, no SDK code or headers.
-- Order with the remaining PM4: a hook that replaces GPU work puts a marker packet in the command
-  stream where D3D would have written its own packets; the CP runs the host command when it gets there.
+- What a hook draws goes into a record in host memory (`d3d/direct.rs`); D3D's kick-off hands the records
+  so far to the command processor's thread, which runs them in order (`gpu/cp.rs`).
 - `ITC_D3D_TRACE=frame[-frame]` logs a frame's calls (frames counted by Swap).
 - D3D's inlined setters write the device's shadow state directly, so state is read from the device at
   the draw, not collected from setter calls.
@@ -115,13 +117,13 @@ mirror-off run are byte-identical; the other mirror-off run matches up to frame 
   with depth at 4x).
 
 ## Draws without PM4 (2026-12-16, branch d3d-native-draw)
-The aim is one native route with the PM4 emulation deleted, in four steps: 1 all draws, 2 clears,
+The aim was one native route with the PM4 emulation deleted, in four steps: 1 all draws, 2 clears,
 resolves and the hub's tiled passes, 3 fences, callbacks and swaps, 4 delete the PM4 decoder, the
-EDRAM overlap code and `ITC_D3D_MIRROR=0`. Until then PM4 is the reference each step is checked
-against. Nothing outside D3D's own functions writes GPU commands (searched the generated code for ring
+EDRAM overlap code and `ITC_D3D_MIRROR=0`. Until then PM4 was the reference each step was checked
+against: steps 1-3 describe the code as it was then, up to commit 194dfe7, which still has both routes. Nothing outside D3D's own functions writes GPU commands (searched the generated code for ring
 pushes and type-3 headers; XGRAPHICS only reads command buffers).
 
-### Step 1: draws (`d3d/direct.rs`, off by default: `ITC_D3D_NATIVE_DRAW=1`)
+### Step 1: draws (`d3d/direct.rs`, then off by default: `ITC_D3D_NATIVE_DRAW=1`)
 - The hooks on DrawVertices, DrawIndexedVertices, BeginVertices and BeginIndexedVertices do D3D's
   flush themselves: the changed registers, the shaders to load and the draws go into a record in host
   memory, with a two-dword marker in D3D's ring that keeps the order with what is still PM4. The
@@ -233,7 +235,41 @@ writes some into its ring; nothing looks at it. Check mode and the default still
   | CP ms per 1,000 draws | 0.712 / 0.726 / 0.695 | 0.625 / 0.636 / 0.634 |
   | render thread CPU, ms a frame (mean) | 2.85 | 2.57 |
 
-### Step 4, left
-- Make direct the default, then delete the decoder, the EDRAM overlap code, `ITC_D3D_MIRROR=0` and check
-  mode. Check mode is the last thing that compares against D3D's own commands, so it goes last.
-- Give the renderer its own state in place of the Xenos register file.
+### Step 4: one route (2026-12-16)
+Direct is the only route; nothing needs a switch. About 2,400 lines fewer.
+- **Deleted:** the PM4 decoder (type-0/2/3 packets, predication, indirect buffers), the ring's reader and
+  read-pointer write-back, check mode, `vk/edram.rs` (overlap copies and transfers) and its shaders,
+  `d3d/state.rs` and its three SetPending hooks with the one on 822AED18 (our flush replaced them), and
+  `ITC_D3D_MIRROR`, `ITC_D3D_NATIVE_DRAW`, `ITC_D3D_TILING`, `ITC_D3D_DIRECT`, `ITC_D3D_DIRECT_CHECK`,
+  `ITC_SURFACE_SIZES`, `ITC_NO_EDRAM_SYNC`, `ITC_NO_EDRAM_TRANSFER`, `ITC_TRACE_PREDICATION`.
+- **The renderer's own state** (`gpu/state.rs`): `State` has typed fields (targets, blend, depth, stencil,
+  viewport, scissors, copy) and the constant blocks. D3D keeps its render states in the console's register
+  encoding, so a record still names them by register number; `State::set` decodes each once, when it
+  changes. Before, every draw decoded them from an array of 0x5000 registers.
+- **D3D's ring** stays: D3D hands out vertex memory from it and kicks off by how full it is. A record moves
+  its pointer on 8 bytes, so a kick-off always has something to hand over.
+- **A possible fence loss, found by reading:** allocating vertex memory inside a clear's or a resolve's
+  record could kick off and set a fence while that record was being written. It's allocated first now.
+  No run had hit it.
+- **Pictures** (story, 1x, 30 frames/s, frame clock): the new builds reach the race intro 2-3 frames
+  earlier, as the loading thread gets through the load faster. With that thread held for 40 ms in a
+  throwaway build, the load takes as many frames as before and all 731 frames 3235-3965 are byte-identical
+  to step 3's (693 distinct pictures). Other runs land on one of several
+  load lengths, and the race differs slightly with each. The final build's first story run matched earlier
+  runs in all 251 sampled frames, its second in 242; the other 9 are the highlighted menu entry's pulse. The
+  first run of a newly built program starts 0.4 s later, which moves the menus a frame: compare
+  second runs.
+- **Runs:** free roam at 240 (4), story at 4x 240 (3), at 2x 240, at 1x 30 (2), attract at 240, and 2x MSAA
+  with validation and four live MSAA switches: none stalled, no errors, nothing from validation, 0 draws
+  lost.
+- **Time** (as step 1, three interleaved runs each): the same as step 3.
+
+  | | step 3, direct | step 4 |
+  |---|---|---|
+  | CP ms per 1,000 draws | 0.630 / 0.621 / 0.627 | 0.628 / 0.639 / 0.625 |
+  | render thread CPU, ms a frame (mean) | 2.60 | 2.62 |
+
+- **No reference any more:** nothing compares against D3D's own commands now. Commit 194dfe7 has both routes
+  and check mode, for telling a bug in the records from an older one.
+- **Not covered:** draws while D3D records a command buffer, or in a pass of several tiles. They are
+  counted as lost, with one error in the log.

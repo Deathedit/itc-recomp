@@ -25,7 +25,6 @@ pub enum Label {
     TextureLoad,
     TextureUntile,
     Scaled,
-    Edram,
     Present,
     Lazy,
     Readback,

@@ -155,8 +155,7 @@ impl Gpu {
                 .texture_compression_bc(supported.texture_compression_bc == vk::TRUE)
                 .independent_blend(supported.independent_blend == vk::TRUE)
                 .vertex_pipeline_stores_and_atomics(supported.vertex_pipeline_stores_and_atomics == vk::TRUE)
-                .fragment_stores_and_atomics(supported.fragment_stores_and_atomics == vk::TRUE)
-                .sample_rate_shading(supported.sample_rate_shading == vk::TRUE);
+                .fragment_stores_and_atomics(supported.fragment_stores_and_atomics == vk::TRUE);
             if supported.geometry_shader != vk::TRUE {
                 tracing::warn!("[vk] no geometry shaders: rectangle lists will draw wrong");
             }
@@ -239,11 +238,6 @@ impl Gpu {
         r.is_ok_and(|p| p.sample_counts.contains(vk::SampleCountFlags::from_raw(samples)))
     }
 
-    /// Per-sample fragment shading (SampleId), for EDRAM transfers into
-    /// multisampled targets.
-    pub fn sample_rate_shading(&self) -> bool {
-        unsafe { self.instance.get_physical_device_features(self._physical).sample_rate_shading == vk::TRUE }
-    }
 
     pub fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags, prefer: vk::MemoryPropertyFlags) -> Result<u32> {
         let ok = |i: u32, f: vk::MemoryPropertyFlags| bits & (1 << i) != 0 && self.memory.memory_types[i as usize].property_flags.contains(f);

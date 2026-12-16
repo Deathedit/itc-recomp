@@ -1,26 +1,27 @@
 # The renderer: `crates/runtime/src/gpu/`
 
-The draw path's host half (contract: `gpu.md`, shader API: `crates/xenos/src/lib.rs`). The command
-processor (`cp.rs`) captures shaders and decodes draws, then hands every draw and resolve to a
+The draw path's host half (contract: `gpu.md`, shader API: `crates/xenos/src/lib.rs`). D3D's draws,
+clears, resolves, fences and swaps arrive as records (`d3d/`, `d3d-mirror.md`). The command processor
+(`cp.rs`) runs them: it keeps the state and the shaders, and hands every draw and resolve to a
 `Backend`, the Vulkan renderer (`vk/`). Without a renderer (tests, `ITC_NO_RENDERER`, no Vulkan)
 draws are counted and skipped and resolves fill their destination with the last clear, as before.
 
 ## Modules
 | file | what |
 |---|---|
-| `regs.rs` | register numbers (Xenia `register_table.inc`, checked against the game's writes) and decoders: surface/colour/depth info, scissor, window offset, VTE, SC mode, depth/blend/colour control, copy control/dest, shader options, vertex fetch, `ndc_transform` |
-| `draw.rs` | DRAW_INDX(_2) packets, index reading (DMA with endian / auto / immediate), reset index, primitive expansion |
-| `shader.rs` | IM_LOAD / IM_LOAD_IMMEDIATE capture by FNV-1a hash, `ITC_DUMP_SHADERS`, the translation cache (hash, stage, `xenos::Options`) |
+| `state.rs` | `State`, what a draw or resolve depends on (targets, blend, depth, viewport, scissors, copy, constants), decoded once when a record changes it; shader options, `ndc_transform` |
+| `regs.rs` | how D3D encodes its render states: the console's register numbers (Xenia `register_table.inc`) and fields |
+| `draw.rs` | draws: index reading (buffer with endian / auto), restart index, primitive expansion |
+| `shader.rs` | shader microcode by FNV-1a hash, `ITC_DUMP_SHADERS`, the translation cache (hash, stage, `xenos::Options`) |
 | `cache.rs` | `user/cache`: append-only record files, `shaders.bin` (translations by hash, stage, options; keyed by `xenos::VERSION`) |
 | `vk/prebuild.rs` | `pipelines.bin` (pipeline keys seen), `vk_pipeline.cache`, the startup worker rebuilding recorded pipelines |
 | `texture.rs` | texture fetch constants, Xenos formats → host formats, the memory layout (mips, packed mip tails, cube faces, stacked and tiled 3D), CPU untile + convert, content hash |
 | `resolve.rs` | resolve rectangle (vertex fetch 0's three corners + window offset), destination packing, tiling, endian, the CPU resolve |
 | `vk/device.rs` | the renderer's own instance/device (no surface), guest physical memory import, images, host buffers |
 | `vk/mod.rs` | the `Backend`: render targets, pipelines, passes, uniforms, textures, samplers, resolves, submits |
-| `vk/edram.rs` | EDRAM overlaps between render target images: tile ranges, write order, tile-by-tile copies, and transfers across formats/sample counts through an EDRAM-layout buffer |
 | `vk/debug.rs` | `ITC_DUMP_RESOLVES`: one frame's draws/resolves traced, resolve sources dumped as PFM/PPM |
 | `vk/spirv.rs` | hand-assembled SPIR-V geometry shader for rectangle lists |
-| `vk/host_shaders.rs` | WGSL → SPIR-V (naga): the colour and depth resolve compute shaders (1x and multisampled), the EDRAM store/load transfer shaders, the texture untile shader and the `ITC_TEST_SHADERS` shaders |
+| `vk/host_shaders.rs` | WGSL → SPIR-V (naga): the colour and depth resolve compute shaders (1x and multisampled), the texture untile shader and the `ITC_TEST_SHADERS` shaders |
 
 ## Design
 - **Threads.** The renderer lives on the CP thread and owns its own Vulkan device; the window keeps its
@@ -29,13 +30,12 @@ draws are counted and skipped and resolves fill their destination with the last 
   The two devices are created under one lock (`gpu::VULKAN_INIT`): concurrent creation crashed.
 - **Batches and fences.** Command buffers are submitted without waiting and signal a timeline
   semaphore; each batch remembers its value, its descriptor pools and where it left the upload ring
-  (256 MiB, circular), and both are reclaimed once the timeline passes it. D3D fences the CPU can see
-  (EVENT_WRITE_SHD, the scratch write-back, MEM_WRITE, REG_TO_MEM, COND_WRITE's write, the RPTR
-  write-back) are recorded as `vkCmdUpdateBuffer` into the imported guest memory after a barrier, so they
+  (256 MiB, circular), and both are reclaimed once the timeline passes it. D3D fences are recorded as
+  `vkCmdUpdateBuffer` into the imported guest memory after a barrier, so they
   land in order with the rendering (`Backend::write_memory`; `Cp::fence_store`). The CP kicks (submits
-  without waiting) after each ring chunk and when a WAIT_REG_MEM first fails. The CPU waits only where it
-  needs GPU results: a texture whose range a pending resolve writes (and that the GPU path cannot take),
-  CPU readback resolves, INTERRUPT, COND_WRITE polling memory and XE_SWAP. Without the import (mirror
+  without waiting) after each batch of records and when a wait for memory first fails. The CPU waits only
+  where it needs GPU results: a texture whose range a pending resolve writes (and that the GPU path cannot
+  take), CPU readback resolves, callbacks, and swaps the GPU can't present. Without the import (mirror
   fallback) fences fall back to flush + CPU store.
 - **Shadow.** Compute writes straight into host memory crossed PCIe at ~170 ms per frame, so resolves
   write a device-local copy of guest memory (512 MiB) and then copy the destination span (whole tile
@@ -46,7 +46,8 @@ draws are counted and skipped and resolves fill their destination with the last 
   binding 0). Fallback (`ITC_NO_HOST_IMPORT`, or a driver that refuses): a host-visible mirror filled per
   draw with the vertex fetch ranges in `ShaderInfo`.
 - **Render targets** are images keyed by (EDRAM base, pitch, storage format, MSAA), in pixel
-  coordinates with the guest's sample count (see MSAA), height from the EDRAM space left after the base (≤ 4096). Everything stays in
+  coordinates with the guest's sample count (see MSAA), as tall as the tallest surface the game created there
+  and at least 720 rows. Everything stays in
   `GENERAL` layout; a coarse all-commands barrier separates passes, copies and dispatches.
   Formats: 8_8_8_8 → RGBA8, 2_10_10_10 → A2B10G10R10, 2_10_10_10_FLOAT and
   16_16_16_16_FLOAT → RGBA16F, 16_16(_16_16) → R32G32(B32A32) float (the ±32 fixed range fits; the PS
@@ -57,25 +58,9 @@ draws are counted and skipped and resolves fill their destination with the last 
   **Aliasing:** the storage format folds 8_8_8_8_GAMMA, 2_10_10_10_AS_10_10_10_10 and
   2_10_10_10_FLOAT_AS_16_16_16_16 into their base format (as in EDRAM and Xenia), so a target drawn as
   7e3 and resolved "as 16_16_16_16" (the race's last passes) is one image.
-  **Overlaps** (`edram.rs`): each target remembers the order of its last write and the rows written. When a
-  pass (on a pass change) or a resolve uses a target whose EDRAM tiles a later-written target covers, the
-  newer tiles are copied in with `vkCmdCopyImage` (80x16-sample tiles, 40x16 at 64 bpp, merged into
-  rectangles where both sides continue: one region per copy at equal pitch; per-tile regions cost ~1 ms a
-  frame in driver blits), for the same storage format and MSAA at any base and pitch. The renderer's
-  summary line counts copies, conversions, unconverted overlaps, checks and their CPU time (~0.4 ms a
-  race frame) and the most frequent overlap pairs. **Transfers** (different storage format, sample count,
-  or depth vs colour): a compute pass stores the newer target's samples in the overlapping tiles as raw
-  EDRAM words into a 10 MiB EDRAM-layout buffer (per sample: 2X stacks a pixel's samples vertically, 4X
-  2x2; 64 bpp tiles 40 pixels wide; depth tiles' 40-sample halves swapped, as Xenia), then a per-sample
-  fragment pass (`sampleRateShading`, `@builtin(sample_index)`) over the older target's overlapping rows
-  decodes its own samples from those words (8888, 2_10_10_10, 7e3, 16-bit fixed and float, 32-bit float,
-  24-bit unorm or 20e4 depth + stencil). Depth destinations write `frag_depth` with stencil 0, then one
-  draw per stencil bit through the stencil write mask (no `VK_EXT_shader_stencil_export` on NVIDIA). The
-  bits are exact (24-bit unorm conversions are exact both ways: `d × 16777215 + 0.5` is off by one for a
-  quarter of the values; the depth resolve uses the same code). The race hits ~1600 a race frame (~10
-  pairs, e.g. 7e3 2X ↔ 8888 1x, D24FS8 4X over 7e3 2X, 16_16 over 8888, 8888 4X over 7e3 4X); they cost
-  no frame rate. `ITC_NO_EDRAM_TRANSFER=1` skips them (counted as unconverted). `ITC_NO_EDRAM_SYNC=1` turns
-  all overlap handling off.
+  **Overlaps:** each surface is an image of its own. On the console they share EDRAM, but no pass of the
+  game reads what another surface left there. (Until 2026-12-16 `vk/edram.rs` could copy and convert
+  overlapping tiles; off by default since the D3D mirror, then deleted.)
   **Gamma:** 8_8_8_8_GAMMA draws through an `R8G8B8A8_SRGB` view of the RGBA8 image (`MUTABLE_FORMAT`),
   so blending happens in linear and the image holds gamma-encoded bits like EDRAM. That is the sRGB
   curve, not the Xenos piecewise-linear gamma ramp (close; an approximation). Neither title nor race
@@ -87,7 +72,7 @@ draws are counted and skipped and resolves fill their destination with the last 
   = sample `s & 1`) in a multisampled variant of the compute resolve: colour averages them, depth and
   stencil take the lowest selected sample. Clears go through `vkCmdClearAttachments` on the cleared
   rectangle (all samples). Predicated tiling works unchanged: each band's draws hit the same sample image
-  within its scissor. Requirements: the compute resolve, sample-rate shading and 2/4-sample support for
+  within its scissor. Requirements: the compute resolve and 2/4-sample support for
   every RT format; otherwise (or `ITC_MSAA=0`) MSAA targets are 1x images and every sample equals the
   pixel. A multisampled source on the CPU readback path is skipped (logged once). The race renders its
   scene 2X (7e3, 1040 wide) and its 4X 1280x512 bands; frame rate is unchanged (30).
@@ -213,19 +198,16 @@ draws are counted and skipped and resolves fill their destination with the last 
 - `ITC_SHADER_CACHE=0`: no `user/cache` (translated shaders, recorded pipelines, Vulkan pipeline
   cache; `gpu/cache.rs`, `vk/prebuild.rs`). `=verify`: each cached translation is checked against a
   fresh one the first time it's used (logs "verified" / "differs").
-- `ITC_LOG_DRAWS=[frame:]N`: the register state of the first N draws/resolves (from presented frame
+- `ITC_LOG_DRAWS=[frame:]N`: the state of the first N draws/resolves (from presented frame
   `frame` on).
 - `ITC_TEST_SHADERS=1`: built-in shaders instead of translation (clears from vertex data; other draws
   as a quad sampling texture slot 0); `ITC_TEST_COLOR=r,g,b,a` paints rectangle lists.
 - `ITC_VK_VALIDATION=1`: Khronos validation layer. `ITC_NO_RENDERER`, `ITC_NO_HOST_IMPORT`,
-  `ITC_CPU_RESOLVE`: fallbacks. `ITC_NO_EDRAM_SYNC=1`: no overlap copies or transfers.
-  `ITC_NO_EDRAM_TRANSFER=1`: same-format copies only. `ITC_MSAA=0`: MSAA targets as 1x images.
+  `ITC_CPU_RESOLVE`: fallbacks. `ITC_MSAA=0`: MSAA targets as 1x images.
 - `ITC_DUMP_RESOLVES=dir[:frame]` (default frame 1800): that frame's draws (targets, exp bias, MSAA, blend,
   textures with signs/exp adjust/swizzle, PS constants, bools and rectangle vertices of full-screen
   passes) and resolves in `itc.log`, each resolve's source as `NNN_fmtF_WxH.pfm` (floats) + `.ppm`
   (clamped). Each dump waits for the GPU.
-- `ITC_TRACE_PREDICATION=frame`: every predicated PM4 packet of that frame with the bin mask/select. The
-  CP's per-frame debug line counts predicated packets skipped.
 - `ITC_TEXTURE_WATCH=0`: no write protection; every texture is rehashed once per frame (the old path).
 - `ITC_INDEX_CACHE=0`: indices are rebuilt and uploaded every draw (no index cache).
 - `ITC_STATE_SKIP=0`: every draw binds and sets all its state, even what the previous draw set.
@@ -239,12 +221,12 @@ draws are counted and skipped and resolves fill their destination with the last 
 - `ITC_GPU_PASSES=N`: GPU time per pass and per kind of copy (timestamp queries), averaged over N
   frames, in `itc.log`: render passes by their first target (pitch, format, MSAA), resolves (by
   source target and size: the 1x copy in game pixels, the scaled one in host pixels), scaled
-  surface copies, texture loads, present, clears, EDRAM copies; plus the GPU's idle time between
+  surface copies, texture loads, present, clears; plus the GPU's idle time between
   batches. With `ITC_GPU_DRAWS=1` too, a timestamp per draw: the table lists the vertex/pixel shader
   pairs that cost the most.
 - `ITC_GPU_FEED=N` (default 16, 0 = off): every N draws, the batch recorded so far is submitted if
-  the GPU has finished everything before it, so the GPU doesn't sit idle while the CP decodes the
-  rest of a long ring segment.
+  the GPU has finished everything before it, so the GPU doesn't sit idle while the CP runs the
+  rest of a long batch.
 - `ITC_SHARED_PRESENT=0`: frames go to the window through host memory (a CPU copy and an
   upload) again, not as a shared image.
 - `ITC_SCALED_STORE=0`: textures from scaled surfaces by a buffer-to-image copy again, not the
@@ -252,9 +234,9 @@ draws are counted and skipped and resolves fill their destination with the last 
 - `ITC_RESOLVE_IMAGE=0`: scaled resolves always go through the surface buffer and the store shader,
   not straight into the texture reading the surface (`scaled.rs`). `ITC_RESOLVE_IMAGE_VERIFY=a|b`:
   both, with the store's result kept (a) or the direct write's (b); frames match if they agree.
-- `ITC_CP_TIMELINE=a[-b]`: every ring segment of frames a-b (the CP's wait before it and the
-  GPU's backlog, dwords, draws, ms, swap) in `itc.log`.
-  `ITC_CP_SLOW=ms`: type-3 packets (and XE_SWAP's parts) that take at least that long.
+- `ITC_CP_TIMELINE=a[-b]`: every batch of records of frames a-b (the CP's wait before it and the
+  GPU's backlog, records, draws, ms, swap) in `itc.log`.
+  `ITC_CP_SLOW=ms`: records (and a swap's parts) that take at least that long.
 
 ## Performance (attract race, RTX 5080, headless)
 | | before (ff5d119) | after |
@@ -319,7 +301,7 @@ GPU feeding and scaled copies (2026-12-12, notes.md "GPU time at 2x and 3x"), at
   leftovers (notes.md "CP profile after push descriptors"; race frames ~1.5 ms of CP, 240 held in
   99.8-100% of attract race frames): spread thin, nothing over ~4% of the CP left to remove. The
   driver 25% (pipeline binds and draws ~4% each, pushes 2.5%, constant binds 2%, 11% not
-  attributable), draw setup 23% (no line over 2%), PM4 decoding 16%, texture lookups 7.5%, shader
+  attributable), draw setup 23% (no line over 2%), PM4 decoding 16% (gone since 2026-12-16), texture lookups 7.5%, shader
   lookups on shader changes ~6%, memmove 4%. Locked instructions on the CP wait for its earlier
   writes to write-combined memory, so removing one mostly moves the wait to the next; the upload
   ring in cached memory instead is slower (notes.md).

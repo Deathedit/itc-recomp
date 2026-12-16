@@ -1,22 +1,21 @@
 //! The Vulkan renderer: the command processor's `Backend`. It owns its own
 //! device (the window keeps its own for presentation, so the window thread
-//! never waits for rendering). EDRAM render targets are images keyed by
-//! (EDRAM base, pitch, format, MSAA), drawn with dynamic rendering at 1x;
-//! resolves read the image back and the CPU converts, tiles and stores it in
-//! guest memory, where XE_SWAP's untile and the texture cache find it.
+//! never waits for rendering). Render targets are images keyed by where D3D
+//! put them (EDRAM base, pitch, format, MSAA), drawn with dynamic rendering
+//! at the chosen resolution; a resolve copies one into a texture on the GPU,
+//! and into guest memory only if the CPU needs it (`lazy`).
 //!
 //! Work is recorded into a command buffer per batch and submitted without
-//! waiting (`kick`, after each stretch of the ring); each batch signals a
+//! waiting (`kick`, after each stretch of records); each batch signals a
 //! timeline semaphore value, and its command buffer, descriptor pools and
 //! upload ring space are recycled once the GPU has passed it. D3D fences are
 //! written by the GPU itself (`vkCmdUpdateBuffer` into the imported guest
-//! memory). The CPU waits only for what it reads back: XE_SWAP's front
-//! buffer, a texture over a resolve still in flight, CPU-converted resolves.
+//! memory). The CPU waits only for what it reads back: a front buffer the
+//! GPU can't present, a texture over a resolve still in flight, CPU-converted resolves.
 
 mod debug;
 pub mod passes;
 mod device;
-mod edram;
 mod prebuild;
 mod library;
 mod pack;
@@ -30,7 +29,8 @@ pub mod spirv;
 
 use super::cp::{Backend, Frame, FrontBuffer};
 use super::draw::{self, Topology};
-use super::regs::{self, BlendControl, ColorControl, ColorInfo, DepthControl, DepthInfo, ScModeCntl, SurfaceInfo};
+use super::regs::{self, BlendControl};
+use super::state::{ConstGens, Mode, State};
 use super::resolve;
 use super::shader::{ShaderKey, ShaderState, TranslationCache};
 use super::texture::{self, HostFormat, TextureFetch};
@@ -152,16 +152,9 @@ fn res_env() -> Option<u32> {
     *ENV.get_or_init(|| std::env::var("ITC_RES_SCALE").ok().and_then(|v| v.trim().parse().ok()).map(|v: u32| v.clamp(1, MAX_SCALE)))
 }
 
-/// The scale wanted now. Above 1 only with the D3D mirror: surfaces are
-/// then independent images, with no EDRAM overlaps to emulate.
+/// The scale wanted now.
 fn res_wanted() -> u32 {
-    let s = res_env().unwrap_or_else(|| RES_SETTING.load(Ordering::Relaxed));
-    if s > 1 && !crate::d3d::mirror() {
-        static LOGGED: std::sync::Once = std::sync::Once::new();
-        LOGGED.call_once(|| tracing::warn!("[vk] resolution {s}x needs the D3D mirror (ITC_D3D_MIRROR=0): staying at 1x"));
-        return 1;
-    }
-    s
+    res_env().unwrap_or_else(|| RES_SETTING.load(Ordering::Relaxed))
 }
 
 /// The overlay's Settings > Aspect ratio: 21:9 widens gameplay frames
@@ -200,16 +193,10 @@ fn aspect_env() -> Option<u32> {
     })
 }
 
-/// The x widening (32nds) the next frame wants: above 32 only in gameplay,
-/// with the D3D mirror.
+/// The x widening (32nds) the next frame wants: above 32 only in gameplay.
 fn wide_wanted() -> u32 {
     let w = aspect_env().unwrap_or_else(|| if WIDE_SETTING.load(Ordering::Relaxed) { WINDOW_WIDE32.load(Ordering::Relaxed) } else { 32 });
     if w == 32 || !crate::game::framerate::in_gameplay() {
-        return 32;
-    }
-    if !crate::d3d::mirror() {
-        static LOGGED: std::sync::Once = std::sync::Once::new();
-        LOGGED.call_once(|| tracing::warn!("[vk] 21:9 needs the D3D mirror (ITC_D3D_MIRROR=0): staying at 16:9"));
         return 32;
     }
     w
@@ -286,7 +273,6 @@ struct RenderTarget {
     /// scale, x wider in 21:9 frames); everything else counts in the game's
     /// pixels.
     scale: Scale,
-    edram: edram::Use,
 }
 
 /// EDRAM storage format of a colour target: the _AS_ variants and gamma
@@ -498,9 +484,8 @@ struct Stats {
     /// Uniform blocks written to the ring (floats, bools, fetch, system).
     block_uploads: [u64; 4],
     ns_protect: u64,
-    /// Nanoseconds of us_draw in: EDRAM overlap syncs, index conversion,
-    /// constant blocks, set 1, command recording.
-    ns_sync: u64,
+    /// Nanoseconds of us_draw in: index conversion, constant blocks, set 1,
+    /// command recording.
     ns_index: u64,
     ns_consts: u64,
     ns_set1: u64,
@@ -751,8 +736,8 @@ pub struct Renderer {
     /// vertex and pixel ranges (`fc` indices; the rest of it is stale).
     last_floats: [(u32, u32); 2],
     /// The constant counters of the draw being recorded, and those of the
-    /// blocks at `last_blocks`' offsets (`cp::ConstGens`).
-    draw_gens: crate::gpu::cp::ConstGens,
+    /// blocks at `last_blocks`' offsets (`ConstGens`).
+    draw_gens: ConstGens,
     last_gens: [u64; 3],
     set0_layout: vk::DescriptorSetLayout,
     set1_layout: vk::DescriptorSetLayout,
@@ -824,7 +809,7 @@ pub struct Renderer {
     /// Guest ranges whose shadow copy matches guest memory (resolved this
     /// frame).
     shadow_valid: Vec<(u32, u32)>,
-    /// Resolved ranges only the shadow holds (the D3D mirror).
+    /// Resolved ranges only the shadow holds.
     lazy: lazy::LazyRanges,
     present: present::PresentRing,
     /// Index lists kept on the GPU (None: ITC_INDEX_CACHE=0 or no memory).
@@ -867,20 +852,6 @@ pub struct Renderer {
     /// ITC_DUMP_RESOLVES: the traced frame and where its dumps go.
     dump: Option<debug::DumpConfig>,
     trace_seq: u64,
-    /// EDRAM overlap tracking (`edram.rs`): the last write's number, and
-    /// overlaps copied / left unconverted.
-    write_seq: u64,
-    /// The pass whose draws haven't been recorded as writes yet, and the
-    /// rows they reached.
-    tracked_pass: Option<PassKey>,
-    tracked_rows: u32,
-    overlaps_copied: u64,
-    overlaps_unconverted: u64,
-    sync_ns: u64,
-    sync_calls: u64,
-    unconverted_pairs: HashSet<(RtKey, RtKey)>,
-    /// Cross-format/MSAA overlaps by (user, writer): count (summary).
-    overlap_pairs: HashMap<(RtKey, RtKey), u64>,
     /// Draws by primitive type (all, drawn).
     prims: [[u64; 2]; 32],
     /// Render targets with their EDRAM sample count (the MSAA setting or
@@ -890,10 +861,6 @@ pub struct Renderer {
     msaa_capable: bool,
     /// The scale render targets have now (`scale_wanted`).
     scale: Scale,
-    /// EDRAM transfers across formats and sample counts (None: overlaps
-    /// of different formats are only counted).
-    transfer: Option<edram::Transfer>,
-    overlaps_converted: u64,
     /// Overlay hook: GPU busy time for the stats panel (timestamps per batch).
     overlay_timer: Option<crate::overlay::vk::GpuTimer>,
     /// `ITC_GPU_PASSES`: GPU time per kind of work.
@@ -982,14 +949,10 @@ fn gaps_on() -> bool {
     *ON.get_or_init(|| std::env::var("ITC_GAPS").is_ok_and(|v| v != "0"))
 }
 
-/// SQ_INTERPOLATOR_CNTL: param_shade (bits 0-15, per interpolator: set
-/// interpolated, clear flat) and sampling_pattern (16-31).
-const SQ_INTERPOLATOR_CNTL: u32 = 0x2182;
-
 impl Renderer {
     /// The draw-level gaps (`gaps_on`).
     /// `info`: the shaders' notes and the interpolators both use.
-    fn draw_gaps(&mut self, regs: &[u32], pass: &PassKey, msaa: u32, sprites: bool, info: Option<(Vec<String>, Vec<String>, u8)>, fixed16: Option<u32>) {
+    fn draw_gaps(&mut self, st: &State, pass: &PassKey, msaa: u32, sprites: bool, info: Option<(Vec<String>, Vec<String>, u8)>, fixed16: Option<u32>) {
         if let Some(f) = fixed16 {
             self.gap("16-bit fixed render target", || format!("format {f}, targets {:?}", pass.colors));
         }
@@ -999,10 +962,10 @@ impl Renderer {
         if msaa != 0 {
             self.gap("multisampled render target", || format!("msaa {msaa}"));
         }
-        if ColorControl::decode(regs[regs::RB_COLORCONTROL as usize]).alpha_to_mask {
-            self.gap("alpha to mask (ignored)", || format!("RB_COLORCONTROL {:08x}", regs[regs::RB_COLORCONTROL as usize]));
+        if st.color_control.alpha_to_mask {
+            self.gap("alpha to mask (ignored)", || format!("{:?}", st.color_control));
         }
-        let clip = regs[regs::PA_CL_CLIP_CNTL as usize];
+        let clip = st.clip_control;
         if clip & 0x3F != 0 {
             self.gap("user clip planes (ignored)", || format!("PA_CL_CLIP_CNTL {clip:08x}"));
         }
@@ -1010,7 +973,7 @@ impl Renderer {
         // (5 used: 0x1F): set is interpolated, clear flat. Judged by what
         // the pixel shader reads of what the vertex shader writes (clears
         // and a VS writing none leave it 0).
-        let interp = regs[SQ_INTERPOLATOR_CNTL as usize];
+        let interp = st.interpolator_control;
         let used = info.as_ref().map_or(0, |i| (1u32 << i.2.min(16)) - 1);
         if interp & used != used {
             self.gap("flat interpolation (interpolated)", || format!("SQ_INTERPOLATOR_CNTL {interp:08x}, interpolators {used:#x}"));
@@ -1027,11 +990,10 @@ impl Renderer {
 }
 
 /// Whether render targets can get their EDRAM sample counts: the compute
-/// resolve (it reads multisampled images; the CPU readback path can't),
-/// per-sample shading (EDRAM transfers) and 2/4 samples in every render
-/// target format. Whether they do is the setting (`msaa_wanted`).
+/// resolve (it reads multisampled images; the CPU readback path can't)
+/// and 2/4 samples in every render target format. Whether they do is the setting (`msaa_wanted`).
 fn msaa_supported(gpu: &Gpu, compute_resolve: bool) -> bool {
-    if !compute_resolve || !gpu.sample_rate_shading() {
+    if !compute_resolve {
         return false;
     }
     let attach = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED;
@@ -1493,11 +1455,6 @@ impl Renderer {
             let resolve_image = scaled_store && std::env::var("ITC_RESOLVE_IMAGE").map_or(true, |v| v != "0");
             let msaa_capable = msaa_supported(&gpu, resolve_cs.is_some());
             let msaa = msaa_capable && msaa_wanted();
-            let transfer = if gpu.sample_rate_shading() && std::env::var("ITC_NO_EDRAM_TRANSFER").is_err() {
-                edram::Transfer::new(&gpu).map_err(|e| tracing::warn!("[vk] EDRAM transfers unavailable: {e:#}")).ok()
-            } else {
-                None
-            };
             // Translations and pipelines from earlier runs (`gpu::cache`): the
             // recorded pipelines whose shaders are cached are rebuilt now.
             let translations = TranslationCache::new(cache_dir.as_deref());
@@ -1647,21 +1604,10 @@ impl Renderer {
                 }),
                 dump: debug::config(),
                 trace_seq: 0,
-                write_seq: 0,
-                tracked_pass: None,
-                tracked_rows: 0,
-                overlaps_copied: 0,
-                overlaps_unconverted: 0,
-                sync_ns: 0,
-                sync_calls: 0,
-                unconverted_pairs: HashSet::default(),
-                overlap_pairs: HashMap::default(),
                 prims: [[0; 2]; 32],
                 msaa,
                 msaa_capable,
                 scale: Scale::new(res_wanted(), 32),
-                transfer,
-                overlaps_converted: 0,
                 overlay_timer: crate::overlay::vk::GpuTimer::new(&gpu.instance, gpu._physical, gpu.family, &gpu.device),
                 pass_timer: passes::PassTimer::new(&gpu.instance, gpu._physical, gpu.family, &gpu.device),
                 fence_words: HashMap::default(),
@@ -2068,15 +2014,13 @@ impl Renderer {
         let wide = !key.is_depth() && regs::color_format::is_64bpp(key.format & 0xFF);
         let tiles_per_row = ((key.pitch * samples_x).div_ceil(80) * if wide { 2 } else { 1 }).max(1);
         let mut rows = (2048u32.saturating_sub(key.base) / tiles_per_row) * (16 / samples_y);
-        if crate::d3d::mirror() {
-            // Surfaces are independent images, not EDRAM: as tall as the
-            // tallest surface the game made here (when it made one) and at
-            // least the screen's height, so a pass D3D would tile fits whole.
-            if let Some(h) = crate::d3d::surface_rows(key.pitch, key.msaa, key.base).filter(|_| surface_sizes_on()) {
-                rows = h;
-            }
-            rows = rows.max(crate::d3d::SCREEN_ROWS);
+        // Surfaces are independent images, not EDRAM: as tall as the tallest
+        // surface the game made here (when it made one) and at least the
+        // screen's height, so a pass D3D would tile fits whole.
+        if let Some(h) = crate::d3d::surface_rows(key.pitch, key.msaa, key.base) {
+            rows = h;
         }
+        rows = rows.max(crate::d3d::SCREEN_ROWS);
         (key.pitch.clamp(1, 8192), rows.clamp(16, 4096))
     }
 
@@ -2121,7 +2065,6 @@ impl Renderer {
         let t0 = std::time::Instant::now();
         self.begin()?;
         self.end_pass();
-        self.flush_tracked_pass();
         let old: Vec<RenderTarget> = short.iter().filter_map(|k| self.rts.remove(k)).collect();
         self.last_draw_state = None;
         self.submit(true)?;
@@ -2141,59 +2084,14 @@ impl Renderer {
         Ok(())
     }
 
-    /// Settings > MSAA changed: every target with an EDRAM MSAA mode gets a new
-    /// image with the new host sample count, and its contents move over as
-    /// raw EDRAM words (the transfer path: going to 1x keeps guest sample 0,
-    /// going up replicates the one sample), so EDRAM keeps what the game left
-    /// in it. Pipelines are keyed by sample count and stay cached. Runs at a
-    /// frame boundary; waits once for the GPU before freeing the old images.
+    /// Settings > MSAA changed: every target with an MSAA mode is made again
+    /// with the new host sample count at its next use. Contents aren't carried
+    /// over (one frame may show it). Pipelines are keyed by sample count and
+    /// stay cached. Runs at a frame boundary.
     fn switch_msaa(&mut self, on: bool) -> Result<()> {
-        let t0 = std::time::Instant::now();
-        self.begin()?;
-        self.end_pass();
-        self.flush_tracked_pass();
-        let mut keys: Vec<RtKey> = self.rts.keys().filter(|k| k.msaa > 0).copied().collect();
-        keys.sort_by_key(|k| (k.base, k.pitch, k.format, k.msaa));
         self.msaa = on;
-        let mut old = Vec::new();
-        let mut moved = 0;
-        for key in keys {
-            let o = self.rts.remove(&key).unwrap();
-            self.render_target(key)?;
-            if o.edram.rows > 0 && self.transfer.is_some() && self.scale.is_one() {
-                let (lo, hi) = edram::tile_range(&key, o.edram.rows);
-                let to = self.rts[&key].side();
-                if self.edram_transfer_sides(key, o.side(), key, to, lo, hi)? {
-                    moved += 1;
-                }
-            }
-            if let Some(n) = self.rts.get_mut(&key) {
-                n.edram = o.edram;
-            }
-            old.push(o);
-        }
-        // The old images may still be in use by batches in flight.
-        self.submit(true)?;
-        unsafe {
-            let d = &self.gpu.device;
-            for rt in &old {
-                for v in [rt.view, rt.srgb_view, rt.depth_view, rt.stencil_view] {
-                    if v != vk::ImageView::null() {
-                        d.destroy_image_view(v, None);
-                    }
-                }
-                d.destroy_image(rt.image, None);
-                d.free_memory(rt.memory, None);
-            }
-        }
-        tracing::info!(
-            "[vk] MSAA {} at frame {}: {} targets recreated ({moved} with contents moved) in {:.1} ms",
-            if on { "on (the game's 2X/4X)" } else { "off (1x)" },
-            self.frame,
-            old.len(),
-            t0.elapsed().as_secs_f64() * 1000.0
-        );
-        Ok(())
+        let keys: Vec<RtKey> = self.rts.keys().filter(|k| k.msaa > 0).copied().collect();
+        self.drop_targets(&keys, if on { "dropped for MSAA on (the game's 2X/4X)" } else { "dropped for MSAA off (1x)" })
     }
 
     /// Settings > Resolution changed: every render target gets a new image
@@ -2204,7 +2102,6 @@ impl Renderer {
         let t0 = std::time::Instant::now();
         self.begin()?;
         self.end_pass();
-        self.flush_tracked_pass();
         let old: Vec<RenderTarget> = self.rts.drain().map(|(_, rt)| rt).collect();
         let from = self.scale;
         self.scale = scale;
@@ -2310,7 +2207,6 @@ impl Renderer {
                     stencil_view,
                     samples,
                     scale,
-                    edram: Default::default(),
                 },
             );
         }
@@ -2553,13 +2449,12 @@ impl Renderer {
 
     /// The view and sampler for texture fetch `slot` sampled with `dim`
     /// (`texture_lookup`), memoised within a frame by the fetch constant.
-    fn texture(&mut self, regs: &[u32], slot: u32, dim: u32) -> Result<Option<(vk::ImageView, vk::Sampler)>> {
+    fn texture(&mut self, st: &State, slot: u32, dim: u32) -> Result<Option<(vk::ImageView, vk::Sampler)>> {
         if !tex_memo_on() || gaps_on() || hazards::on() {
-            return self.texture_lookup(regs, slot, dim);
+            return self.texture_lookup(st, slot, dim);
         }
-        let base = (regs::SHADER_CONSTANT_FETCH_00_0 + slot * 6) as usize;
         let mut k = [0u32; 7];
-        k[..6].copy_from_slice(&regs[base..base + 6]);
+        k[..6].copy_from_slice(&st.constants.texture(slot as usize));
         k[6] = dim;
         let stamp = self.tex_stamp();
         if stamp != self.tex_memo_stamp {
@@ -2577,7 +2472,7 @@ impl Renderer {
         }
         let (slots, resolves) = (self.scaled_slots, self.resolve_gen);
         self.scaled_slots &= !(1 << slot);
-        let r = self.texture_lookup(regs, slot, dim)?;
+        let r = self.texture_lookup(st, slot, dim)?;
         let scaled = self.scaled_slots & (1 << slot) != 0;
         self.scaled_slots |= slots;
         // Only a result nothing changed under (a lookup may wait for
@@ -2596,10 +2491,9 @@ impl Renderer {
         Ok(r)
     }
 
-    fn texture_lookup(&mut self, regs: &[u32], slot: u32, dim: u32) -> Result<Option<(vk::ImageView, vk::Sampler)>> {
+    fn texture_lookup(&mut self, st: &State, slot: u32, dim: u32) -> Result<Option<(vk::ImageView, vk::Sampler)>> {
         self.frame_stats.tex_lookups += 1;
-        let base = (regs::SHADER_CONSTANT_FETCH_00_0 + slot * 6) as usize;
-        let words: [u32; 6] = regs[base..base + 6].try_into().unwrap();
+        let words = st.constants.texture(slot as usize);
         let t = TextureFetch::decode(&words);
         tex_trace(self.frame, t.base);
         if t.kind != 2 {
@@ -3178,7 +3072,7 @@ impl Renderer {
     ///   its height, such as the cockpit's rear-view mirror on the scene.
     ///   Passes over the whole target (post-processing from the frame's
     ///   size or half of it) stay wide.
-    fn ui_squeeze(&self, target: RtKey, regs: &[u32]) -> Option<(f32, f32, bool)> {
+    fn ui_squeeze(&self, target: RtKey, st: &State) -> Option<(f32, f32, bool)> {
         let a = self.scale.x() / self.scale.y as f32;
         let (rt, width) = self.present_rt?;
         if a == 1.0 {
@@ -3187,10 +3081,10 @@ impl Renderer {
         if rt == target {
             return (self.scaled_width * 2 < width).then_some((a, width as f32 / 2.0, true));
         }
-        if self.scaled_slots == 0 || regs[regs::PA_CL_VTE_CNTL as usize] & regs::vte::X_SCALE != 0 {
+        if self.scaled_slots == 0 || st.viewport_on & regs::vte::X_SCALE != 0 {
             return None;
         }
-        let (_, _, w, h, _) = regs::scissor(regs[regs::PA_SC_WINDOW_SCISSOR_TL as usize], regs[regs::PA_SC_WINDOW_SCISSOR_BR as usize]);
+        let (w, h) = (st.window_scissor.x1, st.window_scissor.y1);
         let (sw, sh) = (self.scaled_width as i32, self.scaled_height as i32);
         (sw * 2 <= w && sh * 2 < h).then_some((a, w as f32 / 2.0, false))
     }
@@ -3210,8 +3104,8 @@ impl Renderer {
         }
     }
 
-    fn try_draw(&mut self, regs: &[u32], shaders: &ShaderState, packet: &draw::DrawPacket) -> Result<bool> {
-        let (mut vs_opts, mut ps_opts) = regs::shader_options(regs);
+    fn try_draw(&mut self, st: &State, shaders: &ShaderState, packet: &draw::DrawPacket) -> Result<bool> {
+        let (mut vs_opts, mut ps_opts) = st.shader_options();
         // Point lists draw as sprites: quads from the VS variant (no
         // geometry shader), sprite coordinates in param_gen's z/w.
         let sprites = packet.initiator.prim_type == regs::prim::POINT_LIST && self.test_modules.is_none();
@@ -3225,7 +3119,7 @@ impl Renderer {
             return Ok(false);
         };
         if self.test_modules.is_some() {
-            return self.draw_with(regs, shaders, packet, None, ps_opts, sprites, ps_m);
+            return self.draw_with(st, shaders, packet, None, ps_opts, sprites, ps_m);
         }
         // The draw borrows the memo (no reference counting per draw: the
         // atomics also waited for the ring writes before them).
@@ -3254,7 +3148,7 @@ impl Renderer {
                 ShaderMemo { key, vs_id, ps_id, vs_mod, ps_mod, vs_c, ps_c, vs_layout }
             }
         };
-        let r = self.draw_with(regs, shaders, packet, Some(&memo), ps_opts, sprites, ps_m);
+        let r = self.draw_with(st, shaders, packet, Some(&memo), ps_opts, sprites, ps_m);
         self.shader_memo = Some(memo);
         r
     }
@@ -3263,7 +3157,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn draw_with(
         &mut self,
-        regs: &[u32],
+        st: &State,
         shaders: &ShaderState,
         packet: &draw::DrawPacket,
         memo: Option<&ShaderMemo>,
@@ -3274,9 +3168,7 @@ impl Renderer {
         if gaps_on() {
             self.gap_shaders = (shaders.vs.as_ref().map_or(0, |m| m.hash), ps_m.hash);
         }
-        let mode = regs[regs::RB_MODECONTROL as usize] & 7;
-        let color_mask = regs[regs::RB_COLOR_MASK as usize];
-        let dc = DepthControl::decode(regs[regs::RB_DEPTHCONTROL as usize]);
+        let dc = st.depth_control;
         let textured_test = packet.initiator.prim_type != regs::prim::RECTANGLE_LIST;
         let (vs_id, mut ps_id, vs_mod, mut ps_mod, ps_info) = match memo {
             Some(m) => (m.vs_id, m.ps_id, m.vs_mod, m.ps_mod, Some((&*m.vs_c, &*m.ps_c))),
@@ -3291,7 +3183,7 @@ impl Renderer {
         };
 
         // Render targets.
-        let surface = SurfaceInfo::decode(regs[regs::RB_SURFACE_INFO as usize]);
+        let surface = st.surface;
         let mut pass = PassKey { colors: [None; 4], gamma: [false; 4], depth: None };
         let mut colors = [vk::Format::UNDEFINED; 4];
         let mut masks = [0u32; 4];
@@ -3300,9 +3192,9 @@ impl Renderer {
             let d = xenos::SystemConstants::default();
             (d.color_exp_scale, d.color_clamp)
         };
-        if mode == regs::edram_mode::COLOR_DEPTH {
+        if st.mode == Mode::Color {
             for i in 0..4 {
-                let m = (color_mask >> (4 * i)) & 0xF;
+                let m = (st.color_mask >> (4 * i)) & 0xF;
                 let written = match &ps_info {
                     Some((_, p)) => p.info.color_targets & (1 << i) != 0,
                     None => i == 0,
@@ -3310,7 +3202,7 @@ impl Renderer {
                 if m == 0 || !written {
                     continue;
                 }
-                let ci = ColorInfo::decode(regs[regs::COLOR_INFO[i] as usize]);
+                let ci = st.colors[i];
                 let key = RtKey { base: ci.base, pitch: surface.pitch, format: rt_storage_format(ci.format), msaa: surface.msaa };
                 let gamma = ci.format == regs::color_format::K_8_8_8_8_GAMMA;
                 colors[i] = self.render_target(key)?.format;
@@ -3322,12 +3214,12 @@ impl Renderer {
                 exp_scale[i] = 2f32.powi(ci.exp_bias);
                 clamps[i] = output_clamp(ci.format);
                 masks[i] = m;
-                blend[i] = regs[regs::BLENDCONTROL[i] as usize];
+                blend[i] = st.blend[i];
             }
         }
         let mut depth_format = vk::Format::UNDEFINED;
         if dc.z_enable || dc.stencil_enable {
-            let di = DepthInfo::decode(regs[regs::RB_DEPTH_INFO as usize]);
+            let di = st.depth;
             let key = RtKey { base: di.base, pitch: surface.pitch, format: 0x100 | di.format, msaa: surface.msaa };
             depth_format = self.render_target(key)?.format;
             pass.depth = Some(key);
@@ -3338,8 +3230,8 @@ impl Renderer {
             return Ok(false);
         }
         if gaps_on() {
-            let fixed16 = (0..4).filter(|&i| pass.colors[i].is_some()).map(|i| ColorInfo::decode(regs[regs::COLOR_INFO[i] as usize]).format).find(|&f| f == regs::color_format::K_16_16 || f == regs::color_format::K_16_16_16_16);
-            self.draw_gaps(regs, &pass, surface.msaa, sprites, ps_info.map(|(v, p)| (v.info.notes.clone(), p.info.notes.clone(), p.info.interpolators.min(v.info.interpolators))), fixed16);
+            let fixed16 = (0..4).filter(|&i| pass.colors[i].is_some()).map(|i| st.colors[i].format).find(|&f| f == regs::color_format::K_16_16 || f == regs::color_format::K_16_16_16_16);
+            self.draw_gaps(st, &pass, surface.msaa, sprites, ps_info.map(|(v, p)| (v.info.notes.clone(), p.info.notes.clone(), p.info.interpolators.min(v.info.interpolators))), fixed16);
         }
         // Colours the PS writes without an attachment: a variant that doesn't
         // export them (an unconsumed output is undefined behaviour).
@@ -3361,7 +3253,7 @@ impl Renderer {
         // Indices.
         let ti = fine_timers().then(std::time::Instant::now);
         // ITC_TEST_SHADERS: raw_max gives the clear's vertex stride.
-        let Some((topology, indices, raw_max)) = self.draw_indices(regs, packet, sprites)? else {
+        let Some((topology, indices, raw_max)) = self.draw_indices(st, packet, sprites)? else {
             self.log_once(format!("primitive type {:#x} not drawn", packet.initiator.prim_type));
             self.stats.skipped_other += 1;
             self.frame_stats.skipped_other += 1;
@@ -3397,7 +3289,7 @@ impl Renderer {
         match &ps_info {
             Some((vs_c, ps_c)) => {
                 for &v in &vs_c.info.vertex_fetch_constants {
-                    let (a, _, s) = regs::vertex_fetch(regs, v as u32);
+                    let (a, _, s) = st.constants.vertex(v as usize);
                     self.mirror_range(a, s);
                     if hazards::on() {
                         self.hazard_range(a, s, hazards::Kind::Vertex);
@@ -3418,11 +3310,11 @@ impl Renderer {
                         }
                         continue;
                     }
-                    let signs = (regs[(regs::SHADER_CONSTANT_FETCH_00_0 + u.slot as u32 * 6) as usize] >> 2) & 0xFF;
+                    let signs = (st.constants.texture(u.slot as usize)[0] >> 2) & 0xFF;
                     shader_signs |= (0..4).any(|c| (signs >> (2 * c)) & 2 != 0);
                     if binding < TEX_BINDINGS {
                         let t0 = fine_timers().then(std::time::Instant::now);
-                        let r = self.texture(regs, u.slot as u32, dim)?;
+                        let r = self.texture(st, u.slot as u32, dim)?;
                         if let Some(t0) = t0 {
                             self.frame_stats.us_texture += t0.elapsed().as_micros() as u64;
                         }
@@ -3434,12 +3326,12 @@ impl Renderer {
                 }
             }
             None if textured_test => {
-                if let Some((v, s)) = self.texture(regs, 0, 1)? {
+                if let Some((v, s)) = self.texture(st, 0, 1)? {
                     tex_bindings.push((0, v, s));
                 }
             }
             None => {
-                let (a, _, s) = regs::vertex_fetch(regs, 0);
+                let (a, _, s) = st.constants.vertex(0);
                 self.mirror_range(a, s);
                 let max = raw_max + 1;
                 stride = (s / 4) / max.max(1);
@@ -3477,13 +3369,13 @@ impl Renderer {
         // tests EQUAL/GEQUAL against it then rasterise bit-identical depths.
         let tc = fine_timers().then(std::time::Instant::now);
         let (vw, vh) = self.viewport_size(tw, th);
-        let (ndc_scale, ndc_offset) = regs::ndc_transform(regs, vw, vh);
+        let (ndc_scale, ndc_offset) = st.ndc_transform(vw, vh);
         // A 21:9 frame: the 2D UI (draws into the presented target that
         // sample no widened scene image) stays 16:9, narrowed about the frame's
         // centre by the vertex shader. Translucent layers keep vertices at
         // the frame's edges there (fades cover the frame); opaque ones are
         // drawn over a black copy that does (pillarboxed loading screens).
-        let squeeze = self.ui_squeeze(first, regs);
+        let squeeze = self.ui_squeeze(first, st);
         let ui = squeeze.is_some_and(|(_, _, ui)| ui);
         if squeeze.is_some() && !ui {
             let msg = format!("16:9 image in a wide target: vs {:016x}, target {:?}, texture {}x{}", shaders.vs.as_ref().map_or(0, |m| m.hash), first, self.scaled_width, self.scaled_height);
@@ -3491,21 +3383,21 @@ impl Renderer {
                 tracing::info!("[vk] {msg}");
             }
         }
-        let opaque_ui = ui && regs[regs::RB_BLENDCONTROL0 as usize] == 0x0001_0001;
+        let opaque_ui = ui && st.blend[0] == 0x0001_0001;
         let ui_squeeze = squeeze.map_or([0.0; 4], |(a, c, _)| {
             let ndc = |x: f32| x * 2.0 / vw as f32 - 1.0;
             // Edge vertices: within 4 guest pixels of the frame's edges.
             [a, 8.0 / vw as f32, ndc(0.0), ndc(2.0 * c)]
         });
-        let cc = ColorControl::decode(regs[regs::RB_COLORCONTROL as usize]);
-        let (point_xy, point_minmax) = draw::point_sizes(regs);
+        let cc = st.color_control;
+        let (point_xy, point_minmax) = (st.point_size, st.point_minmax);
         let mut sys = xenos::SystemConstants {
             ndc_scale,
             ndc_offset,
             flags: if shader_signs { xenos::FLAG_TEXTURE_SIGNS } else { 0 } | if ui && !opaque_ui { xenos::FLAG_UI_EDGES } else { 0 },
             alpha_func: if cc.alpha_test { cc.alpha_func } else { 7 },
-            alpha_ref: regs::f(regs, regs::RB_ALPHA_REF),
-            point_size: ((regs[regs::PA_SU_POINT_SIZE as usize] & 0xFFFF) as f32 / 8.0).max(1.0),
+            alpha_ref: st.alpha_ref,
+            point_size: st.point_size[1].max(1.0),
             // Point sprites are sized against this: wider in x by the frame's
             // x/y scale ratio, so they stay square in a 21:9 frame.
             target_size: [vw as f32 * (pass_scale.x() / pass_scale.y as f32), vh as f32],
@@ -3522,10 +3414,10 @@ impl Renderer {
         if self.test_modules.is_some() {
             if textured_test {
                 // The unit quad over the window scissor; single-channel textures grey.
-                let (_, _, sw, sh, _) = regs::scissor(regs[regs::PA_SC_WINDOW_SCISSOR_TL as usize], regs[regs::PA_SC_WINDOW_SCISSOR_BR as usize]);
+                let (sw, sh) = (st.window_scissor.x1, st.window_scissor.y1);
                 sys.ndc_scale = [2.0 * sw as f32 / vw as f32, 2.0 * sh as f32 / vh as f32, 1.0, 1.0];
                 sys.ndc_offset = [-1.0, -1.0, 0.0, 0.0];
-                let t = TextureFetch::decode(&regs[regs::SHADER_CONSTANT_FETCH_00_0 as usize..][..6]);
+                let t = TextureFetch::decode(&st.constants.texture(0));
                 let single = texture::format_info(t.format).is_some_and(|i| matches!(i.host, HostFormat::R8 | HostFormat::R16 | HostFormat::R16f | HostFormat::R32f));
                 sys._pad = [if topology == Topology::TriangleStrip { 1.0 } else { 0.0 }, if single { 1.0 } else { 0.0 }];
             } else {
@@ -3536,7 +3428,7 @@ impl Renderer {
         if let Some(c) = self.test_color.filter(|_| self.test_modules.is_some() && topology == Topology::RectList) {
             // ITC_TEST_COLOR=r,g,b,a: rectangle lists (clears) draw this colour as PS c0.
             sys._pad[1] = 1.0;
-            let mut floats = reg_bytes(regs, 0x4000..0x4800).to_vec();
+            let mut floats = st.constants.floats().to_vec();
             for (i, v) in c.iter().enumerate() {
                 floats[256 * 16 + i * 4..256 * 16 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
@@ -3544,13 +3436,13 @@ impl Renderer {
         }
         // The pillarbox pass under an opaque 2D draw (its system constants).
         let fill_sys = opaque_ui.then(|| xenos::SystemConstants { flags: sys.flags | xenos::FLAG_UI_EDGES | xenos::FLAG_UI_FILL, ..sys });
-        // The register file is host-order (little-endian) dwords: the blocks
-        // are its bytes, not copies.
+        // The constants are host-order (little-endian) dwords: the blocks are
+        // their bytes, not copies.
         let sys_bytes = unsafe { std::slice::from_raw_parts(&sys as *const _ as *const u8, std::mem::size_of::<xenos::SystemConstants>()) };
         let blocks: [&[u8]; 4] = [
-            test_floats.as_deref().unwrap_or(reg_bytes(regs, 0x4000..0x4800)),
-            reg_bytes(regs, 0x4900..0x4928),
-            reg_bytes(regs, 0x4800..0x48C0),
+            test_floats.as_deref().unwrap_or(st.constants.floats()),
+            st.constants.bools_and_loops(),
+            st.constants.fetches(),
             sys_bytes,
         ];
         // Host order is little-endian: the u32 indices as bytes (ring only).
@@ -3560,7 +3452,7 @@ impl Renderer {
         };
         let need = 5 * self.ubo_align + 8192 + 1024 + index_bytes.len() as u64 + 64;
         if self.ensure_ring(need)? {
-            return self.try_draw(regs, shaders, packet);
+            return self.try_draw(st, shaders, packet);
         }
         self.begin()?;
         // Set 1 after the last possible submit (its pool belongs to the batch).
@@ -3584,7 +3476,7 @@ impl Renderer {
             ],
             _ => [(0, 256), (256, 512)],
         };
-        // Blocks 0-2 are cp::CONST_BLOCKS in the order floats, bools, fetch.
+        // Blocks 0-2 are `Constants` in the order floats, bools, fetch.
         const GEN_OF_BLOCK: [Option<usize>; 4] = [Some(0), Some(2), Some(1), None];
         for (i, b) in blocks.into_iter().enumerate() {
             // The same constants as the previous draw in this batch: reuse
@@ -3653,7 +3545,7 @@ impl Renderer {
         }
 
         // Record.
-        let sc = ScModeCntl::decode(regs[regs::PA_SU_SC_MODE_CNTL as usize]);
+        let sc = st.raster;
         if sprites && !self.logged.contains("points") {
             self.logged.insert("points".into());
             tracing::info!("[vk] point list drawn as sprites ({point_xy:?} px, VS size clamp {point_minmax:?})");
@@ -3664,27 +3556,22 @@ impl Renderer {
         // scale in 1/16 subpixel units.
         let polygonal = !sprites && !matches!(topology, Topology::PointList | Topology::LineList | Topology::LineStrip);
         let (bias_scale, bias_offset) = {
-            let raw = regs[regs::PA_SU_SC_MODE_CNTL as usize];
-            let para = raw >> 13 & 1 != 0;
+            let [front, back] = st.poly_offset;
             if polygonal && sc.poly_offset_front && !sc.cull_front {
-                (regs::f(regs, regs::PA_SU_POLY_OFFSET_FRONT_SCALE), regs::f(regs, regs::PA_SU_POLY_OFFSET_FRONT_SCALE + 1))
+                front
             } else if polygonal && sc.poly_offset_back && !sc.cull_back {
-                (regs::f(regs, regs::PA_SU_POLY_OFFSET_FRONT_SCALE + 2), regs::f(regs, regs::PA_SU_POLY_OFFSET_FRONT_SCALE + 3))
-            } else if !polygonal && para {
-                (regs::f(regs, regs::PA_SU_POLY_OFFSET_FRONT_SCALE), regs::f(regs, regs::PA_SU_POLY_OFFSET_FRONT_SCALE + 1))
+                back
+            } else if !polygonal && sc.poly_offset_para {
+                front
             } else {
                 (0.0, 0.0)
             }
         };
-        let (sx0, sy0, sx1, sy1, offset_disable) =
-            regs::scissor(regs[regs::PA_SC_WINDOW_SCISSOR_TL as usize], regs[regs::PA_SC_WINDOW_SCISSOR_BR as usize]);
-        let (mut x0, mut y0, mut x1, mut y1) = (sx0, sy0, sx1, sy1);
-        if !offset_disable {
-            let (wx, wy) = regs::window_offset(regs[regs::PA_SC_WINDOW_OFFSET as usize]);
-            (x0, y0, x1, y1) = (x0 + wx, y0 + wy, x1 + wx, y1 + wy);
-        }
-        let (ax0, ay0, ax1, ay1, _) =
-            regs::scissor(regs[regs::PA_SC_SCREEN_SCISSOR_TL as usize], regs[regs::PA_SC_SCREEN_SCISSOR_BR as usize]);
+        let s = st.window_scissor;
+        let (wx, wy) = if s.fixed { (0, 0) } else { st.window_offset };
+        let (x0, y0, x1, y1) = (s.x0 + wx, s.y0 + wy, s.x1 + wx, s.y1 + wy);
+        let a = st.screen_scissor;
+        let (ax0, ay0, ax1, ay1) = (a.x0, a.y0, a.x1, a.y1);
         // Scissor edges inside the frame narrow with the UI; the frame's own
         // edges stay (edge vertices and the pillarbox reach them).
         let (x0, x1) = match squeeze {
@@ -3701,18 +3588,10 @@ impl Renderer {
         // The image's pixels from here on (the resolution scale).
         let sc_ = pass_scale;
         let (svw, svh) = (sc_.w(vw), sc_.h(vh));
-        if self.tracked_pass != Some(pass) {
-            self.flush_tracked_pass();
-            for k in pass.colors.into_iter().flatten().chain(pass.depth) {
-                self.rt_sync(k, y1 as u32)?;
-            }
-            self.tracked_pass = Some(pass);
-        }
-        self.tracked_rows = self.tracked_rows.max(y1 as u32);
         self.begin_pass(pass)?;
         let tr = fine_timers().then(std::time::Instant::now);
-        let (sref, smask, swmask) = regs::stencil_ref_mask(regs[regs::RB_STENCILREFMASK as usize]);
-        let (bref, bmask, bwmask) = regs::stencil_ref_mask(regs[regs::RB_STENCILREFMASK_BF as usize]);
+        let (sref, smask, swmask) = (st.stencil[0].reference, st.stencil[0].read, st.stencil[0].write);
+        let (bref, bmask, bwmask) = (st.stencil[1].reference, st.stencil[1].read, st.stencil[1].write);
         let cull = if topology == Topology::RectList || sprites || sc.poly_mode != 0 {
             vk::CullModeFlags::NONE
         } else {
@@ -3746,7 +3625,7 @@ impl Renderer {
             index_buffer,
             viewport: [svw, svh],
             scissor: [x0, y0, x1, y1],
-            blend: [0, 1, 2, 3].map(|i| regs::f(regs, regs::RB_BLEND_RED + i).to_bits()),
+            blend: st.blend_color.map(f32::to_bits),
             cull,
             face: if sc.face_cw { vk::FrontFace::CLOCKWISE } else { vk::FrontFace::COUNTER_CLOCKWISE },
             depth: (has_depth && dc.z_enable, has_depth && dc.z_enable && dc.z_write, vk::CompareOp::from_raw(dc.z_func as i32)),
@@ -3842,30 +3721,28 @@ impl Renderer {
         if self.tracing() {
             let uses: Vec<xenos::TextureUse> =
                 ps_info.as_ref().map(|(v, p)| v.info.textures.iter().chain(p.info.textures.iter()).copied().collect()).unwrap_or_default();
-            self.trace_draw(regs, shaders, &pass, &uses, packet.initiator.prim_type, index_count as usize);
+            self.trace_draw(st, shaders, &pass, &uses, packet.initiator.prim_type, index_count as usize);
         }
         self.stats.drawn += 1;
         self.frame_stats.drawn += 1;
         Ok(true)
     }
 
-    fn try_resolve(&mut self, regs: &[u32]) -> Result<bool> {
-        let Some(r) = resolve::decode(regs) else {
+    fn try_resolve(&mut self, st: &State) -> Result<bool> {
+        let Some(r) = resolve::decode(st) else {
             return Ok(false);
         };
-        let surface = SurfaceInfo::decode(regs[regs::RB_SURFACE_INFO as usize]);
+        let surface = st.surface;
         let src_key = if r.control.src_select >= 4 {
-            let di = DepthInfo::decode(regs[regs::RB_DEPTH_INFO as usize]);
+            let di = st.depth;
             RtKey { base: di.base, pitch: surface.pitch, format: 0x100 | di.format, msaa: surface.msaa }
         } else {
-            let ci = ColorInfo::decode(regs[regs::COLOR_INFO[r.control.src_select as usize] as usize]);
+            let ci = st.colors[r.control.src_select as usize];
             RtKey { base: ci.base, pitch: surface.pitch, format: rt_storage_format(ci.format), msaa: surface.msaa }
         };
         self.begin()?;
         self.end_pass();
         self.render_target(src_key)?;
-        self.flush_tracked_pass();
-        self.rt_sync(src_key, r.rect.3.max(0) as u32)?;
         let (image, format, iw, ih, samples) = {
             let rt = self.render_target(src_key)?;
             (rt.image, rt.format, rt.width, rt.height, rt.samples)
@@ -4012,7 +3889,7 @@ impl Renderer {
             self.barrier();
         }
         if self.tracing() {
-            let bias = if depth { 0 } else { ColorInfo::decode(regs[regs::COLOR_INFO[r.control.src_select as usize & 3] as usize]).exp_bias };
+            let bias = if depth { 0 } else { st.colors[r.control.src_select as usize & 3].exp_bias };
             self.trace_resolve(&r, src_key, bias, image, format, (iw, ih));
         }
         // Clears after the copy, over the resolve rectangle in the source
@@ -4020,15 +3897,15 @@ impl Renderer {
         if r.control.color_clear || r.control.depth_clear {
             let rect = (sx, sy, w, h);
             if r.control.color_clear && r.control.src_select < 4 {
-                let ci = ColorInfo::decode(regs[regs::COLOR_INFO[r.control.src_select as usize] as usize]);
+                let ci = st.colors[r.control.src_select as usize];
                 let key = RtKey { base: ci.base, pitch: surface.pitch, format: rt_storage_format(ci.format), msaa: surface.msaa };
-                let c = clear_color(key.format, regs[regs::RB_COLOR_CLEAR as usize], regs[regs::RB_COLOR_CLEAR_LO as usize]);
+                let c = clear_color(key.format, st.clear_color[0], st.clear_color[1]);
                 self.clear_rect(key, rect, vk::ClearValue { color: c })?;
             }
             if r.control.depth_clear {
-                let di = DepthInfo::decode(regs[regs::RB_DEPTH_INFO as usize]);
+                let di = st.depth;
                 let key = RtKey { base: di.base, pitch: surface.pitch, format: 0x100 | di.format, msaa: surface.msaa };
-                let v = regs[regs::RB_DEPTH_CLEAR as usize];
+                let v = st.clear_depth;
                 let depth = if di.format == 0 { (v >> 8) as f32 / 16_777_215.0 } else { texture::float24_to_f32(v >> 8) };
                 self.clear_rect(key, rect, vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth, stencil: v & 0xFF } })?;
             }
@@ -4100,8 +3977,7 @@ impl Renderer {
         Ok(())
     }
 
-    /// Clears `rect` (x, y, w, h in pixels) of a target, bringing the rest
-    /// of its rows up to date first (a partial write).
+    /// Clears `rect` (x, y, w, h in pixels) of a target.
     fn clear_rect(&mut self, key: RtKey, rect: (i32, i32, u32, u32), value: vk::ClearValue) -> Result<()> {
         let (iw, ih) = {
             let rt = self.render_target(key)?;
@@ -4115,8 +3991,6 @@ impl Renderer {
         }
         self.begin()?;
         self.end_pass();
-        self.rt_sync(key, y1)?;
-        self.rt_written(key, y1);
         let rt = &self.rts[&key];
         let q = rt.scale;
         let (hx0, hx1) = q.cols(x0 as i32, x1 as i32);
@@ -4154,12 +4028,12 @@ impl Backend for Renderer {
         self.submitted - self.completed().min(self.submitted)
     }
 
-    fn draw(&mut self, regs: &[u32], gens: crate::gpu::cp::ConstGens, shaders: &ShaderState, packet: &draw::DrawPacket) -> bool {
+    fn draw(&mut self, st: &State, shaders: &ShaderState, packet: &draw::DrawPacket) -> bool {
         // Clock reads per draw only with ITC_RENDER_TIMERS (~5% of the CP).
         let t0 = fine_timers().then(std::time::Instant::now);
-        self.draw_gens = gens;
+        self.draw_gens = st.constants.gens;
         self.feed_gpu();
-        let r = self.try_draw(regs, shaders, packet);
+        let r = self.try_draw(st, shaders, packet);
         if let Some(t0) = t0 {
             self.frame_stats.us_draw += t0.elapsed().as_micros() as u64;
         }
@@ -4179,9 +4053,9 @@ impl Backend for Renderer {
         }
     }
 
-    fn resolve(&mut self, regs: &[u32]) -> bool {
+    fn resolve(&mut self, st: &State) -> bool {
         let t0 = std::time::Instant::now();
-        let r = self.try_resolve(regs);
+        let r = self.try_resolve(st);
         self.frame_stats.us_resolve += t0.elapsed().as_micros() as u64;
         match r {
             Ok(done) => done,
@@ -4273,7 +4147,7 @@ impl Backend for Renderer {
         // Overlay hook: the stats panel's draw counters, VRAM, Vulkan version.
         crate::overlay::vk::renderer_frame(&self.gpu.instance, self.gpu._physical, s.drawn, s.resolves, self.pipelines.len(), self.textures.len());
         let line = format!(
-            "frame {frame}: {} drawn, {} skipped (shader {}, other {}), {} no-op, {} resolves, {} pipelines, {} textures uploaded ({} on the GPU, {} scaled, {} hashed), {} resolved into textures; {} submits, {} GPU fences, {} waits ({} for textures); ms: draws {:.1} (textures {:.1}: hash {:.1}, untile {:.1}) resolves {:.1} submits {:.1} waits {:.1}; of draws: sync {:.1} idx {:.1} consts {:.1} set1 {:.1} record {:.1}; watch: {} clean, protect {:.2} ms, faults {}; {} set1 writes; texture memo {} hits, {} lookups; blocks uploaded {:?}; gpu {:.1}",
+            "frame {frame}: {} drawn, {} skipped (shader {}, other {}), {} no-op, {} resolves, {} pipelines, {} textures uploaded ({} on the GPU, {} scaled, {} hashed), {} resolved into textures; {} submits, {} GPU fences, {} waits ({} for textures); ms: draws {:.1} (textures {:.1}: hash {:.1}, untile {:.1}) resolves {:.1} submits {:.1} waits {:.1}; of draws: idx {:.1} consts {:.1} set1 {:.1} record {:.1}; watch: {} clean, protect {:.2} ms, faults {}; {} set1 writes; texture memo {} hits, {} lookups; blocks uploaded {:?}; gpu {:.1}",
             s.drawn,
             s.skipped_shader + s.skipped_other,
             s.skipped_shader,
@@ -4297,7 +4171,6 @@ impl Backend for Renderer {
             s.us_resolve as f64 / 1000.0,
             s.us_submit as f64 / 1000.0,
             s.us_wait as f64 / 1000.0,
-            s.ns_sync as f64 / 1e6,
             s.ns_index as f64 / 1e6,
             s.ns_consts as f64 / 1e6,
             s.ns_set1 as f64 / 1e6,
@@ -4360,13 +4233,6 @@ impl Backend for Renderer {
         let prims: Vec<String> =
             self.prims.iter().enumerate().filter(|(_, c)| c[0] != 0).map(|(i, c)| format!("{i:#x}: {}/{}", c[1], c[0])).collect();
         line += &format!("; primitives (drawn/all): {}", prims.join(", "));
-        if !self.overlap_pairs.is_empty() {
-            let mut pairs: Vec<_> = self.overlap_pairs.iter().collect();
-            pairs.sort_by_key(|p| std::cmp::Reverse(*p.1));
-            for ((k, o), n) in pairs.iter().take(12) {
-                line += &format!("\n    overlap x{n}: {k:X?} over {o:X?}");
-            }
-        }
         line
     }
 }
@@ -4378,7 +4244,7 @@ impl Renderer {
         let gaps = if self.gaps.is_empty() { String::new() } else { format!("; gaps hit: {:?}", self.gaps) };
         let pack = if self.pack.is_some() { format!("; shader pack had {vh} of {} vertex and {ph} of {} pixel shaders drawn", vh + vm, ph + pm) } else { String::new() };
         format!(
-            "{} drawn, {} skipped for shaders, {} skipped otherwise, {} no-op, {} resolves, {} pipelines ({} optimised in the background, {} drawn with a generic vertex part first), {} texture uploads, {} submits; {} shaders translated, {} failed; EDRAM overlaps: {} copied, {} converted, {} not converted ({} checks, {} ms){pack}{gaps}",
+            "{} drawn, {} skipped for shaders, {} skipped otherwise, {} no-op, {} resolves, {} pipelines ({} optimised in the background, {} drawn with a generic vertex part first), {} texture uploads, {} submits; {} shaders translated, {} failed{pack}{gaps}",
             s.drawn,
             s.skipped_shader,
             s.skipped_other,
@@ -4391,11 +4257,6 @@ impl Renderer {
             s.submits,
             self.translations.translated,
             self.translations.failed,
-            self.overlaps_copied,
-            self.overlaps_converted,
-            self.overlaps_unconverted,
-            self.sync_calls,
-            self.sync_ns / 1_000_000
         )
     }
 }
@@ -4486,9 +4347,6 @@ impl Drop for Renderer {
                 d.destroy_descriptor_set_layout(c.untile_set_layout, None);
                 d.destroy_buffer(c.scratch, None);
                 d.free_memory(c.scratch_memory, None);
-            }
-            if let Some(mut t) = self.transfer.take() {
-                t.destroy(d);
             }
             for (_, rt) in self.rts.drain() {
                 for v in [rt.view, rt.srgb_view, rt.depth_view, rt.stencil_view] {
@@ -4689,13 +4547,6 @@ fn resolve_average() -> bool {
     *ON.get_or_init(|| std::env::var("ITC_RESOLVE_AVERAGE").is_ok_and(|v| v != "0"))
 }
 
-/// `ITC_SURFACE_SIZES=0`: with the mirror, render targets are as tall as
-/// the EDRAM rows below their base (up to 4096), not as the game's surfaces.
-fn surface_sizes_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ITC_SURFACE_SIZES").map_or(true, |v| v != "0"))
-}
-
 /// `ITC_TEXTURE_ARENA=0`: every texture gets an allocation of its own.
 fn texture_arena_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -4719,12 +4570,6 @@ fn tex_log() -> bool {
 fn fine_timers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("ITC_RENDER_TIMERS").is_ok_and(|v| v != "0"))
-}
-
-/// Registers `range` as bytes (host order, little-endian).
-fn reg_bytes(regs: &[u32], range: std::ops::Range<u32>) -> &[u8] {
-    let w = &regs[range.start as usize..range.end as usize];
-    unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 4) }
 }
 
 pub fn create() -> Result<Box<Renderer>> {
@@ -4781,17 +4626,17 @@ mod tests {
                 return;
             }
         };
-        let mut regs = vec![0u32; 0x5003];
+        let mut st = State::new();
         let verts = heap::physical().alloc(64, 64);
         let rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
             for (i, v) in [x0 - 0.5, y0 - 0.5, x1 - 0.5, y0 - 0.5, x1 - 0.5, y1 - 0.5].iter().enumerate() {
                 tiling::gpu_store(verts + i as u32 * 4, 2, v.to_bits());
             }
         };
-        regs[regs::SHADER_CONSTANT_FETCH_00_0 as usize] = physical(verts) | 3;
-        regs[regs::SHADER_CONSTANT_FETCH_00_0 as usize + 1] = 6 << 2 | 2;
-        regs[regs::PA_SU_VTX_CNTL as usize] = 4;
-        regs[regs::RB_COLOR_INFO as usize] = 0; // k_8_8_8_8 at tile 0
+        st.set(regs::SHADER_CONSTANT_FETCH_00_0, &[physical(verts) | 3]);
+        st.set(regs::SHADER_CONSTANT_FETCH_00_0 + 1, &[6 << 2 | 2]);
+        st.set(regs::PA_SU_VTX_CNTL, &[4]);
+        st.set(regs::RB_COLOR_INFO, &[0]); // k_8_8_8_8 at tile 0
         let clear = 0x80F0_4020u32;
         let rgba = [0, 1, 2, 3].map(|i| ((clear >> (8 * i)) & 0xFF) as f32 / 255.0);
         let size = 64 * 32 * 8;
@@ -4815,11 +4660,11 @@ mod tests {
         // 1x, 2x (both samples) and 4x (all four) sources.
         for (msaa, select) in [(0, 0), (1, 4), (2, 6)] {
             // Fill the target: a null copy with a colour clear.
-            regs[regs::RB_SURFACE_INFO as usize] = 64 | msaa << 16;
-            regs[regs::RB_COPY_CONTROL as usize] = 3 << 20 | 1 << 8;
-            regs[regs::RB_COLOR_CLEAR as usize] = clear;
+            st.set(regs::RB_SURFACE_INFO, &[64 | msaa << 16]);
+            st.set(regs::RB_COPY_CONTROL, &[3 << 20 | 1 << 8]);
+            st.set(regs::RB_COLOR_CLEAR, &[clear]);
             rect(0.0, 0.0, 64.0, 32.0);
-            assert!(r.resolve(&regs));
+            assert!(r.resolve(&st));
             for format in formats {
                 for (linear, endian, swap) in [(false, 2u32, false), (true, 1, true), (false, 3, true)] {
                     for i in 0..size {
@@ -4829,15 +4674,16 @@ mod tests {
                             crate::memory::slice_mut(expect, size as usize)[i as usize] = b;
                         }
                     }
-                    regs[regs::RB_COPY_CONTROL as usize] = 1 << 20 | select << 4;
-                    regs[regs::RB_COPY_DEST_PITCH as usize] = 32 << 16 | 64;
-                    regs[regs::RB_COPY_DEST_INFO as usize] = (swap as u32) << 24 | format << 7 | (linear as u32) << 3 | endian;
+                    st.set(regs::RB_COPY_CONTROL, &[1 << 20 | select << 4]);
+                    st.set(regs::RB_COPY_DEST_PITCH, &[32 << 16 | 64]);
+                    st.set(regs::RB_COPY_DEST_INFO, &[(swap as u32) << 24 | format << 7 | (linear as u32) << 3 | endian]);
                     rect(3.0, 1.0, 41.0, 22.0);
-                    regs[regs::RB_COPY_DEST_BASE as usize] = physical(expect);
-                    let cpu = resolve::decode(&regs).unwrap();
+                    st.set(regs::RB_COPY_DEST_BASE, &[physical(expect)]);
+                    let cpu = resolve::decode(&st).unwrap();
                     assert_eq!(resolve::write_rect(&cpu, |_, _| rgba), 38 * 21);
-                    regs[regs::RB_COPY_DEST_BASE as usize] = physical(dest);
-                    assert!(r.resolve(&regs));
+                    st.set(regs::RB_COPY_DEST_BASE, &[physical(dest)]);
+                    assert!(r.resolve(&st));
+                    r.make_visible(physical(dest), physical(dest) + size);
                     r.flush();
                     // The CPU rewrites the destination next: forget the shadow.
                     r.end_frame(1);
@@ -4932,167 +4778,5 @@ mod tests {
         }
         heap::physical().free(src);
         heap::physical().free(dest);
-    }
-
-    /// EDRAM transfers and multisampled resolves: an 80x32 k_8_8_8_8 target
-    /// is filled cell by cell (8x1-pixel clears of distinct words), then
-    /// targets of other formats, sample counts and depth at the same EDRAM
-    /// base are resolved: what they read must be the 8888 target's words
-    /// reinterpreted through the EDRAM layout (CPU model:
-    /// `edram::model_word`). Skipped without a Vulkan device.
-    #[test]
-    fn edram_transfers_reinterpret_bits() {
-        use super::texture::fmt;
-        use crate::gpu::tiling;
-        use crate::heap;
-        use crate::memory::physical;
-        crate::memory::init().unwrap();
-        let mut r = match Renderer::new() {
-            Ok(r) if r.resolve_cs.is_some() && r.imported && r.transfer.is_some() => r,
-            _ => {
-                eprintln!("no Vulkan renderer with host import and EDRAM transfers: skipped");
-                return;
-            }
-        };
-        let mut regs = vec![0u32; 0x5003];
-        let verts = heap::physical().alloc(64, 64);
-        let rect = |x0: u32, y0: u32, x1: u32, y1: u32| {
-            for (i, v) in [x0, y0, x1, y0, x1, y1].iter().enumerate() {
-                tiling::gpu_store(verts + i as u32 * 4, 2, (*v as f32 - 0.5).to_bits());
-            }
-        };
-        regs[regs::SHADER_CONSTANT_FETCH_00_0 as usize] = physical(verts) | 3;
-        regs[regs::SHADER_CONSTANT_FETCH_00_0 as usize + 1] = 6 << 2 | 2;
-        regs[regs::PA_SU_VTX_CNTL as usize] = 4;
-        // The source words: bytes 1 and 3 keep 16-bit halves finite and normal.
-        let word = |x: u32, y: u32| {
-            let bx = x / 8;
-            (bx * 16 + y) & 0xFF | (0x10 + (bx + y) % 0x60) << 8 | ((y * 7 + bx * 3) & 0xFF) << 16 | (0x10 + (y * 3 + bx) % 0x60) << 24
-        };
-        let src = RtKey { base: 0, pitch: 80, format: 0, msaa: 0 };
-        let fill = |r: &mut Renderer, regs: &mut Vec<u32>| {
-            regs[regs::RB_SURFACE_INFO as usize] = 80;
-            regs[regs::RB_COLOR_INFO as usize] = 0;
-            regs[regs::RB_COPY_CONTROL as usize] = 3 << 20 | 1 << 8;
-            for y in 0..32 {
-                for bx in 0..10 {
-                    regs[regs::RB_COLOR_CLEAR as usize] = word(bx * 8, y);
-                    rect(bx * 8, y, bx * 8 + 8, y + 1);
-                    assert!(r.resolve(regs));
-                }
-            }
-        };
-        let size = 80 * 32 * 8;
-        let dest = heap::physical().alloc(size, 0x1000);
-        // (target, destination format, sample select, rows): the words read back.
-        let resolve = |r: &mut Renderer, regs: &mut Vec<u32>, key: RtKey, dest_format: u32, select: u32, rows: u32, refill: bool| -> Vec<u32> {
-            if refill {
-                fill(r, regs);
-            }
-            regs[regs::RB_SURFACE_INFO as usize] = key.pitch | key.msaa << 16;
-            let src_select = if key.is_depth() {
-                regs[regs::RB_DEPTH_INFO as usize] = key.base | (key.format & 1) << 16;
-                4
-            } else {
-                regs[regs::RB_COLOR_INFO as usize] = key.base | key.format << 16;
-                0
-            };
-            regs[regs::RB_COPY_CONTROL as usize] = 1 << 20 | select << 4 | src_select;
-            regs[regs::RB_COPY_DEST_PITCH as usize] = rows << 16 | key.pitch;
-            regs[regs::RB_COPY_DEST_INFO as usize] = dest_format << 7 | 1 << 3;
-            regs[regs::RB_COPY_DEST_BASE as usize] = physical(dest);
-            unsafe { crate::memory::slice_mut(dest, size as usize).fill(0xCD) };
-            rect(0, 0, key.pitch, rows);
-            assert!(r.resolve(regs));
-            r.flush();
-            r.end_frame(1);
-            let wide = regs::color_format::is_64bpp(key.format) && !key.is_depth();
-            let n = (key.pitch * rows * if wide { 2 } else { 1 }) as usize;
-            unsafe { crate::memory::slice(dest, n * 4) }.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
-        };
-        // The source word at a target's EDRAM word for (x, y, guest sample).
-        let src_word_at = |key: &RtKey, x: u32, y: u32, g: u32, k: u32| {
-            let w = edram::model_word(key, x, y, g) + k;
-            (0..80 * 32).find_map(|i| (edram::model_word(&src, i % 80, i / 80, 0) == w).then(|| word(i % 80, i / 80))).unwrap()
-        };
-
-        // 8888 -> 7e3 (same tiles): resolved back to 7e3, the words are the source's.
-        let k = RtKey { base: 0, pitch: 80, format: regs::color_format::K_2_10_10_10_FLOAT, msaa: 0 };
-        let got = resolve(&mut r, &mut regs, k, fmt::K_2_10_10_10_FLOAT_EDRAM, 0, 32, true);
-        for (i, g) in got.iter().enumerate() {
-            let (x, y) = (i as u32 % 80, i as u32 / 80);
-            assert_eq!(*g, word(x, y), "7e3 at ({x}, {y})");
-        }
-
-        // 8888 1x -> 8888 2x: a pixel's samples are two source rows.
-        let k = RtKey { base: 0, pitch: 80, format: 0, msaa: 1 };
-        for select in [0, 1, 4] {
-            let got = resolve(&mut r, &mut regs, k, fmt::K_8_8_8_8, select, 16, true);
-            for (i, g) in got.iter().enumerate() {
-                let (x, y) = (i as u32 % 80, i as u32 / 80);
-                let (a, b) = (src_word_at(&k, x, y, 0, 0), src_word_at(&k, x, y, 1, 0));
-                assert_eq!(a, word(x, 2 * y), "2x sample 0 is the upper row");
-                let want = match select {
-                    0 => a,
-                    1 => b,
-                    _ => (0..4).fold(0, |w, c| {
-                        let (p, q) = ((a >> (8 * c)) & 0xFF, (b >> (8 * c)) & 0xFF);
-                        w | ((p + q + 1) / 2) << (8 * c)
-                    }),
-                };
-                for c in 0..4 {
-                    let (gc, wc) = ((g >> (8 * c)) & 0xFF, (want >> (8 * c)) & 0xFF);
-                    assert!(gc.abs_diff(wc) <= (select == 4) as u32, "2x select {select} at ({x}, {y}): {g:08x} vs {want:08x}");
-                }
-            }
-        }
-
-        // Settings > MSAA switched live: the 2x target's EDRAM survives as
-        // guest sample 0 at 1x, and back at 2x both samples hold it.
-        if r.msaa {
-            let upper: Vec<u32> = (0..80 * 16).map(|i| src_word_at(&k, i % 80, i / 80, 0, 0)).collect();
-            r.switch_msaa(false).unwrap();
-            r.msaa_capable = false; // end_frame mustn't switch back (the setting says on)
-            assert_eq!(r.rts[&k].samples, 1);
-            assert_eq!(resolve(&mut r, &mut regs, k, fmt::K_8_8_8_8, 0, 16, false), upper, "1x after the switch");
-            r.msaa_capable = true;
-            r.switch_msaa(true).unwrap();
-            assert_eq!(r.rts[&k].samples, 2);
-            for select in [0, 1] {
-                assert_eq!(resolve(&mut r, &mut regs, k, fmt::K_8_8_8_8, select, 16, false), upper, "2x again, select {select}");
-            }
-        }
-
-        // 8888 32 bpp -> 16_16_16_16_FLOAT 64 bpp (40-sample tiles, two words per pixel).
-        let k = RtKey { base: 0, pitch: 80, format: regs::color_format::K_16_16_16_16_FLOAT, msaa: 0 };
-        let got = resolve(&mut r, &mut regs, k, fmt::K_16_16_16_16_FLOAT, 0, 8, true);
-        for (i, g) in got.iter().enumerate() {
-            let (p, h) = (i as u32 / 2, i as u32 % 2);
-            let (x, y) = (p % 80, p / 80);
-            assert_eq!(*g, src_word_at(&k, x, y, 0, h), "64 bpp at ({x}, {y}) word {h}");
-        }
-
-        // 8888 -> D24S8 4x (depth tiles swap their 40-sample halves), sample 0.
-        let k = RtKey { base: 0, pitch: 40, format: 0x100, msaa: 2 };
-        let got = resolve(&mut r, &mut regs, k, fmt::K_24_8, 0, 16, true);
-        for (i, g) in got.iter().enumerate() {
-            let (x, y) = (i as u32 % 40, i as u32 / 40);
-            assert_eq!(*g, src_word_at(&k, x, y, 0, 0), "depth 4x at ({x}, {y})");
-        }
-
-        // A round trip through depth and multisampled stores: 8888 -> D24FS8
-        // 1x -> 8888 4x -> 2_10_10_10 1x gives back the source words.
-        let d = RtKey { base: 0, pitch: 80, format: 0x101, msaa: 0 };
-        resolve(&mut r, &mut regs, d, fmt::K_24_8_FLOAT, 0, 32, true);
-        let e = RtKey { base: 0, pitch: 40, format: 0, msaa: 2 };
-        resolve(&mut r, &mut regs, e, fmt::K_8_8_8_8, 0, 16, false);
-        let f = RtKey { base: 0, pitch: 80, format: regs::color_format::K_2_10_10_10, msaa: 0 };
-        let got = resolve(&mut r, &mut regs, f, fmt::K_2_10_10_10, 0, 32, false);
-        for (i, g) in got.iter().enumerate() {
-            let (x, y) = (i as u32 % 80, i as u32 / 80);
-            assert_eq!(*g, word(x, y), "round trip at ({x}, {y})");
-        }
-        heap::physical().free(dest);
-        heap::physical().free(verts);
     }
 }

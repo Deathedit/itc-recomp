@@ -1,4 +1,4 @@
-//! Shader microcode captured from IM_LOAD / IM_LOAD_IMMEDIATE, keyed by a
+//! Shader microcode as D3D loads it, keyed by a
 //! hash; `ITC_DUMP_SHADERS=dir` writes each unique one; the translation
 //! cache in front of `xenos::translate`.
 
@@ -30,14 +30,14 @@ pub fn hash_words(words: &[u32]) -> u64 {
 ///
 /// Microcode lives for the whole run (every unique one is kept), so it's
 /// leaked and bound by plain reference: binding is a pointer store, not a
-/// reference count (a locked add and sub per IM_LOAD, which waited for the
+/// reference count (a locked add and sub per load, which waited for the
 /// CP's earlier writes to write-combined memory: ~5% of the CP).
 #[derive(Default)]
 pub struct ShaderState {
     pub vs: Option<&'static Microcode>,
     pub ps: Option<&'static Microcode>,
     known: HashMap<(u64, bool), &'static Microcode>,
-    /// IM_LOAD sources by (guest address, dwords, pixel): the bytes last
+    /// Loads from memory by (guest address, dwords, pixel): the bytes last
     /// loaded from there and their microcode. A load whose bytes match
     /// skips the copy and the hash.
     by_source: HashMap<(u32, u32, bool), Source>,
@@ -47,7 +47,7 @@ pub struct ShaderState {
     pub loads: u64,
 }
 
-/// An IM_LOAD source's last bytes and microcode. With the page watch, its
+/// A source's last bytes and microcode. With the page watch, its
 /// pages are closed once its bytes are read (`watch`, as for textures): a
 /// load with nothing written there since needs no byte compare.
 struct Source {
@@ -110,7 +110,7 @@ impl ShaderState {
         }
     }
 
-    /// An IM_LOAD_IMMEDIATE's dwords (host order).
+    /// Microcode from the record itself (host order).
     pub fn load_words(&mut self, ty: u32, words: &[u32]) {
         let pixel = ty & 3 == 1;
         let q = quick_hash(words);
@@ -131,7 +131,7 @@ impl ShaderState {
         self.by_quick.insert((q, pixel), m);
     }
 
-    /// An IM_LOAD of `size` dwords at guest address `src`, physical
+    /// Microcode of `size` dwords at guest address `src`, physical
     /// `physical` (big-endian).
     pub fn load_from_memory(&mut self, ty: u32, src: u32, physical: u32, size: u32) {
         let pixel = ty & 3 == 1;

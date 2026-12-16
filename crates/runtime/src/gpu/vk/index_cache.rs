@@ -40,8 +40,8 @@ pub(super) struct IndexKey {
 }
 
 impl IndexKey {
-    /// None: not cacheable (indices in the packet, D3D's ring).
-    pub(super) fn new(regs: &[u32], packet: &draw::DrawPacket, sprites: bool) -> Option<IndexKey> {
+    /// None: not cacheable (indices in D3D's ring).
+    pub(super) fn new(st: &State, packet: &draw::DrawPacket, sprites: bool) -> Option<IndexKey> {
         let i = &packet.initiator;
         let (base, count, endian) = match packet.indices {
             draw::IndexSource::Auto => (0, i.num_indices, 0),
@@ -52,7 +52,6 @@ impl IndexKey {
                 }
                 (base, count.min(i.num_indices), endian)
             }
-            draw::IndexSource::Immediate(_) => return None,
         };
         Some(IndexKey {
             base,
@@ -60,8 +59,8 @@ impl IndexKey {
             num: i.num_indices,
             endian,
             is32: i.index_32bit,
-            offset: regs[regs::VGT_INDX_OFFSET as usize],
-            reset: draw::reset_index(regs),
+            offset: st.index_offset,
+            reset: st.restart(),
             prim: i.prim_type,
             sprites,
         })
@@ -98,7 +97,7 @@ pub(super) struct IndexCache {
     pub misses: u64,
     pub uncached: u64,
     pub flushes: u64,
-    /// Draws (and indices) not looked up: D3D's ring, packet indices.
+    /// Draws (and indices) not looked up: D3D's ring.
     pub skipped: u64,
     pub skipped_indices: u64,
     pub hit_indices: u64,
@@ -151,10 +150,10 @@ impl Indices {
 
 /// The steps from guest indices to the host list; None: the primitive type
 /// isn't drawn. Also the largest raw index (ITC_TEST_SHADERS).
-pub(super) fn build(regs: &[u32], packet: &draw::DrawPacket, sprites: bool, want_max: bool) -> Option<(Topology, Vec<u32>, u32)> {
+pub(super) fn build(st: &State, packet: &draw::DrawPacket, sprites: bool, want_max: bool) -> Option<(Topology, Vec<u32>, u32)> {
     let mut indices = draw::read_indices(packet);
     let raw_max = if want_max { indices.iter().copied().max().unwrap_or(0) } else { 0 };
-    let restarts = draw::prepare_in_place(&mut indices, regs[regs::VGT_INDX_OFFSET as usize], draw::reset_index(regs));
+    let restarts = draw::prepare_in_place(&mut indices, st.index_offset, st.restart());
     let (mut topology, mut indices) = draw::expand_owned(packet.initiator.prim_type, indices, restarts)?;
     if sprites {
         indices = draw::point_sprite_indices(&indices);
@@ -166,14 +165,14 @@ pub(super) fn build(regs: &[u32], packet: &draw::DrawPacket, sprites: bool, want
 impl Renderer {
     /// A draw's indices: from the cache, built into it, or built for the
     /// ring. None: the primitive type isn't drawn.
-    pub(super) fn draw_indices(&mut self, regs: &[u32], packet: &draw::DrawPacket, sprites: bool) -> Result<Option<(Topology, Indices, u32)>> {
-        let key = if self.index_cache.is_some() && self.test_modules.is_none() { IndexKey::new(regs, packet, sprites) } else { None };
+    pub(super) fn draw_indices(&mut self, st: &State, packet: &draw::DrawPacket, sprites: bool) -> Result<Option<(Topology, Indices, u32)>> {
+        let key = if self.index_cache.is_some() && self.test_modules.is_none() { IndexKey::new(st, packet, sprites) } else { None };
         let Some(key) = key else {
             if let Some(c) = self.index_cache.as_mut() {
                 c.skipped += 1;
                 c.skipped_indices += packet.initiator.num_indices as u64;
             }
-            return Ok(build(regs, packet, sprites, self.test_modules.is_some()).map(|(t, v, m)| (t, Indices::Ring(v), m)));
+            return Ok(build(st, packet, sprites, self.test_modules.is_some()).map(|(t, v, m)| (t, Indices::Ring(v), m)));
         };
         let frame = self.frame;
         let c = self.index_cache.as_mut().unwrap();
@@ -188,7 +187,7 @@ impl Renderer {
         }
         if c.cooling.get(&key).is_some_and(|&until| frame < until) {
             c.uncached += 1;
-            return Ok(build(regs, packet, sprites, false).map(|(t, v, m)| (t, Indices::Ring(v), m)));
+            return Ok(build(st, packet, sprites, false).map(|(t, v, m)| (t, Indices::Ring(v), m)));
         }
         c.cooling.remove(&key);
         // Snapshot and protect before reading (watch.rs).
@@ -196,7 +195,7 @@ impl Renderer {
         if let Some((a, b)) = key.range() {
             watch::protect(a, b);
         }
-        let Some((topology, list, _)) = build(regs, packet, sprites, false) else { return Ok(None) };
+        let Some((topology, list, _)) = build(st, packet, sprites, false) else { return Ok(None) };
         let bytes = list.len() as u64 * 4;
         if bytes == 0 || bytes > SIZE / 4 {
             c.uncached += 1;

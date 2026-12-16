@@ -1,4 +1,4 @@
-//! Swaps without a CPU wait (the D3D mirror): the GPU writes the front
+//! Swaps without a CPU wait: the GPU writes the front
 //! buffer, and whoever shows the frame waits for the GPU then, not the
 //! command processor.
 //!

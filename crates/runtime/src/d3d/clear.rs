@@ -3,8 +3,7 @@
 //! own small shaders, the registers it sets for it, and for a resolve the
 //! copy registers, in one record.
 
-use super::direct::{self, Mode, Writer, call, dev, gpu_address, in_tile};
-use super::state::Orig;
+use super::direct::{self, Orig, Writer, call, dev, gpu_address, in_tile};
 use crate::memory::{ld8, ld16, ld32, ld64, st8, st32, st64};
 use abi::PpcContext;
 use std::sync::atomic::Ordering::Relaxed;
@@ -146,19 +145,17 @@ unsafe fn surface_clip(d: u32, w: &mut Writer, r: [i32; 4]) {
     }
 }
 
-/// Memory for `words` dwords of vertices, filled in: its address.
-unsafe fn vertices(ctx: &mut PpcContext, d: u32, words: &[u32]) -> Option<u32> {
-    unsafe {
-        let m = call(ctx, direct::RING_ALLOC, &[d, words.len() as u32, 4]);
-        if m == 0 {
-            return None;
-        }
-        for (i, v) in words.iter().enumerate() {
-            st32(m + 4 * i as u32, *v);
-        }
-        Some(gpu_address(m))
+/// Writes vertices to guest memory: their GPU address.
+unsafe fn vertices(memory: u32, words: &[u32]) -> u32 {
+    for (i, v) in words.iter().enumerate() {
+        unsafe { st32(memory + 4 * i as u32, *v) };
     }
+    gpu_address(memory)
 }
+
+/// Dwords of a clear's vertices, per target.
+const CLEAR_VERTICES: u32 = 21;
+const RESOLVE_VERTICES: u32 = 6;
 
 /// Half a pixel, unless the game has pixel centres at corners.
 unsafe fn half_pixel(d: u32) -> f32 {
@@ -176,8 +173,9 @@ struct Clear {
     stencil: u32,
 }
 
-/// D3DDevice_ClearF (8229FC40); false if there is nothing to clear.
-unsafe fn clear_record(ctx: &mut PpcContext, a: Clear, w: &mut Writer) -> bool {
+/// D3DDevice_ClearF (8229FC40); false if there is nothing to clear. `memory`:
+/// for the vertices, `CLEAR_VERTICES` for each colour target or depth alone.
+unsafe fn clear_record(a: Clear, w: &mut Writer, mut memory: u32) -> bool {
     let d = a.d;
     unsafe {
         let mut flags = a.flags;
@@ -232,12 +230,12 @@ unsafe fn clear_record(ctx: &mut PpcContext, a: Clear, w: &mut Writer) -> bool {
         let f = half_pixel(d);
         let edge = |v: i32| (v as f32 - f).to_bits();
         let (x0, y0, x1, y1) = (edge(b[0]), edge(b[1]), edge(b[2]), edge(b[3]));
-        let draw = |ctx: &mut PpcContext, w: &mut Writer, target: Option<u32>| {
+        let mut draw = |w: &mut Writer, target: Option<u32>| {
             let z = a.z.to_bits();
             let [cr, cg, cb, ca] = color;
             let v = [x0, y0, z, cr, cg, cb, ca, x1, y0, z, cr, cg, cb, ca, x1, y1, z, cr, cg, cb, ca];
-            let Some(m) = vertices(ctx, d, &v) else { return false };
-            w.vertices = v.len() as u32;
+            let m = vertices(memory, &v);
+            memory += 4 * CLEAR_VERTICES;
             w.reg(reg::FETCH_0, &[m | 3, 0x1000_0056, 0, 0, 0, 0]);
             match target {
                 None => w.reg(reg::RB_MODECONTROL, &[5]),
@@ -252,16 +250,13 @@ unsafe fn clear_record(ctx: &mut PpcContext, a: Clear, w: &mut Writer) -> bool {
                 }
             }
             w.draw(RECTANGLE);
-            true
         };
         if flags & 0xF == 0 {
-            if !draw(ctx, w, None) {
-                return true;
-            }
+            draw(w, None);
         } else {
             for i in 0..4 {
-                if flags >> i & 1 != 0 && ld32(d + dev::SURFACES + 4 * i) != 0 && !draw(ctx, w, Some(i)) {
-                    return true;
+                if flags >> i & 1 != 0 && ld32(d + dev::SURFACES + 4 * i) != 0 {
+                    draw(w, Some(i));
                 }
             }
         }
@@ -322,8 +317,8 @@ fn copy_format(f: u32) -> u32 {
     }
 }
 
-/// D3DDevice_Resolve (822AFA58).
-unsafe fn resolve_record(ctx: &mut PpcContext, a: Resolve, w: &mut Writer) {
+/// D3DDevice_Resolve (822AFA58). `memory`: `RESOLVE_VERTICES` dwords.
+unsafe fn resolve_record(ctx: &mut PpcContext, a: Resolve, w: &mut Writer, memory: u32) {
     let (d, t) = (a.d, a.texture);
     unsafe {
         let mut flags = a.flags;
@@ -429,8 +424,7 @@ unsafe fn resolve_record(ctx: &mut PpcContext, a: Resolve, w: &mut Writer) {
         let (fx, fy) = (x0 as f32 - f, y0 as f32 - f);
         let (gx, gy) = (x1.wrapping_sub(x0) as f32 + fx, y1.wrapping_sub(y0) as f32 + fy);
         let v = [fx, fy, gx, fy, gx, gy].map(f32::to_bits);
-        let Some(m) = vertices(ctx, d, &v) else { return };
-        w.vertices = v.len() as u32;
+        let m = vertices(memory, &v);
         w.reg(reg::FETCH_0, &[m | 3, 0x1000_001A, 0, 0, 0, 0]);
         w.draw(RECTANGLE);
         w.reg(reg::REG_2007, &[ld32(d + at::REG_2007)]);
@@ -450,17 +444,10 @@ unsafe fn resolve_record(ctx: &mut PpcContext, a: Resolve, w: &mut Writer) {
     }
 }
 
-/// Whether clears and resolves go this way, for `device` as it is; `count`:
-/// the counter for that, followed by the one for PM4.
-unsafe fn covered(d: u32, count: usize) -> bool {
-    if matches!(direct::mode(), Mode::Off | Mode::Count) {
-        return false;
-    }
-    let yes = !direct::checking() && unsafe { direct::covered(d) }.is_ok();
-    direct::RECTANGLES[count + !yes as usize].fetch_add(1, Relaxed);
-    if !yes {
-        direct::lost("a clear, resolve or clip");
-    }
+/// Whether a clear (0), resolve (1) or clip (2) can be a record now.
+unsafe fn covered(d: u32, kind: usize) -> bool {
+    let yes = unsafe { direct::covered(d, ["a clear", "a resolve", "a clip"][kind]) };
+    direct::RECTANGLES[kind].fetch_add(yes as u64, Relaxed);
     yes
 }
 
@@ -472,7 +459,8 @@ pub unsafe fn clear(ctx: &mut PpcContext, orig: Orig) {
         if !covered(a.d, 0) {
             return orig(ctx);
         }
-        direct::rectangle(ctx, a.d, 0, orig, |ctx, w| clear_record(ctx, a, w));
+        let targets = (a.flags & 0xF).count_ones().max(1);
+        direct::rectangle(ctx, a.d, targets * CLEAR_VERTICES, |_, w, memory| clear_record(a, w, memory));
     }
 }
 
@@ -496,11 +484,11 @@ pub unsafe fn resolve(ctx: &mut PpcContext, orig: Orig) {
         }
     };
     unsafe {
-        if !covered(a.d, 2) {
+        if !covered(a.d, 1) {
             return orig(ctx);
         }
-        direct::rectangle(ctx, a.d, a.texture, orig, |ctx, w| {
-            resolve_record(ctx, a, w);
+        direct::rectangle(ctx, a.d, RESOLVE_VERTICES, |ctx, w, memory| {
+            resolve_record(ctx, a, w, memory);
             true
         });
     }
@@ -511,10 +499,10 @@ pub unsafe fn clip(ctx: &mut PpcContext, orig: Orig) {
     let d = ctx.r[3] as u32;
     let r: [i32; 4] = std::array::from_fn(|i| ctx.r[4 + i] as i32);
     unsafe {
-        if !covered(d, 4) {
+        if !covered(d, 2) {
             return orig(ctx);
         }
-        direct::rectangle(ctx, d, 0, orig, |_, w| {
+        direct::rectangle(ctx, d, 0, |_, w, _| {
             surface_clip(d, w, r);
             true
         });
@@ -525,10 +513,7 @@ pub unsafe fn clip(ctx: &mut PpcContext, orig: Orig) {
 /// Xenos splits its registers between shaders, which the renderer has no use
 /// for. D3D also draws 24 rectangles that cover nothing before each change (the
 /// game changes it twice a frame); only its note of the setting is kept.
-pub unsafe fn gpr_allocation(ctx: &mut PpcContext, orig: Orig) {
-    if direct::mode() != Mode::On {
-        return unsafe { orig(ctx) };
-    }
+pub unsafe fn gpr_allocation(ctx: &mut PpcContext) {
     let [d, _, vertex, pixel] = std::array::from_fn(|i| ctx.r[3 + i] as u32);
     let split = ((vertex << 8 & 0x7F00) | (pixel & !0x7F00)) << 4 & 0x7_FFF0 & !0x800;
     unsafe { st32(d + at::GPR_ALLOCATION, if split != 0 { split } else { 0x4_0400 }) };

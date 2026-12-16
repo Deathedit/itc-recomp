@@ -10,10 +10,12 @@ use abi::PpcContext;
 /// Defines `sub_X` and declares `orig_sub_X` for each hook.
 macro_rules! hooks {
     ($($orig:ident => $(#[$m:meta])* fn $name:ident($ctx:ident) $body:block)*) => {
+        // Some hooks replace the original for good.
+        #[allow(dead_code)]
         unsafe extern "C-unwind" { $( fn $orig(ctx: &mut PpcContext); )* }
         $(
             $(#[$m])*
-            #[allow(non_snake_case)]
+            #[allow(non_snake_case, unused_unsafe)]
             #[unsafe(no_mangle)]
             pub unsafe extern "C-unwind" fn $name($ctx: &mut PpcContext) { unsafe { $body } }
         )*
@@ -78,14 +80,14 @@ fn frames_ahead(ctx: &mut PpcContext) {
 }
 
 hooks! {
-    orig_sub_8229E3F0 => fn sub_8229E3F0(ctx) {
-        super::submit::submit(ctx, orig_sub_8229E3F0);
+    orig_sub_8229E3F0 => fn sub_8229E3F0(_ctx) {
+        super::submit::submit();
     }
     orig_sub_8229E5D0 => fn sub_8229E5D0(ctx) {
-        super::submit::cache_flush(ctx, orig_sub_8229E5D0);
+        super::submit::cache_flush(ctx);
     }
     orig_sub_8229E768 => fn sub_8229E768(ctx) {
-        super::submit::set_fence(ctx, orig_sub_8229E768);
+        super::submit::set_fence(ctx);
     }
     orig_sub_8229E908 => fn sub_8229E908(ctx) {
         // CDevice::BlockOnFence(this, fence, type, resource)
@@ -100,7 +102,7 @@ hooks! {
         orig_sub_8229E908(ctx);
     }
     orig_sub_8229E9D0 => fn sub_8229E9D0(ctx) {
-        super::submit::callback(ctx, orig_sub_8229E9D0);
+        super::submit::callback(ctx);
     }
     orig_sub_8229F1B0 => fn sub_8229F1B0(ctx) {
         // D3DDevice_BlockUntilIdle(device)
@@ -111,7 +113,7 @@ hooks! {
             // Everything the CPU side reads has been read once the command
             // processor caught up; the GPU only still reads vertex buffers
             // (ITC_D3D_HAZARDS checks whether the game changes those). So
-            // D3D's own buffer is kicked off and the wait ends there.
+            // the records so far are handed over and the wait ends there.
             let t0 = std::time::Instant::now();
             let saved = (ctx.r[3], ctx.lr);
             abi::call_indirect(ctx, KICK_OFF);
@@ -151,7 +153,7 @@ hooks! {
         if trace::on() {
             trace::line(format_args!("SynchronizeToPresentationInterval, {}", caller(ctx)));
         }
-        super::submit::synchronize(ctx, orig_sub_822A0718);
+        super::submit::synchronize(ctx);
     }
     orig_sub_822A08A0 => fn sub_822A08A0(ctx) {
         // D3DDevice_Swap(device, front buffer, scaler)
@@ -219,23 +221,7 @@ hooks! {
     }
     orig_sub_822A8A60 => fn sub_822A8A60(ctx) {
         // D3DDevice_SetShaderGPRAllocation(device, flags, vertex, pixel)
-        super::clear::gpr_allocation(ctx, orig_sub_822A8A60);
-    }
-    orig_sub_822ADE30 => fn sub_822ADE30(ctx) {
-        // SetPending_RenderStates(device, mask, register, shadow)
-        super::state::render_state(ctx, orig_sub_822ADE30);
-    }
-    orig_sub_822AE070 => fn sub_822AE070(ctx) {
-        // SetPending_FetchConstants(device, mask)
-        super::state::fetch_constants(ctx, orig_sub_822AE070);
-    }
-    orig_sub_822AE1D0 => fn sub_822AE1D0(ctx) {
-        // SetPending_AluConstants(device, mask, register, shadow)
-        super::state::alu_constants(ctx, orig_sub_822AE1D0);
-    }
-    orig_sub_822AED18 => fn sub_822AED18(ctx) {
-        // SetPending_Shaders(device, pending) -> pending
-        orig_sub_822AED18(ctx);
+        super::clear::gpr_allocation(ctx);
     }
     orig_sub_822AFA58 => fn sub_822AFA58(ctx) {
         // D3DDevice_Resolve(device, flags, rect, texture, point, level, slice,

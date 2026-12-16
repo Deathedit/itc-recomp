@@ -1618,3 +1618,14 @@ draws them every frame.
 - **Checks:** the sign's frames hold for exactly 8 game frames at 240 (186 of them in the run) and 2 at
   60. The 1-frame runs left (86 at both rates) are the intro's black cuts, which the limiter caps at
   30. No crash at 240 or 60; nothing is patched at 30. The flipbook rule has a unit test.
+
+## One native graphics route (2026-12-16)
+PM4, the Xenos register file and the EDRAM overlap code are gone: D3D's draws, clears, resolves, fences and
+swaps go to the renderer as records (docs/plans/d3d-mirror.md "Draws without PM4"). Entries above that
+mention `execute_buffer`, type-3 packets, `edram.rs`, `d3d/state.rs`, `ITC_D3D_MIRROR`,
+`ITC_D3D_NATIVE_DRAW`, `ITC_SURFACE_SIZES`, `ITC_NO_EDRAM_*` or `ITC_TRACE_PREDICATION` describe the code
+before this.
+- **Comparing runs:** the first run of a newly built program presents its first frame at ~0.7 s, later ones
+  at ~0.3 s. That shifts the menus by a frame, so compare second runs.
+- **A picture that only shifted in time:** hold the loading thread in a throwaway build until the load takes
+  as many frames as in the reference run. The race then matches byte for byte, or the change is real.

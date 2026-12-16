@@ -1,12 +1,12 @@
-//! Resolved textures that stay on the GPU (the D3D mirror, docs/plans/
-//! d3d-mirror.md). A resolve writes the device-local shadow of guest memory;
+//! Resolved textures that stay on the GPU (docs/plans/d3d-mirror.md).
+//! A resolve writes the device-local shadow of guest memory;
 //! copying it on to guest memory crosses PCIe, and almost nothing reads it
 //! there. So the copy is put off: the range is remembered as lazy, and
 //! textures over it are loaded from the shadow. It's written to guest memory
 //! (`materialize`) only when something needs the bytes: D3D locking the
 //! texture (`request`, from the hook on LockSurface), a swap reading the
 //! front buffer, or a texture the GPU path can't load. Such a range is eager
-//! from then on: its next resolves copy at once, as without the mirror.
+//! from then on: its next resolves copy at once.
 //!
 //! The range's pages are write-protected (`watch`), so a page the CPU has
 //! written since the resolve is known and is never overwritten later.
@@ -89,7 +89,7 @@ pub(super) enum Reader {
 impl Renderer {
     /// Whether resolves may stay on the GPU.
     pub(super) fn lazy_resolves(&self) -> bool {
-        crate::d3d::mirror() && self.imported && self.resolve_cs.is_some() && watch::enabled()
+        self.imported && self.resolve_cs.is_some() && watch::enabled()
     }
 
     /// A resolve over [start, end) was recorded into the shadow: true if its

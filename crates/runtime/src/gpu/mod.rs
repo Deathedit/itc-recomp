@@ -1,6 +1,5 @@
-//! The Xenos GPU's front end: the ring D3D fills (VdInitializeRingBuffer),
-//! the command processor thread that consumes it, the 60 Hz vblank
-//! interrupt, and swaps handed to the window.
+//! The graphics side: the command processor thread that runs D3D's records
+//! (`d3d::direct`), the vblank interrupt, and swaps handed to the window.
 
 pub mod cache;
 pub mod cp;
@@ -8,6 +7,7 @@ pub mod draw;
 pub mod regs;
 pub mod resolve;
 pub mod shader;
+pub mod state;
 pub mod texture;
 pub mod tiling;
 pub mod vd;
@@ -18,22 +18,19 @@ pub mod window;
 use crate::kernel::thread;
 use crate::memory::{self, GPU_MMIO_BASE};
 use abi::PpcContext;
-use cp::{Cp, Frame, Host, Presented, reg};
+use cp::{Cp, Frame, Host, Presented};
 use crate::d3d::direct;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-static RING: AtomicU32 = AtomicU32::new(0); // physical
-static RING_DWORDS: AtomicU32 = AtomicU32::new(0);
-static RPTR_WRITEBACK: AtomicU32 = AtomicU32::new(0); // physical
 static CALLBACK: AtomicU32 = AtomicU32::new(0);
 static CALLBACK_DATA: AtomicU32 = AtomicU32::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
 pub static VBLANKS: AtomicU64 = AtomicU64::new(0);
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 static DRAWS: AtomicU64 = AtomicU64::new(0);
-static PACKETS: AtomicU64 = AtomicU64::new(0);
+static RECORDS: AtomicU64 = AtomicU64::new(0);
 static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 
 /// Held while the window or the renderer creates its Vulkan instance and
@@ -70,10 +67,6 @@ pub fn next_frame_dumped() -> bool {
 
 /// The newest front buffer (the window takes it) and its sequence number.
 static LATEST: Mutex<Option<(u64, Presented)>> = Mutex::new(None);
-
-pub fn mmio_read(index: u32) -> u32 {
-    unsafe { memory::ld32(GPU_MMIO_BASE + index * 4) }
-}
 
 pub fn mmio_write(index: u32, v: u32) {
     unsafe { memory::st32(GPU_MMIO_BASE + index * 4, v) }
@@ -147,39 +140,20 @@ pub fn take_presented(seen: u64) -> Option<(u64, Presented)> {
     }
 }
 
-/// Ring dwords the command processor has executed and submitted since the start
-/// (the ring position is this modulo the ring size).
-static CONSUMED: AtomicU64 = AtomicU64::new(0);
-
 /// How far D3D's records (`d3d::direct`) were executed and submitted.
 static RECORDS_DONE: AtomicU32 = AtomicU32::new(0);
 
 /// What the command processor thread is doing (for the log).
 static CP_STATE: AtomicU32 = AtomicU32::new(0);
 
-/// The consumed count once the CP, at `consumed` now, reaches ring position `pos`.
-fn consumed_at(consumed: u64, pos: u32, dwords: u32) -> u64 {
-    let now = (consumed % dwords as u64) as u32;
-    consumed + ((pos + dwords - now) % dwords) as u64
-}
-
-/// Waits until the command processor has read everything in the ring (the
-/// commands and what they read on the CPU: textures, indices, shaders) and
-/// submitted it; the GPU may still be drawing. False after `limit`.
+/// Waits until the command processor has run every record handed over (and
+/// read what they read on the CPU: textures, indices, shaders) and submitted
+/// them; the GPU may still be drawing. False after `limit`.
 pub fn wait_consumed(limit: Duration) -> bool {
-    let dwords = RING_DWORDS.load(Ordering::Acquire);
-    if dwords == 0 {
-        return true;
-    }
-    // At or past the write pointer as it is now: other threads' commands may
-    // follow, and the CP reads them in the same batch.
-    let target = consumed_at(CONSUMED.load(Ordering::Acquire), mmio_read(reg::CP_RB_WPTR) % dwords, dwords);
+    let target = direct::handed();
     let start = Instant::now();
     let mut spins = 0u32;
-    let native = direct::mode() == direct::Mode::On;
-    let handed = direct::handed();
-    let behind = || if native { (handed.wrapping_sub(RECORDS_DONE.load(Ordering::Acquire)) as i32) > 0 } else { CONSUMED.load(Ordering::Acquire) < target };
-    while behind() {
+    while is_behind(RECORDS_DONE.load(Ordering::Acquire), target) {
         spins += 1;
         if spins < 2000 {
             std::hint::spin_loop();
@@ -187,9 +161,10 @@ pub fn wait_consumed(limit: Duration) -> bool {
             std::thread::yield_now();
             if start.elapsed() > limit {
                 tracing::warn!(
-                    "[gpu] not read in {limit:?}: waiting for {target:#x}, read {:#x}, write pointer now {:#x} of {dwords:#x}, CP {}",
-                    CONSUMED.load(Ordering::Acquire),
-                    mmio_read(reg::CP_RB_WPTR),
+                    "[gpu] not read in {limit:?}: waiting for {target:#x}, done to {:#x}, read to {:#x}, handed over to {:#x}, CP {}",
+                    RECORDS_DONE.load(Ordering::Acquire),
+                    direct::read_to(),
+                    direct::handed(),
                     ["idle", "serving requests", "executing", "submitting"][CP_STATE.load(Ordering::Relaxed) as usize],
                 );
                 return false;
@@ -197,6 +172,11 @@ pub fn wait_consumed(limit: Duration) -> bool {
         }
     }
     true
+}
+
+/// Whether position `done` comes before `target` (positions wrap).
+fn is_behind(done: u32, target: u32) -> bool {
+    (target.wrapping_sub(done) as i32) > 0
 }
 
 pub fn frames() -> u64 {
@@ -229,12 +209,6 @@ impl Host for GuestHost<'_> {
     fn swap(&mut self, frame: Presented) {
         present(frame);
     }
-    fn mmio_write(&mut self, index: u32, value: u32) {
-        mmio_write(index, value);
-    }
-    fn vblanks(&self) -> u64 {
-        VBLANKS.load(Ordering::Relaxed)
-    }
 }
 
 fn command_processor(ctx: &mut PpcContext) {
@@ -247,8 +221,6 @@ fn command_processor(ctx: &mut PpcContext) {
             Err(e) => tracing::warn!("[gpu] no renderer, draws are skipped: {e:#}"),
         }
     }
-    let native = direct::mode() == direct::Mode::On;
-    let mut read = 0u32;
     let mut last = Instant::now();
     let (mut last_frames, mut last_draws) = (0u64, 0u64);
     loop {
@@ -257,53 +229,27 @@ fn command_processor(ctx: &mut PpcContext) {
             b.serve_requests();
             CP_STATE.store(0, Ordering::Relaxed);
         }
-        let ring = RING.load(Ordering::Acquire);
-        let dwords = RING_DWORDS.load(Ordering::Acquire);
-        let write = if dwords != 0 { mmio_read(reg::CP_RB_WPTR) % dwords } else { 0 };
-        if native {
-            // Nothing in D3D's ring is read: the setup it writes there has no
-            // meaning for the renderer.
-            let handed = direct::handed();
-            if handed == RECORDS_DONE.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_micros(100));
-            } else {
-                let mut host = GuestHost { ctx: &mut *ctx };
-                CP_STATE.store(2, Ordering::Relaxed);
-                cp.execute_records(&mut host);
-                CP_STATE.store(3, Ordering::Relaxed);
-                cp.kick();
-                RECORDS_DONE.store(direct::read_to(), Ordering::Release);
-                CP_STATE.store(0, Ordering::Relaxed);
-                DRAWS.store(cp.draws, Ordering::Relaxed);
-                PACKETS.store(cp.packets, Ordering::Relaxed);
-            }
-        } else if dwords == 0 || write == read {
+        if direct::handed() == RECORDS_DONE.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_micros(100));
         } else {
             let mut host = GuestHost { ctx: &mut *ctx };
             CP_STATE.store(2, Ordering::Relaxed);
-            let from = read;
-            read = cp.execute_ring(&mut host, ring, dwords, read, write);
-            cp.write_register(&mut host, reg::CP_RB_RPTR, read);
-            // The write-back reaches memory once the GPU has done the work
-            // read so far (D3D may then reuse what it referenced); then the
-            // batch is submitted without waiting.
-            cp.write_rptr_writeback(RPTR_WRITEBACK.load(Ordering::Acquire), read);
+            cp.execute_records(&mut host);
             CP_STATE.store(3, Ordering::Relaxed);
             cp.kick();
-            CONSUMED.fetch_add(((read + dwords - from) % dwords) as u64, Ordering::Release);
+            RECORDS_DONE.store(direct::read_to(), Ordering::Release);
             CP_STATE.store(0, Ordering::Relaxed);
             DRAWS.store(cp.draws, Ordering::Relaxed);
-            PACKETS.store(cp.packets, Ordering::Relaxed);
+            RECORDS.store(cp.records, Ordering::Relaxed);
         }
         if last.elapsed() >= Duration::from_secs(5) {
             let s = last.elapsed().as_secs_f64();
             let f = frames();
             tracing::info!(
-                "[gpu] {:.1} frames/s, {} draws/frame, {} packets, {} resolves, {} vblanks, {} interrupts",
+                "[gpu] {:.1} frames/s, {} draws/frame, {} records, {} resolves, {} vblanks, {} interrupts",
                 (f - last_frames) as f64 / s,
                 if f > last_frames { (cp.draws - last_draws) / (f - last_frames) } else { 0 },
-                cp.packets,
+                cp.records,
                 cp.resolves,
                 VBLANKS.load(Ordering::Relaxed),
                 INTERRUPTS.load(Ordering::Relaxed)
@@ -364,17 +310,10 @@ fn start_once() {
     thread::spawn_host_guest("gpu-vblank", vblank);
 }
 
-pub fn initialize_ring(physical: u32, size_log2: u32) {
-    let dwords = (1u32 << (size_log2 + 3)) / 4;
-    RING.store(memory::physical(physical), Ordering::Release);
-    RING_DWORDS.store(dwords, Ordering::Release);
-    tracing::info!("[gpu] ring buffer at {physical:08X}, {} bytes", dwords * 4);
+/// D3D set up its ring buffer: its device is ready. The ring itself is
+/// never read (`d3d::submit`).
+pub fn initialize() {
     start_once();
-}
-
-pub fn enable_rptr_writeback(physical: u32, block_log2: u32) {
-    RPTR_WRITEBACK.store(memory::physical(physical), Ordering::Release);
-    tracing::info!("[gpu] read pointer write-back at {physical:08X} (block 2^{block_log2})");
 }
 
 pub fn set_interrupt_callback(callback: u32, data: u32) {
@@ -385,10 +324,10 @@ pub fn set_interrupt_callback(callback: u32, data: u32) {
 
 pub fn log_totals() {
     tracing::info!(
-        "[gpu] totals: {} frames, {} draws skipped, {} packets, {} vblanks, {} interrupts",
+        "[gpu] totals: {} frames, {} draws, {} records, {} vblanks, {} interrupts",
         frames(),
         DRAWS.load(Ordering::Relaxed),
-        PACKETS.load(Ordering::Relaxed),
+        RECORDS.load(Ordering::Relaxed),
         VBLANKS.load(Ordering::Relaxed),
         INTERRUPTS.load(Ordering::Relaxed)
     );
@@ -399,8 +338,7 @@ pub fn log_totals() {
 }
 
 /// Colour bars over a grid, drawn into a tiled k_8_8_8_8 surface and shown
-/// through the same path as the game's frames: a VdSwap packet run by a
-/// command processor (a fake XE_SWAP).
+/// through the same path as the game's frames: a swap record.
 pub fn test_pattern() -> Frame {
     struct Collect(Option<Frame>);
     impl Host for Collect {
@@ -427,14 +365,11 @@ pub fn test_pattern() -> Frame {
         }
     }
     let fetch = [1 << 31 | (pitch / 32) << 22, surface | 2 << 6 | 6, (h - 1) << 13 | (w - 1), 0, 0, 0];
-    let packet = crate::heap::physical().alloc(64 * 4, 32);
-    vd::write_swap_packet(packet, fetch, w, h);
     let mut cp = Cp::new();
     let mut host = Collect(None);
-    cp.execute_indirect(&mut host, memory::physical(packet), 64);
-    crate::heap::physical().free(packet);
+    cp.execute(&mut host, &direct::swap_record(fetch, w, h));
     crate::heap::physical().free(surface);
-    host.0.expect("the fake XE_SWAP presented nothing")
+    host.0.expect("the swap presented nothing")
 }
 
 #[cfg(test)]
@@ -505,16 +440,14 @@ pub mod fx {
 
 #[cfg(test)]
 mod wait_tests {
-    use super::consumed_at;
+    use super::is_behind;
 
     #[test]
-    fn consumed_target_is_at_or_past_the_write_pointer() {
-        // Nothing pending.
-        assert_eq!(consumed_at(0x13de1, 0x3de1, 0x4000), 0x13de1);
-        // Pending commands, without and with a wrap.
-        assert_eq!(consumed_at(0x13000, 0x3de1, 0x4000), 0x13de1);
-        assert_eq!(consumed_at(0x13f00, 0x0100, 0x4000), 0x14100);
-        // The CP read on into another thread's commands: past the target is done.
-        assert!(0x13e4c >= consumed_at(0x13000, 0x3de1, 0x4000));
+    fn positions_compare_across_their_wrap() {
+        assert!(!is_behind(7, 7));
+        assert!(is_behind(7, 8));
+        assert!(!is_behind(8, 7), "past the target is done");
+        assert!(is_behind(u32::MAX - 3, 5));
+        assert!(!is_behind(5, u32::MAX - 3));
     }
 }

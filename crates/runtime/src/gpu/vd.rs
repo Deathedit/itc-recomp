@@ -1,8 +1,7 @@
-//! Vd*: the video driver D3D calls into. A 1280x720 60 Hz display with a
-//! real ring (VdIsHSIOTrainingSucceeded = 1). This game's XDK (2.0.3215)
+//! Vd*: the video driver D3D calls into. A 1280x720 60 Hz display; D3D's ring
+//! buffer is never read (`d3d::submit`). This game's XDK (2.0.3215)
 //! is early, so each import logs its arguments the first time.
 
-use super::cp::{self, op};
 use crate::imports::ImportList;
 use crate::memory::{self, ld32, st16, st32};
 use abi::{PpcContext, guest_import};
@@ -87,15 +86,14 @@ guest_import! {
 guest_import! {
     pub fn VdInitializeRingBuffer(ctx; physical: u32, size_log2: u32) {
         log_once("VdInitializeRingBuffer", ctx);
-        super::initialize_ring(physical, size_log2);
+        tracing::debug!("[vd] ring buffer at {physical:08X}, 2^{} bytes, unused", size_log2 + 3);
+        super::initialize();
     }
 }
 
 guest_import! {
-    pub fn VdEnableRingBufferRPtrWriteBack(ctx; physical: u32, block_log2: u32) {
-        log_once("VdEnableRingBufferRPtrWriteBack", ctx);
-        super::enable_rptr_writeback(physical, block_log2);
-    }
+    /// The ring's read pointer in memory: D3D waits on its fences, not on this.
+    pub fn VdEnableRingBufferRPtrWriteBack(ctx; physical: u32, block_log2: u32) { log_once("VdEnableRingBufferRPtrWriteBack", ctx); }
 }
 
 guest_import! {
@@ -112,18 +110,11 @@ guest_import! {
 }
 
 guest_import! {
-    /// The scaler's commands: filler packets (the scaler isn't emulated).
+    /// The scaler's commands: none (D3D skips the dwords, nothing reads them).
     pub fn VdInitializeScalerCommandBuffer(ctx; a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32, i: u32, j: u32, dest: u32, count: u32) -> u32 {
         log_once("VdInitializeScalerCommandBuffer", ctx);
         tracing::debug!("[vd] VdInitializeScalerCommandBuffer stack args: {i:08X} {j:08X} dest {dest:08X} count {count:#x}");
-        if dest >= 0x10000 && count < 0x1000 {
-            for k in 0..count {
-                unsafe { st32(dest + k * 4, cp::TYPE2) };
-            }
-            count
-        } else {
-            0
-        }
+        if dest >= 0x10000 && count < 0x1000 { count } else { 0 }
     }
 }
 
@@ -149,31 +140,8 @@ fn value_or_pointer(v: u32, default: u32) -> u32 {
     }
 }
 
-/// Writes VdSwap's 64 dwords: the front buffer's texture fetch constant
-/// (type 0 at fetch constant 0), the XE_SWAP packet, filler.
-pub fn write_swap_packet(buffer: u32, fetch: [u32; 6], width: u32, height: u32) -> u32 {
-    let mut words = fetch;
-    // Dword 1's base address (bits 12-31) made physical.
-    let front = memory::physical((words[1] >> 12) << 12);
-    words[1] = (words[1] & 0xFFF) | front;
-    let mut packet = vec![cp::type0(super::cp::reg::TEXTURE_FETCH0, 6)];
-    packet.extend(words);
-    packet.extend([cp::type3(op::XE_SWAP, 4), 0x5357_4150 /* 'SWAP' */, front, width, height]);
-    packet.resize(64, cp::TYPE2);
-    if crate::d3d::submit::swap(buffer, words, front, width, height) {
-        // The record's marker is there; filler after it.
-        for o in 2..64 {
-            unsafe { st32(buffer + o * 4, cp::TYPE2) };
-        }
-        return front;
-    }
-    for (o, v) in packet.into_iter().enumerate() {
-        unsafe { st32(buffer + o as u32 * 4, v) };
-    }
-    front
-}
-
 guest_import! {
+    /// A swap to the front buffer of texture fetch constant `fetch`.
     pub fn VdSwap(ctx; buffer: u32, fetch: u32, u2: u32, u3: u32, u4: u32, front_ptr: u32, format_ptr: u32, color_space_ptr: u32, width: u32, height: u32) {
         log_once("VdSwap", ctx);
         if buffer < 0x10000 || fetch < 0x10000 {
@@ -186,7 +154,7 @@ guest_import! {
         }
         let w = value_or_pointer(width, 1280);
         let h = value_or_pointer(height, 720);
-        write_swap_packet(buffer, words, w, h);
+        crate::d3d::submit::swap(words, w, h);
     }
 }
 

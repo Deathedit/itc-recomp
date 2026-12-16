@@ -2,8 +2,8 @@
 //! file are the contract** with the runtime's renderer (`docs/plans/gpu.md`);
 //! change them only through the coordinator.
 //!
-//! Input is raw microcode as the GPU sees it (from PM4 IM_LOAD /
-//! IM_LOAD_IMMEDIATE, big-endian dwords already converted to host u32), not
+//! Input is raw microcode as the GPU sees it (big-endian
+//! dwords already converted to host u32), not
 //! a D3D shader container: everything comes from the instructions (vfetch
 //! carries format/stride/offset, tfetch carries dimension and slot) plus a
 //! few register-derived `Options`.

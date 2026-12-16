@@ -1,8 +1,9 @@
 //! Resolves (EDRAM → guest memory): the rectangle and destination from the
-//! registers and the resolve draw's vertices, and the CPU side of the copy
+//! state and the resolve draw's vertices, and the CPU side of the copy
 //! (format conversion, tiling, endian swap).
 
-use super::regs::{self, CopyControl, CopyDestInfo};
+use super::regs::{CopyControl, CopyDestInfo};
+use super::state::State;
 use super::texture::{fmt, f32_to_float24};
 use super::tiling;
 use crate::memory::{physical, physical_to_guest};
@@ -32,17 +33,13 @@ pub struct Resolve {
 /// height) instead of offsetting the destination coordinates, e.g. band 2
 /// of a 1280x720 target: screen rows 256..512, window offset (0, -256),
 /// destination base at row 256, so rows 0..256 relative to it.
-pub fn decode(regs: &[u32]) -> Option<Resolve> {
-    let control = CopyControl::decode(regs[regs::RB_COPY_CONTROL as usize]);
-    let dest = CopyDestInfo::decode(regs[regs::RB_COPY_DEST_INFO as usize]);
-    let pitch_reg = regs[regs::RB_COPY_DEST_PITCH as usize];
-    let (dest_pitch, dest_height) = (pitch_reg & 0x3FFF, (pitch_reg >> 16) & 0x3FFF);
-    let (addr, endian, size) = regs::vertex_fetch(regs, 0);
+pub fn decode(st: &State) -> Option<Resolve> {
+    let (addr, endian, size) = st.constants.vertex(0);
     if size < 24 {
         return None;
     }
     let g = physical_to_guest(physical(addr));
-    let half = if regs[regs::PA_SU_VTX_CNTL as usize] & 1 == 0 { 0.5 } else { 0.0 };
+    let half = st.half_pixel;
     let v: Vec<f32> = (0..6).map(|i| f32::from_bits(tiling::gpu_load(g + i * 4, endian)) + half).collect();
     let xs = [v[0], v[2], v[4]];
     let ys = [v[1], v[3], v[5]];
@@ -51,18 +48,15 @@ pub fn decode(regs: &[u32]) -> Option<Resolve> {
     let y0 = px(ys.iter().cloned().fold(f32::MAX, f32::min));
     let x1 = px(xs.iter().cloned().fold(f32::MIN, f32::max));
     let y1 = px(ys.iter().cloned().fold(f32::MIN, f32::max));
-    let mut window_offset = (0, 0);
-    if regs::ScModeCntl::decode(regs[regs::PA_SU_SC_MODE_CNTL as usize]).window_offset_enable {
-        window_offset = regs::window_offset(regs[regs::PA_SC_WINDOW_OFFSET as usize]);
-    }
+    let window_offset = if st.raster.window_offset_enable { st.window_offset } else { (0, 0) };
     let (ox, oy) = window_offset;
     // Pixels moved above or left of the target's origin don't exist.
     Some(Resolve {
-        control,
-        dest,
-        dest_base: regs[regs::RB_COPY_DEST_BASE as usize],
-        dest_pitch,
-        dest_height,
+        control: st.copy.control,
+        dest: st.copy.dest,
+        dest_base: st.copy.base,
+        dest_pitch: st.copy.pitch,
+        dest_height: st.copy.height,
         rect: ((x0 + ox).max(0), (y0 + oy).max(0), (x1 + ox).max(0), (y1 + oy).max(0)),
         window_offset,
     })
@@ -316,6 +310,7 @@ mod tests {
         assert_eq!(keep, vec![(0, 10 * 400), (20 * 400, 40 * 400)]);
     }
 
+    use super::super::regs;
     use super::*;
 
     #[test]
@@ -347,21 +342,21 @@ mod tests {
     #[test]
     fn rect_from_vertices_and_tiled_write() {
         crate::memory::init().unwrap();
-        let mut regs = vec![0u32; 0x5003];
+        let mut st = State::new();
         let verts = crate::heap::physical().alloc(64, 64);
         // The game's resolve: (-0.5,-0.5) (63.5,-0.5) (63.5,31.5), 8-in-32.
         for (i, v) in [-0.5f32, -0.5, 63.5, -0.5, 63.5, 31.5].iter().enumerate() {
             tiling::gpu_store(verts + i as u32 * 4, 2, v.to_bits());
         }
         let dest = crate::heap::physical().alloc(64 * 32 * 4, 0x1000);
-        regs[regs::SHADER_CONSTANT_FETCH_00_0 as usize] = physical(verts) | 3;
-        regs[regs::SHADER_CONSTANT_FETCH_00_0 as usize + 1] = 6 << 2 | 2;
-        regs[regs::PA_SU_VTX_CNTL as usize] = 4;
-        regs[regs::RB_COPY_CONTROL as usize] = 0x0010_0000;
-        regs[regs::RB_COPY_DEST_BASE as usize] = physical(dest);
-        regs[regs::RB_COPY_DEST_PITCH as usize] = 32 << 16 | 64;
-        regs[regs::RB_COPY_DEST_INFO as usize] = 0x0100_0302; // k_8_8_8_8, swap, 8-in-32
-        let r = decode(&regs).unwrap();
+        st.set(regs::SHADER_CONSTANT_FETCH_00_0, &[physical(verts) | 3]);
+        st.set(regs::SHADER_CONSTANT_FETCH_00_0 + 1, &[6 << 2 | 2]);
+        st.set(regs::PA_SU_VTX_CNTL, &[4]);
+        st.set(regs::RB_COPY_CONTROL, &[0x0010_0000]);
+        st.set(regs::RB_COPY_DEST_BASE, &[physical(dest)]);
+        st.set(regs::RB_COPY_DEST_PITCH, &[32 << 16 | 64]);
+        st.set(regs::RB_COPY_DEST_INFO, &[0x0100_0302]); // k_8_8_8_8, swap, 8-in-32
+        let r = decode(&st).unwrap();
         assert_eq!(r.rect, (0, 0, 64, 32));
         assert_eq!((r.dest.format, r.dest.swap, r.dest.endian), (6, true, 2));
         let n = write_rect(&r, |x, y| [x as f32 / 255.0, y as f32 / 255.0, 1.0, 1.0]);
@@ -383,26 +378,26 @@ mod tests {
     #[test]
     fn window_offset_moves_the_destination_too() {
         crate::memory::init().unwrap();
-        let mut regs = vec![0u32; 0x5003];
+        let mut st = State::new();
         let verts = crate::heap::physical().alloc(64, 64);
         let (pitch, rows) = (1280u32, 720u32);
         let dest = crate::heap::physical().alloc(pitch * rows * 4, 0x1000);
         crate::memory::zero(dest, (pitch * rows * 4) as usize);
-        regs[regs::SHADER_CONSTANT_FETCH_00_0 as usize] = physical(verts) | 3;
-        regs[regs::SHADER_CONSTANT_FETCH_00_0 as usize + 1] = 6 << 2 | 2;
-        regs[regs::PA_SU_VTX_CNTL as usize] = 4;
-        regs[regs::PA_SU_SC_MODE_CNTL as usize] = 1 << 16;
-        regs[regs::RB_COPY_CONTROL as usize] = 0x0010_0000;
-        regs[regs::RB_COPY_DEST_INFO as usize] = 0x0100_0302; // k_8_8_8_8, swap, 8-in-32
+        st.set(regs::SHADER_CONSTANT_FETCH_00_0, &[physical(verts) | 3]);
+        st.set(regs::SHADER_CONSTANT_FETCH_00_0 + 1, &[6 << 2 | 2]);
+        st.set(regs::PA_SU_VTX_CNTL, &[4]);
+        st.set(regs::PA_SU_SC_MODE_CNTL, &[1 << 16]);
+        st.set(regs::RB_COPY_CONTROL, &[0x0010_0000]);
+        st.set(regs::RB_COPY_DEST_INFO, &[0x0100_0302]); // k_8_8_8_8, swap, 8-in-32
         for (band, (top, bottom)) in [(0u32, 256u32), (256, 512), (512, 720)].into_iter().enumerate() {
             let corners = [-0.5f32, top as f32 - 0.5, 1279.5, top as f32 - 0.5, 1279.5, bottom as f32 - 0.5];
             for (i, v) in corners.iter().enumerate() {
                 tiling::gpu_store(verts + i as u32 * 4, 2, v.to_bits());
             }
-            regs[regs::PA_SC_WINDOW_OFFSET as usize] = (top.wrapping_neg() & 0x7FFF) << 16;
-            regs[regs::RB_COPY_DEST_BASE as usize] = physical(dest) + top * pitch * 4;
-            regs[regs::RB_COPY_DEST_PITCH as usize] = (rows - top) << 16 | pitch;
-            let r = decode(&regs).unwrap();
+            st.set(regs::PA_SC_WINDOW_OFFSET, &[(top.wrapping_neg() & 0x7FFF) << 16]);
+            st.set(regs::RB_COPY_DEST_BASE, &[physical(dest) + top * pitch * 4]);
+            st.set(regs::RB_COPY_DEST_PITCH, &[(rows - top) << 16 | pitch]);
+            let r = decode(&st).unwrap();
             assert_eq!(r.window_offset, (0, -(top as i32)));
             assert_eq!(r.rect, (0, 0, 1280, (bottom - top) as i32));
             // Source pixel (x, y) of the band's EDRAM rows; tag the band in blue.

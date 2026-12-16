@@ -1,68 +1,35 @@
-//! D3D's draws straight to the renderer, without PM4 (docs/plans/
-//! d3d-mirror.md "Draws without PM4"; off by default while it's built).
+//! D3D's commands straight to the renderer (docs/plans/d3d-mirror.md "Draws
+//! without PM4").
 //!
 //! The hooks on the four draw calls do D3D's flush themselves: the changed
 //! registers of the device's shadow, the shaders to load and the draw go into
 //! a record in host memory (`RECORDS`). Clears and resolves (`clear`), fences,
 //! callbacks, waits and swaps (`submit`) are records too. A kick-off hands
-//! the records so far to the command processor, which applies them and calls
-//! the renderer (`Cp::execute_records`); nothing reads D3D's own ring.
+//! the records so far to the command processor, which runs them
+//! (`Cp::execute_records`).
 //!
-//! Each record also leaves a two-dword marker in D3D's ring: it keeps D3D's
-//! pointer moving, and in check mode the record's place among D3D's commands.
+//! D3D still keeps its ring: it hands out vertex memory there, and kicks off
+//! and waits by how full it is. Nothing reads the commands in it. Each record
+//! moves D3D's pointer on a little (`advance`), so that a kick-off always has
+//! something to hand over.
 //!
 //! Not covered, so not drawn (`lost`): draws while D3D records a command
-//! buffer and in passes of more than one tile (`Skip`; `tiling` makes them one).
-//!
-//! `ITC_D3D_NATIVE_DRAW`: `1` on; `check` draws through PM4 as usual and
-//! compares, at each such draw, the registers, shaders and draws with what
-//! the record gives, and D3D's device with what our flush left;
-//! `count` only counts the draws (logged every 1024 frames).
+//! buffer and in passes of more than one tile (`tiling` makes them one).
 
-use super::state::{Orig, runs};
 use crate::memory::{host, ld8, ld32, ld64, st8, st32, st64};
 use abi::PpcContext;
 use std::cell::UnsafeCell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Mode {
-    Off,
-    On,
-    Check,
-    Count,
-}
-
-pub fn mode() -> Mode {
-    static M: OnceLock<Mode> = OnceLock::new();
-    *M.get_or_init(|| {
-        let m = match std::env::var("ITC_D3D_NATIVE_DRAW").as_deref() {
-            Ok("1") => Mode::On,
-            Ok("check") => Mode::Check,
-            Ok("count") => Mode::Count,
-            _ => Mode::Off,
-        };
-        if m != Mode::Off {
-            tracing::info!("[d3d] draws without PM4: {m:?}");
-        }
-        m
-    })
-}
-
-/// The marker: a type-3 packet with an opcode the Xenos doesn't have, and
-/// the record's position. Never predicated (the state must be applied).
-pub const OPCODE: u32 = 0x7E;
-/// Check mode: D3D's own flush and draw follow, up to the marker.
-pub const OPCODE_BEGIN: u32 = 0x7F;
-const TYPE3: u32 = 3 << 30;
+/// The guest's own function behind a hook.
+pub type Orig = unsafe extern "C-unwind" fn(&mut PpcContext);
 
 /// Records, one after another, positions counting up and wrapping, in host
-/// order: `[length, vertices, 0, 0]` (`vertices`: dwords of our own at fetch
-/// constant 0, for check mode), then the parts in order: `[count << 16 |
-/// register, values...]`, with "registers" for shaders and draws.
+/// order: the length, then the parts in order: `[count << 16 | register,
+/// values...]`, with "registers" for shaders, draws and the rest.
 const WORDS: usize = 1 << 20;
-pub const HEADER: usize = 4;
+pub const HEADER: usize = 1;
 pub const DRAW: usize = 4;
 /// A shader in guest memory: `[type, physical address, dwords]`.
 pub const LOAD: u32 = 0xFFF0;
@@ -137,18 +104,15 @@ impl Drop for Producer {
 /// A record is being written: another can't start (its space isn't known).
 static WRITING: AtomicBool = AtomicBool::new(false);
 
-/// A record apart from the draws, a few dwords: its position. None: one is
-/// being written.
-pub(super) fn small_record(f: impl FnOnce(&mut Writer)) -> Option<u32> {
+/// A record apart from the draws, a few dwords. Never while another is being
+/// written: what can kick off comes before a record is started.
+pub(super) fn small_record(f: impl FnOnce(&mut Writer)) {
     let _one = Producer::lock();
-    if WRITING.load(Relaxed) {
-        return None;
-    }
+    assert!(!WRITING.load(Relaxed), "a record inside another");
     let pos = fit(records().write.load(Relaxed));
     let mut w = Writer::new(pos);
     f(&mut w);
     w.publish(pos);
-    Some(pos)
 }
 
 /// Where a record of up to `MAX_RECORD` at `pos` starts: records don't wrap.
@@ -162,12 +126,21 @@ fn full(write: u32, read: u32) -> bool {
     write.wrapping_sub(read) as usize + 2 * MAX_RECORD > WORDS
 }
 
+/// A swap to the front buffer of a texture fetch constant.
+pub fn swap_record(mut fetch: [u32; 6], width: u32, height: u32) -> Vec<u32> {
+    // Dword 1's base address (bits 12-31) made physical.
+    let front = crate::memory::physical(fetch[1] & 0xFFFF_F000);
+    fetch[1] = fetch[1] & 0xFFF | front;
+    let mut r = vec![0, 6 << 16 | 0x4800];
+    r.extend(fetch);
+    r.extend([3 << 16 | SWAP_PART, front, width, height]);
+    r[0] = r.len() as u32;
+    r
+}
+
 /// The record at `pos`; `done` gives its space back.
-pub fn record(pos: u32) -> &'static [u32] {
+fn record(pos: u32) -> &'static [u32] {
     let r = records();
-    // Pairs with the producer's release: the marker was read from the ring,
-    // this makes the words visible.
-    r.write.load(Acquire);
     let p = r.words[pos as usize % WORDS].get();
     unsafe { std::slice::from_raw_parts(p, *p as usize) }
 }
@@ -217,64 +190,38 @@ pub enum Call {
     BeginIndexed,
 }
 
-/// Why a draw goes through PM4.
-#[derive(Clone, Copy)]
-pub(super) enum Skip {
-    /// The device is recording a command buffer.
-    Recording,
-    /// A pass of several tiles: registers per tile, and the screen extent query.
-    Tiled,
-}
-
 static DIRECT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-static SKIPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Draws, clears, resolves and clips not covered.
+static LOST: AtomicU64 = AtomicU64::new(0);
 static STATE_WORDS: AtomicU64 = AtomicU64::new(0);
 static LOADS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static KICKS: AtomicU64 = AtomicU64::new(0);
 static WRAPS: AtomicU64 = AtomicU64::new(0);
-static CHECKED: AtomicU64 = AtomicU64::new(0);
-static MISMATCHED: AtomicU64 = AtomicU64::new(0);
-/// Checks where D3D patched a shader in place and we, a moment before, a copy.
-static LATER: AtomicU64 = AtomicU64::new(0);
-
-/// Clears, resolves and clips: direct, and through PM4.
-pub(super) static RECTANGLES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-
-/// D3D's own function runs inside a check: what it calls isn't ours.
-static CHECKING: AtomicBool = AtomicBool::new(false);
-pub(super) fn checking() -> bool {
-    CHECKING.load(Relaxed)
-}
+/// Clears, resolves and clips.
+pub(super) static RECTANGLES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Every swap.
 pub fn end_frame(frame: u64) {
-    if mode() == Mode::Off || frame % 1024 != 0 {
+    if frame % 1024 != 0 {
         return;
     }
     let per = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / 1024.0;
-    tracing::info!(
-        "[d3d] per frame to {frame}, direct draws: DrawVertices {:.1}, DrawIndexedVertices {:.1}, BeginVertices {:.1}, BeginIndexedVertices {:.1} ({:.0} dwords, shaders {:.0} loaded {:.0} inline, {:.1} kicks, ring started over early {:.2}); through PM4: recording {:.1}, tiled state {:.1}; clears {:.1} (PM4 {:.1}), resolves {:.1} (PM4 {:.1}), clips {:.1} (PM4 {:.1})",
+    tracing::debug!(
+        "[d3d] per frame to {frame}: DrawVertices {:.1}, DrawIndexedVertices {:.1}, BeginVertices {:.1}, BeginIndexedVertices {:.1}, clears {:.1}, resolves {:.1}, clips {:.1}; {:.0} dwords, shaders {:.0} loaded {:.0} inline, {:.1} kicks, ring started over early {:.2}, lost {:.1}",
         per(&DIRECT[0]),
         per(&DIRECT[1]),
         per(&DIRECT[2]),
         per(&DIRECT[3]),
+        per(&RECTANGLES[0]),
+        per(&RECTANGLES[1]),
+        per(&RECTANGLES[2]),
         per(&STATE_WORDS),
         per(&LOADS[0]),
         per(&LOADS[1]),
         per(&KICKS),
         per(&WRAPS),
-        per(&SKIPPED[0]),
-        per(&SKIPPED[1]),
-        per(&RECTANGLES[0]),
-        per(&RECTANGLES[1]),
-        per(&RECTANGLES[2]),
-        per(&RECTANGLES[3]),
-        per(&RECTANGLES[4]),
-        per(&RECTANGLES[5]),
+        per(&LOST),
     );
-    if mode() == Mode::Check {
-        tracing::info!("[d3d] flushes checked: {}, device differs after {}; a shader patched in place only by D3D's later flush {}", CHECKED.load(Relaxed), MISMATCHED.load(Relaxed), LATER.load(Relaxed));
-    }
 }
 
 /// Device fields (from 825BE708, 825BD8F0, 822AED18).
@@ -359,13 +306,30 @@ const SPLITS: u32 = 0x8200_0950;
 
 /// Bits of the third dirty mask that the shader flush handles.
 const SHADER_BITS: u64 = 0xF << 49;
-/// Dwords recorded since a kick after which the GPU gets the work: markers
-/// fill D3D's ring far slower than its own packets, and it kicks by that.
+/// Dwords recorded since a kick after which the GPU gets the work: records
+/// fill D3D's ring far slower than its own packets did, and it kicks by that.
 const KICK_DWORDS: u32 = 2048;
-/// Bytes allocated past the ring's end after which the commands follow. With
-/// markers they get there so slowly that allocations could catch up with
+/// Bytes allocated past the ring's end after which the commands follow. They
+/// get there so slowly now that allocations could catch up with
 /// the last position the GPU reported, and D3D would wait for it forever.
 const WRAPPED: u32 = 0x2_0000;
+
+/// Runs of set bits, MSB first: (first bit, length).
+pub fn runs(mut mask: u64) -> impl Iterator<Item = (u32, u32)> {
+    let mut pos = 0;
+    std::iter::from_fn(move || {
+        if mask == 0 {
+            return None;
+        }
+        let lead = mask.leading_zeros();
+        mask <<= lead;
+        let n = (!mask).leading_zeros();
+        let first = pos + lead;
+        mask = mask.checked_shl(n).unwrap_or(0);
+        pos = first + n;
+        Some((first, n))
+    })
+}
 
 /// The top `n` bits of `m << shift`.
 fn top(m: u64, shift: u32, n: u32) -> u64 {
@@ -396,8 +360,6 @@ fn pieces(mut start: u32, mut count: u32, (multiple, shared): (u32, u32)) -> Vec
 pub(super) struct Writer {
     p: *mut u32,
     n: usize,
-    /// Dwords of vertices at fetch constant 0 (the header's `vertices`).
-    pub vertices: u32,
 }
 impl Drop for Writer {
     fn drop(&mut self) {
@@ -407,12 +369,18 @@ impl Drop for Writer {
 impl Writer {
     fn new(pos: u32) -> Writer {
         WRITING.store(true, Relaxed);
-        Writer { p: records().words[pos as usize % WORDS].get(), n: HEADER, vertices: 0 }
+        Writer { p: records().words[pos as usize % WORDS].get(), n: HEADER }
     }
     /// Registers from `reg`.
     pub fn reg(&mut self, reg: u32, values: &[u32]) {
         self.push((values.len() as u32) << 16 | reg);
         for &v in values {
+            self.push(v);
+        }
+    }
+    /// Parts as they are.
+    pub fn parts(&mut self, words: &[u32]) {
+        for &v in words {
             self.push(v);
         }
     }
@@ -425,12 +393,9 @@ impl Writer {
         self.reg(DRAW_PART, &d);
     }
     /// The header; then the record is the CP's.
-    fn publish(mut self, pos: u32) {
+    fn publish(self, pos: u32) {
         let len = self.n;
-        self.n = 0;
-        for v in [len as u32, self.vertices, 0, 0] {
-            self.push(v);
-        }
+        unsafe { *self.p = len as u32 };
         STATE_WORDS.fetch_add(len as u64, Relaxed);
         records().write.store(pos.wrapping_add(len as u32), Release);
     }
@@ -628,7 +593,9 @@ unsafe fn flush(ctx: &mut PpcContext, d: u32, w: &mut Writer) {
         }
         if m[2] != 0 {
             w.runs(top(m[2], 52, 12), 0x2200, d + dev::REGS_2200, 1);
-            w.runs(top(m[2], 20, 32), 0x4800, d + dev::FETCH, 6);
+            let fetch = top(m[2], 20, 32);
+            super::trace::fetch(ctx, d, fetch);
+            w.runs(fetch, 0x4800, d + dev::FETCH, 6);
             w.runs(top(m[2], 15, 5), 0x2180, d + dev::REGS_2180, 1);
         }
         if m[3] != 0 {
@@ -659,23 +626,21 @@ unsafe fn flush(ctx: &mut PpcContext, d: u32, w: &mut Writer) {
     }
 }
 
-pub(super) unsafe fn covered(d: u32) -> Result<(), Skip> {
-    unsafe {
+/// Whether a draw, clear, resolve or clip can be a record now: D3D isn't
+/// recording a command buffer, nor in a pass of several tiles (registers per
+/// tile). Logs the first that can't.
+pub(super) unsafe fn covered(d: u32, what: &str) -> bool {
+    let yes = unsafe {
         let flags = ld8(d + dev::FLAGS);
-        if ld32(d + dev::FENCE) == 0 || flags & 0x80 != 0 {
-            return Err(Skip::Recording);
-        }
         let tiled = flags & 2 != 0 || ld8(d + dev::FLAGS_3) & 0x40 != 0;
-        if flags & 0x40 != 0 || (tiled && ld32(d + dev::TILES) != 1) {
-            return Err(Skip::Tiled);
-        }
-        // The GPU gets nothing before the pass ends (check mode; `tiling`).
-        let r = records();
-        if ld32(d + dev::QUEUE) != 0 && r.write.load(Relaxed).wrapping_sub(r.read.load(Relaxed)) as usize > WORDS / 2 {
-            return Err(Skip::Recording);
-        }
+        ld32(d + dev::FENCE) != 0 && flags & 0xC0 == 0 && (!tiled || ld32(d + dev::TILES) == 1)
+    };
+    if !yes {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        LOST.fetch_add(1, Relaxed);
+        ONCE.call_once(|| tracing::error!("[d3d] {what} while recording, or in a pass of several tiles, isn't drawn"));
     }
-    Ok(())
+    yes
 }
 
 /// The call's arguments.
@@ -781,12 +746,9 @@ unsafe fn publish(args: &Args, pos: u32, mut w: Writer, memory: [u32; 2], draws:
     w.publish(pos);
 }
 
-/// `OPCODE` and one dword after ring position `p`; returns the new position.
-pub(super) unsafe fn marker(p: u32, opcode: u32, v: u32) -> u32 {
-    unsafe {
-        st32(p + 4, TYPE3 | opcode << 8);
-        st32(p + 8, v);
-    }
+/// Where D3D's ring pointer goes for a record: an empty segment isn't handed
+/// over.
+pub(super) fn advance(p: u32) -> u32 {
     p + 8
 }
 
@@ -835,32 +797,15 @@ unsafe fn kick(ctx: &mut PpcContext, d: u32) {
     }
 }
 
-/// Nothing reads D3D's own commands when `On`: what isn't covered is lost.
-pub(super) fn lost(what: &str) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    if mode() == Mode::On {
-        ONCE.call_once(|| tracing::error!("[d3d] {what} while recording, or in a pass of several tiles, isn't drawn (ITC_D3D_NATIVE_DRAW=1)"));
-    }
-}
-
 /// One of the four draw calls.
 pub unsafe fn draw(ctx: &mut PpcContext, which: Call, orig: Orig) {
-    let mode = mode();
-    if mode == Mode::Off {
-        return unsafe { orig(ctx) };
-    }
     let args = unsafe { Args::read(ctx, which) };
-    if let Err(s) = unsafe { covered(args.d) } {
-        SKIPPED[s as usize].fetch_add(1, Relaxed);
-        lost("a draw");
+    if unsafe { !covered(args.d, "a draw") } {
+        // For the memory it hands out, and its own state.
         return unsafe { orig(ctx) };
     }
     DIRECT[which as usize].fetch_add(1, Relaxed);
-    match mode {
-        Mode::On => unsafe { direct(ctx, &args) },
-        Mode::Check => unsafe { check(ctx, &args, orig) },
-        _ => unsafe { orig(ctx) },
-    }
+    unsafe { direct(ctx, &args) };
 }
 
 unsafe fn direct(ctx: &mut PpcContext, args: &Args) {
@@ -889,7 +834,7 @@ unsafe fn direct(ctx: &mut PpcContext, args: &Args) {
         let pos = fit(records().write.load(Relaxed));
         let w = state(ctx, args, pos);
         publish(args, pos, w, memory, &draws);
-        let end = marker(ld32(d + dev::RING_PTR), OPCODE, pos);
+        let end = advance(ld32(d + dev::RING_PTR));
         if memory[0] == 0 {
             st32(d + dev::RING_PTR, end);
             return;
@@ -910,141 +855,23 @@ unsafe fn direct(ctx: &mut PpcContext, args: &Args) {
     }
 }
 
-/// Device fields of D3D's ring, segments and fences: the flush doesn't write
-/// them, kick-offs and other threads do.
-fn segments(o: usize) -> bool {
-    matches!(o, 0x28..0x34 | 0x2A10..0x2A24 | 0x2A3C..0x2D20 | 0x3098..0x30A8 | 0x32A0..0x3400)
-}
-
-/// Takes back what ours changed. Only those bytes: D3D's interrupt callback
-/// and worker thread change the segment fields of the device (`parts[0]`)
-/// meanwhile.
-unsafe fn restore(parts: &[(u32, usize)], before: &[Vec<u8>], ours: &[Vec<u8>]) {
-    for (i, &(a, n)) in parts.iter().enumerate() {
-        for o in (0..n).filter(|&o| before[i][o] != ours[i][o] && !(i == 0 && segments(o))) {
-            unsafe { st8(a + o as u32, before[i][o]) };
-        }
-    }
-}
-
-/// A clear or a resolve (`clear`): `record` writes it and D3D's state, or
-/// finds there is nothing to do. `texture`: the resolve's, or 0.
-pub(super) unsafe fn rectangle(ctx: &mut PpcContext, d: u32, texture: u32, orig: Orig, record: impl FnOnce(&mut PpcContext, &mut Writer) -> bool) {
+/// A clear, a resolve or a clip (`clear`): `record` gets `dwords` of memory
+/// for vertices, and writes the record and D3D's state, or finds there is
+/// nothing to do.
+pub(super) unsafe fn rectangle(ctx: &mut PpcContext, d: u32, dwords: u32, record: impl FnOnce(&mut PpcContext, &mut Writer, u32) -> bool) {
     let _one = Producer::lock();
     unsafe {
-        if mode() == Mode::On {
-            kick(ctx, d);
-            let pos = fit(records().write.load(Relaxed));
-            let mut w = Writer::new(pos);
-            if record(ctx, &mut w) {
-                w.publish(pos);
-                st32(d + dev::RING_PTR, marker(ld32(d + dev::RING_PTR), OPCODE, pos));
-            }
+        kick(ctx, d);
+        // Before the record is started: this may kick off, which records a fence.
+        let memory = if dwords != 0 { call(ctx, RING_ALLOC, &[d, dwords, 4]) } else { 0 };
+        if dwords != 0 && memory == 0 {
             return;
         }
-        let (regs, lr, f1) = (ctx.r, ctx.lr, ctx.f[1]);
-        kick(ctx, d);
-        let mut parts = vec![(d, 0x3400)];
-        if texture != 0 {
-            parts.push((texture, 0x34));
-        }
-        let read = || -> Vec<Vec<u8>> { parts.iter().map(|&(a, n)| crate::memory::slice(a, n).to_vec()).collect() };
-        let before = read();
         let pos = fit(records().write.load(Relaxed));
         let mut w = Writer::new(pos);
-        let some = record(ctx, &mut w);
-        let ours = read();
-        restore(&parts, &before, &ours);
-        if some {
-            st32(d + dev::RING_PTR, marker(ld32(d + dev::RING_PTR), OPCODE_BEGIN, 1));
-        }
-        (ctx.r, ctx.lr, ctx.f[1]) = (regs, lr, f1);
-        CHECKING.store(true, Relaxed);
-        orig(ctx);
-        CHECKING.store(false, Relaxed);
-        if some {
+        if record(ctx, &mut w, memory) {
             w.publish(pos);
-            st32(d + dev::RING_PTR, marker(ld32(d + dev::RING_PTR), OPCODE, pos));
-        }
-        let theirs = read();
-        CHECKED.fetch_add(1, Relaxed);
-        let mut diff = Vec::new();
-        for (i, (a, b)) in ours.iter().zip(&theirs).enumerate() {
-            for o in (0..a.len() & !3).step_by(4) {
-                let moves = if i == 0 { segments(o) || matches!(o, 0x2D28..0x2D30) } else { matches!(o, 8 | 0xC) };
-                if a[o..o + 4] != b[o..o + 4] && !moves {
-                    diff.push(format!("{}+{o:X}: {:02X?} vs {:02X?}", ["device", "texture"][i], &a[o..o + 4], &b[o..o + 4]));
-                }
-            }
-        }
-        if !diff.is_empty() && MISMATCHED.fetch_add(1, Relaxed) < 20 {
-            diff.truncate(8);
-            let what = if texture != 0 { "a resolve" } else { "a clear" };
-            tracing::warn!("[d3d] {what}: ours leaves another state (before mask {:02X?}): {}", &before[0][..0x28], diff.join(", "));
-        }
-    }
-}
-
-/// Our flush on a copy of D3D's state, D3D's flush and draw between two
-/// markers, and the state after both compared.
-unsafe fn check(ctx: &mut PpcContext, args: &Args, orig: Orig) {
-    let _one = Producer::lock();
-    let d = args.d;
-    unsafe {
-        let regs = ctx.r;
-        let lr = ctx.lr;
-        kick(ctx, d);
-        let (vs, ps, decl) = (ld32(d + dev::VERTEX_SHADER), ld32(d + dev::PIXEL_SHADER), ld32(d + dev::DECLARATION));
-        // The objects the flush writes: (address, bytes).
-        let mut parts = vec![(d, 0x3400), (vs, 0x40), (DECLARATION_ID, 4)];
-        if ps != 0 {
-            parts.push((ps, 0x10));
-        }
-        if decl != 0 {
-            parts.push((decl, 0x34));
-        }
-        let read = |parts: &[(u32, usize)]| -> Vec<Vec<u8>> { parts.iter().map(|&(a, n)| crate::memory::slice(a, n).to_vec()).collect() };
-        let before = read(&parts);
-        let pos = fit(records().write.load(Relaxed));
-        let w = state(ctx, args, pos);
-        let ours = read(&parts);
-        restore(&parts, &before, &ours);
-
-        st32(d + dev::RING_PTR, marker(ld32(d + dev::RING_PTR), OPCODE_BEGIN, 0));
-        ctx.r = regs;
-        ctx.lr = lr;
-        orig(ctx);
-        let begin = matches!(args.call, Call::Begin | Call::BeginIndexed);
-        let memory = if begin { [ld32(d + dev::END_VERTICES), if args.call == Call::BeginIndexed { ld32(d + dev::END_INDICES) } else { 0 }] } else { [0; 2] };
-        if begin && ctx.r[3] as u32 == if args.call == Call::Begin { 0 } else { 0x8007_000E } {
-            return;
-        }
-        publish(args, pos, w, memory, &args.draws(memory));
-        let at = d + if begin { dev::END_PTR } else { dev::RING_PTR };
-        st32(at, marker(ld32(at), OPCODE, pos));
-
-        let theirs = read(&parts);
-        // Begin* marks what it did; any thread's lock grows the range to
-        // invalidate (2D28).
-        let moves = |o: usize| segments(o) || (begin && o & !7 == 0x10) || matches!(o, 0x2D28..0x2D30);
-        // The vertex shader is patched in place once the GPU is done with it:
-        // D3D's flush, later than ours, may find that where ours made a copy.
-        let later = before[1][0x18..0x30] == ours[1][0x18..0x30] && before[1][0x18..0x30] != theirs[1][0x18..0x30];
-        if later {
-            LATER.fetch_add(1, Relaxed);
-        }
-        CHECKED.fetch_add(1, Relaxed);
-        let mut diff = Vec::new();
-        for (i, (a, b)) in ours.iter().zip(&theirs).enumerate() {
-            for o in (0..a.len() & !3).step_by(4) {
-                if a[o..o + 4] != b[o..o + 4] && !(i == 0 && moves(o)) && !((i == 1 || i == 3) && o == 8) && !(i == 1 && later && (0x18..0x30).contains(&o)) {
-                    diff.push(format!("{}+{o:X}: {:02X?} vs {:02X?}", ["device", "vs", "id", "ps/decl", "decl"][i], &a[o..o + 4], &b[o..o + 4]));
-                }
-            }
-        }
-        if !diff.is_empty() && MISMATCHED.fetch_add(1, Relaxed) < 20 {
-            diff.truncate(8);
-            tracing::warn!("[d3d] {:?}: our flush leaves another state (before mask {:02X?}): {}", args.call, &before[0][..0x28], diff.join(", "));
+            st32(d + dev::RING_PTR, advance(ld32(d + dev::RING_PTR)));
         }
     }
 }
@@ -1062,6 +889,16 @@ mod tests {
         // Across the positions' wrap.
         assert!(!full(50, 50u32.wrapping_sub(room)));
         assert!(full(51, 50u32.wrapping_sub(room)));
+    }
+
+    #[test]
+    fn runs_are_msb_first() {
+        assert_eq!(runs(0).count(), 0);
+        assert_eq!(runs(1 << 63).collect::<Vec<_>>(), [(0, 1)]);
+        assert_eq!(runs(u64::MAX).collect::<Vec<_>>(), [(0, 64)]);
+        assert_eq!(runs(1).collect::<Vec<_>>(), [(63, 1)]);
+        let m = 0b1110_0110u64 << 56 | 0b11;
+        assert_eq!(runs(m).collect::<Vec<_>>(), [(0, 3), (5, 2), (62, 2)]);
     }
 
     #[test]

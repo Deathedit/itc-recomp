@@ -26,10 +26,10 @@ itc GAME [--headless] [--seconds N] [--trace-imports] [--break-import NAME]...
 | `kernel/{sync,timer,memory,rtl,misc,file}.rs` | the xboxkrnl imports |
 | `vfs.rs` | `game:`, `d:`, `\Device\Cdrom0` → the game folder (case-insensitive index); `cache:`, `\Device\Harddisk0\Partition1` → the user folder; symbolic links; content mounts |
 | `xam.rs`, `input.rs` | XAM: one profile, content packages as folders, empty notification listeners, the pad |
-| `gpu/cp.rs` | the PM4 command processor |
+| `gpu/cp.rs` | the command processor: runs D3D's records (`d3d-mirror.md`) on its own thread |
 | `gpu/tiling.rs` | Xenos 2D tiling, GPU endian swaps, untile and fill |
-| `gpu/vd.rs` | the Vd* imports, the VdSwap packet |
-| `gpu/mod.rs` | the ring, the CP thread, the 60 Hz vblank, the frame handed to the window |
+| `gpu/vd.rs` | the Vd* imports, VdSwap |
+| `gpu/mod.rs` | the CP thread, the 60 Hz vblank, the frame handed to the window |
 | `gpu/window.rs` | SDL3 window, ash swapchain, the keyboard pad |
 | `debug.rs`, `log.rs` | symbols, back chains, unmapped calls, faults, `itc.log` / `files.log` |
 
