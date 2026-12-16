@@ -448,12 +448,29 @@ impl Cp {
     pub fn execute_ring(&mut self, host: &mut dyn Host, ring: u32, dwords: u32, read: u32, write: u32) -> u32 {
         // Reader positions must be below the size (a ring resized since `read`).
         let mut r = Reader { base: physical_to_guest(physical(ring)), size: dwords, pos: read % dwords, end: write % dwords };
+        self.batch((write + dwords - read) % dwords, |cp| cp.execute_buffer(host, &mut r));
+        write
+    }
+
+    /// Executes the records D3D handed over (`direct::hand_over`).
+    pub fn execute_records(&mut self, host: &mut dyn Host) {
+        self.batch(0, |cp| {
+            while let Some((pos, rec)) = direct::next() {
+                cp.packets += 1;
+                cp.apply(host, rec, None);
+                direct::done(pos, rec.len());
+            }
+        });
+    }
+
+    /// Times a batch of `dwords`.
+    fn batch(&mut self, dwords: u32, run: impl FnOnce(&mut Cp)) {
         let t0 = Instant::now();
         self.seg_start = Some(t0);
         let waited = self.seg_end.map_or(0.0, |e| (t0 - e).as_secs_f64() * 1000.0);
         let pending0 = self.backend.as_ref().map_or(0, |b| b.gpu_pending());
         let (draws0, frame0) = (self.draws, self.frames);
-        self.execute_buffer(host, &mut r);
+        run(self);
         if let Some(s) = self.seg_start.take() {
             self.busy += s.elapsed();
         }
@@ -462,14 +479,13 @@ impl Cp {
                 "[gpu] timeline: waited {:.2} ms (GPU {} batches behind), segment {} dwords, {} draws, {:.2} ms{}",
                 waited,
                 pending0,
-                (write + dwords - read) % dwords,
+                dwords,
                 self.draws - draws0,
                 t0.elapsed().as_secs_f64() * 1000.0,
                 if self.frames != frame0 { " (swap)" } else { "" }
             );
         }
         self.seg_end = Some(Instant::now());
-        write
     }
 
     /// Executes a linear buffer of `dwords` at a physical address.
@@ -554,6 +570,54 @@ impl Cp {
         }
     }
 
+    fn interrupt(&mut self, host: &mut dyn Host, processors: u32) {
+        self.sync();
+        for cpu in 0..6 {
+            if processors & (1 << cpu) != 0 {
+                host.interrupt(1, cpu);
+            }
+        }
+    }
+
+    /// Waits until a register or memory (`info`) compares with `reference`.
+    fn wait(&mut self, info: u32, poll: u32, reference: u32, mask: u32) {
+        let start = Instant::now();
+        let mut reported = false;
+        let mut kicked = false;
+        loop {
+            let v = if info & 0x10 != 0 { Self::load_mem(poll) } else { self.regs[poll as usize % REGISTER_COUNT] };
+            if compare(info, v & mask, reference) {
+                break;
+            }
+            if !kicked {
+                // The value may be a fence in work not yet submitted.
+                kicked = true;
+                self.kick();
+            }
+            let waited = start.elapsed();
+            if !reported && waited > Duration::from_secs(2) {
+                reported = true;
+                tracing::warn!(
+                    "[gpu] WAIT_REG_MEM on {} {poll:08X} still waiting: {v:08X} & {mask:08X}, function {}, reference {reference:08X}",
+                    if info & 0x10 != 0 { "memory" } else { "register" },
+                    info & 7
+                );
+            }
+            if let Some(b) = self.backend.as_mut() {
+                b.serve_requests();
+            }
+            if self.wait_limit.is_some_and(|l| waited > l) {
+                break;
+            }
+            if waited < Duration::from_millis(2) {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        }
+        self.waited += start.elapsed();
+    }
+
     fn execute_type3(&mut self, host: &mut dyn Host, r: &mut Reader, opcode: u32, count: u32) {
         match opcode {
             op::INDIRECT_BUFFER | op::INDIRECT_BUFFER_PFD => {
@@ -566,41 +630,7 @@ impl Cp {
                 let (info, poll, reference, mask) = (r.read(), r.read(), r.read(), r.read());
                 r.read(); // interval
                 r.skip(count - 5);
-                let start = Instant::now();
-                let mut reported = false;
-                let mut kicked = false;
-                loop {
-                    let v = if info & 0x10 != 0 { Self::load_mem(poll) } else { self.regs[poll as usize % REGISTER_COUNT] };
-                    if compare(info, v & mask, reference) {
-                        break;
-                    }
-                    if !kicked {
-                        // The value may be a fence in work not yet submitted.
-                        kicked = true;
-                        self.kick();
-                    }
-                    let waited = start.elapsed();
-                    if !reported && waited > Duration::from_secs(2) {
-                        reported = true;
-                        tracing::warn!(
-                            "[gpu] WAIT_REG_MEM on {} {poll:08X} still waiting: {v:08X} & {mask:08X}, function {}, reference {reference:08X}",
-                            if info & 0x10 != 0 { "memory" } else { "register" },
-                            info & 7
-                        );
-                    }
-                    if let Some(b) = self.backend.as_mut() {
-                        b.serve_requests();
-                    }
-                    if self.wait_limit.is_some_and(|l| waited > l) {
-                        break;
-                    }
-                    if waited < Duration::from_millis(2) {
-                        std::thread::yield_now();
-                    } else {
-                        std::thread::sleep(Duration::from_micros(100));
-                    }
-                }
-                self.waited += start.elapsed();
+                self.wait(info, poll, reference, mask);
             }
             op::REG_RMW => {
                 let (info, and, or) = (r.read(), r.read(), r.read());
@@ -682,12 +712,7 @@ impl Cp {
             op::INTERRUPT => {
                 let mask = r.read();
                 r.skip(count - 1);
-                self.sync();
-                for cpu in 0..6 {
-                    if mask & (1 << cpu) != 0 {
-                        host.interrupt(1, cpu);
-                    }
-                }
+                self.interrupt(host, mask);
             }
             op::XE_SWAP => {
                 r.read(); // 'SWAP'
@@ -725,7 +750,7 @@ impl Cp {
             direct::OPCODE if direct::mode() != direct::Mode::Off => {
                 let pos = r.read();
                 r.skip(count - 1);
-                self.host_draw(pos);
+                self.host_draw(host, pos);
             }
             direct::OPCODE_BEGIN if direct::mode() != direct::Mode::Off => {
                 let every = r.read() != 0;
@@ -831,7 +856,7 @@ impl Cp {
     }
 
     /// A record (`d3d::direct`): registers, shaders and draws, without PM4.
-    fn host_draw(&mut self, pos: u32) {
+    fn host_draw(&mut self, host: &mut dyn Host, pos: u32) {
         let rec = direct::record(pos);
         if let Some(c) = self.check.take() {
             let c = *c;
@@ -840,19 +865,19 @@ impl Cp {
             let bound = (self.shaders.vs, self.shaders.ps);
             (self.shaders.vs, self.shaders.ps) = (c.vs, c.ps);
             let mut draws = Vec::new();
-            self.apply(rec, Some((&mut draws, c.every)));
+            self.apply(host, rec, Some((&mut draws, c.every)));
             let ours = std::mem::replace(&mut self.regs, after);
             let ours_bound = (std::mem::replace(&mut self.shaders.vs, bound.0).map(|m| m.hash), std::mem::replace(&mut self.shaders.ps, bound.1).map(|m| m.hash));
             self.compare(rec[1], &ours, ours_bound, &draws, &c.draws);
         } else {
-            self.apply(rec, None);
+            self.apply(host, rec, None);
         }
         direct::done(pos, rec.len());
     }
 
     /// A record's parts; `seen` (check mode): the draws go there, with the
     /// registers at each if asked for, and nowhere else.
-    fn apply(&mut self, rec: &[u32], mut seen: Option<(&mut Vec<Seen>, bool)>) {
+    fn apply(&mut self, host: &mut dyn Host, rec: &[u32], mut seen: Option<(&mut Vec<Seen>, bool)>) {
         let mut at = direct::HEADER;
         while at < rec.len() {
             let (n, base) = (rec[at] >> 16, rec[at] & 0xFFFF);
@@ -875,6 +900,21 @@ impl Cp {
                         self.draw(packet);
                     }
                 }
+                direct::FENCE_PART => {
+                    for f in words.chunks_exact(2) {
+                        self.fence_store(f[0], &[f[1]]);
+                    }
+                }
+                direct::SWAP_PART => self.swap(host, words[0], words[1], words[2]),
+                direct::STORE_PART => {
+                    self.sync();
+                    for f in words.chunks_exact(2) {
+                        tiling::gpu_store(physical_to_guest(physical(f[0] & !3)), f[0] & 3, f[1]);
+                    }
+                }
+                // Memory (0x10) equal (3).
+                direct::WAIT_PART => self.wait(0x13, words[0], words[1], !0),
+                direct::INTERRUPT_PART => self.interrupt(host, words[0]),
                 _ => {
                     self.regs[base as usize..][..n as usize].copy_from_slice(words);
                     self.bump_consts(base, base + n);

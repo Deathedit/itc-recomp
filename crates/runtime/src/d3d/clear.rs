@@ -57,6 +57,7 @@ mod at {
     pub const REG_2007: u32 = 0x281C;
     /// The window scissor: corners, 15-bit signed halves.
     pub const SCISSOR: u32 = 0x2844;
+    pub const GPR_ALLOCATION: u32 = 0x2A28;
     pub const PA_SU_VTX_CNTL: u32 = 0x2940;
     /// RB_COPY_CONTROL, _DEST_BASE, _DEST_PITCH, _DEST_INFO.
     pub const COPY: u32 = 0x2998;
@@ -455,8 +456,11 @@ unsafe fn covered(d: u32, count: usize) -> bool {
     if matches!(direct::mode(), Mode::Off | Mode::Count) {
         return false;
     }
-    let yes = unsafe { direct::covered(d) }.is_ok();
+    let yes = !direct::checking() && unsafe { direct::covered(d) }.is_ok();
     direct::RECTANGLES[count + !yes as usize].fetch_add(1, Relaxed);
+    if !yes {
+        direct::lost("a clear, resolve or clip");
+    }
     yes
 }
 
@@ -500,4 +504,32 @@ pub unsafe fn resolve(ctx: &mut PpcContext, orig: Orig) {
             true
         });
     }
+}
+
+/// SetSurfaceClip(device, left, top, right, bottom).
+pub unsafe fn clip(ctx: &mut PpcContext, orig: Orig) {
+    let d = ctx.r[3] as u32;
+    let r: [i32; 4] = std::array::from_fn(|i| ctx.r[4 + i] as i32);
+    unsafe {
+        if !covered(d, 4) {
+            return orig(ctx);
+        }
+        direct::rectangle(ctx, d, 0, orig, |_, w| {
+            surface_clip(d, w, r);
+            true
+        });
+    }
+}
+
+/// D3DDevice_SetShaderGPRAllocation(device, flags, vertex, pixel): how the
+/// Xenos splits its registers between shaders, which the renderer has no use
+/// for. D3D also draws 24 rectangles that cover nothing before each change (the
+/// game changes it twice a frame); only its note of the setting is kept.
+pub unsafe fn gpr_allocation(ctx: &mut PpcContext, orig: Orig) {
+    if direct::mode() != Mode::On {
+        return unsafe { orig(ctx) };
+    }
+    let [d, _, vertex, pixel] = std::array::from_fn(|i| ctx.r[3 + i] as u32);
+    let split = ((vertex << 8 & 0x7F00) | (pixel & !0x7F00)) << 4 & 0x7_FFF0 & !0x800;
+    unsafe { st32(d + at::GPR_ALLOCATION, if split != 0 { split } else { 0x4_0400 }) };
 }

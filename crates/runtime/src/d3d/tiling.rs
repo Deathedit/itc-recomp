@@ -65,9 +65,6 @@ pub fn begin(ctx: &mut PpcContext) {
 /// Where the worker queue's list of segments continues and ends.
 const LIST: u32 = 0x32E0;
 const LIST_END: u32 = 0x32E4;
-/// The tile a worker thread selects for a pass of one (SET_BIN_SELECT_LO).
-const SELECT_LO: u32 = 0xC000_6200;
-const ONE_TILE: u32 = 0x8000_0002;
 
 /// StartWorkerQueue(device), from BeginTiling: from here D3D keeps the
 /// segments of the pass, and a worker thread hands them to the GPU once per
@@ -87,10 +84,6 @@ pub unsafe fn start_queue(ctx: &mut PpcContext, orig: Orig) {
         let marks = *MARKS.get_or_init(|| crate::heap::alloc(0x40));
         st32(d + LIST, marks);
         st32(d + LIST_END, marks + 0x40);
-        let p = ld32(d + dev::RING_PTR);
-        st32(p + 4, SELECT_LO);
-        st32(p + 8, ONE_TILE);
-        st32(d + dev::RING_PTR, p + 8);
     }
 }
 

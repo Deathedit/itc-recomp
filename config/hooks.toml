@@ -6,18 +6,24 @@
 # The game's statically linked Direct3D 9 (docs/plans/d3d-mirror.md); the hooks
 # are in crates/runtime/src/d3d/hooks.rs, in the same order.
 hooks = [
+    0x8229E3F0, # hands segments to the GPU
+    0x8229E5D0, # the cache flush before a segment
+    0x8229E768, # SetFence
     0x8229E908, # CDevice::BlockOnFence
+    0x8229E9D0, # a callback's commands
     0x8229F1B0, # D3DDevice_BlockUntilIdle
     0x8229FC40, # D3DDevice_ClearF
     0x822A04F8, # D3DDevice_Clear
     0x822A0718, # D3DDevice_SynchronizeToPresentationInterval
     0x822A08A0, # D3DDevice_Swap
+    0x822A0F80, # SetSurfaceClip
     0x822A3D30, # D3DDevice_SetRenderTarget
     0x822A4060, # D3DDevice_SetDepthStencilSurface
     0x822A54B0, # LockSurface
     0x822A5D08, # D3DDevice_CreateTexture
     0x822A5E28, # D3DDevice_CreateSurface
     0x822A6210, # DestroyResource
+    0x822A8A60, # D3DDevice_SetShaderGPRAllocation
     0x822ADE30, # SetPending_RenderStates
     0x822AE070, # SetPending_FetchConstants
     0x822AE1D0, # SetPending_AluConstants

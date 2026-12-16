@@ -3,13 +3,16 @@
 //!
 //! The hooks on the four draw calls do D3D's flush themselves: the changed
 //! registers of the device's shadow, the shaders to load and the draw go into
-//! a record in host memory (`RECORDS`), with a two-dword marker in D3D's ring
-//! that keeps its place among the commands that still go through it (clears,
-//! resolves, fences, swaps). The command processor applies the record and
-//! calls the renderer (`Cp::host_draw`).
+//! a record in host memory (`RECORDS`). Clears and resolves (`clear`), fences,
+//! callbacks, waits and swaps (`submit`) are records too. A kick-off hands
+//! the records so far to the command processor, which applies them and calls
+//! the renderer (`Cp::execute_records`); nothing reads D3D's own ring.
 //!
-//! Left to D3D: draws while it records a command buffer and in passes of
-//! more than one tile (`Skip`; `tiling` makes them one).
+//! Each record also leaves a two-dword marker in D3D's ring: it keeps D3D's
+//! pointer moving, and in check mode the record's place among D3D's commands.
+//!
+//! Not covered, so not drawn (`lost`): draws while D3D records a command
+//! buffer and in passes of more than one tile (`Skip`; `tiling` makes them one).
 //!
 //! `ITC_D3D_NATIVE_DRAW`: `1` on; `check` draws through PM4 as usual and
 //! compares, at each such draw, the registers, shaders and draws with what
@@ -21,7 +24,7 @@ use crate::memory::{host, ld8, ld32, ld64, st8, st32, st64};
 use abi::PpcContext;
 use std::cell::UnsafeCell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -68,6 +71,16 @@ pub const LOAD_WORDS: u32 = 0xFFF1;
 pub const LOAD_WORDS_PS: u32 = 0xFFF2;
 /// A draw (`DRAW` dwords): VGT_INDX_OFFSET, initiator, index base and size.
 pub const DRAW_PART: u32 = 0xFFF3;
+/// What the CPU reads once the work before is done: [address, value]s.
+pub const FENCE_PART: u32 = 0xFFF4;
+/// A swap: the front buffer, its width and height.
+pub const SWAP_PART: u32 = 0xFFF5;
+/// Memory the CPU reads, written with the GPU idle: [address, value]s.
+pub const STORE_PART: u32 = 0xFFF6;
+/// Wait until memory has a value: address, value.
+pub const WAIT_PART: u32 = 0xFFF7;
+/// Interrupt the processors of a mask (D3D's callbacks).
+pub const INTERRUPT_PART: u32 = 0xFFF8;
 /// The longest record: every register D3D keeps a shadow of, a vertex
 /// shader, and the most pieces a draw is split into.
 const MAX_RECORD: usize = 0x3000;
@@ -93,26 +106,60 @@ fn records() -> &'static Records {
 
 /// D3D's device belongs to one thread at a time, so this never waits in
 /// practice; it makes a second drawing thread safe, not just unlikely.
-struct Producer;
-static PRODUCER: AtomicBool = AtomicBool::new(false);
+///
+/// The same thread may take it again: a kick-off before a draw sets a fence.
+struct Producer {
+    again: bool,
+}
+/// The thread that has it (an address of its own), or 0.
+static PRODUCER: AtomicUsize = AtomicUsize::new(0);
 impl Producer {
     fn lock() -> Producer {
-        while PRODUCER.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
+        thread_local!(static ME: u8 = const { 0 });
+        let me = ME.with(|m| std::ptr::from_ref(m) as usize);
+        if PRODUCER.load(Relaxed) == me {
+            return Producer { again: true };
+        }
+        while PRODUCER.compare_exchange_weak(0, me, Acquire, Relaxed).is_err() {
             std::thread::yield_now();
         }
-        Producer
+        Producer { again: false }
     }
 }
 impl Drop for Producer {
     fn drop(&mut self) {
-        PRODUCER.store(false, Release);
+        if !self.again {
+            PRODUCER.store(0, Release);
+        }
     }
+}
+
+/// A record is being written: another can't start (its space isn't known).
+static WRITING: AtomicBool = AtomicBool::new(false);
+
+/// A record apart from the draws, a few dwords: its position. None: one is
+/// being written.
+pub(super) fn small_record(f: impl FnOnce(&mut Writer)) -> Option<u32> {
+    let _one = Producer::lock();
+    if WRITING.load(Relaxed) {
+        return None;
+    }
+    let pos = fit(records().write.load(Relaxed));
+    let mut w = Writer::new(pos);
+    f(&mut w);
+    w.publish(pos);
+    Some(pos)
 }
 
 /// Where a record of up to `MAX_RECORD` at `pos` starts: records don't wrap.
 fn fit(pos: u32) -> u32 {
     let at = pos as usize % WORDS;
     if at + MAX_RECORD > WORDS { pos.wrapping_add((WORDS - at) as u32) } else { pos }
+}
+
+/// Whether there might be no room for the next records.
+fn full(write: u32, read: u32) -> bool {
+    write.wrapping_sub(read) as usize + 2 * MAX_RECORD > WORDS
 }
 
 /// The record at `pos`; `done` gives its space back.
@@ -127,6 +174,34 @@ pub fn record(pos: u32) -> &'static [u32] {
 
 pub fn done(pos: u32, len: usize) {
     records().read.store(pos.wrapping_add(len as u32), Release);
+}
+
+/// Records up to here are the command processor's: D3D kicked them off.
+static HANDED: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn hand_over() {
+    let _one = Producer::lock();
+    HANDED.store(records().write.load(Relaxed), Release);
+}
+
+/// How far records were handed over.
+pub fn handed() -> u32 {
+    HANDED.load(Acquire)
+}
+
+/// How far records were executed.
+pub fn read_to() -> u32 {
+    records().read.load(Relaxed)
+}
+
+/// The next record handed over: its position and words.
+pub fn next() -> Option<(u32, &'static [u32])> {
+    let pos = records().read.load(Relaxed);
+    if pos == handed() {
+        return None;
+    }
+    let pos = fit(pos);
+    Some((pos, record(pos)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -162,8 +237,14 @@ static MISMATCHED: AtomicU64 = AtomicU64::new(0);
 /// Checks where D3D patched a shader in place and we, a moment before, a copy.
 static LATER: AtomicU64 = AtomicU64::new(0);
 
-/// Clears and resolves: direct, and through PM4.
-pub(super) static RECTANGLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Clears, resolves and clips: direct, and through PM4.
+pub(super) static RECTANGLES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// D3D's own function runs inside a check: what it calls isn't ours.
+static CHECKING: AtomicBool = AtomicBool::new(false);
+pub(super) fn checking() -> bool {
+    CHECKING.load(Relaxed)
+}
 
 /// Every swap.
 pub fn end_frame(frame: u64) {
@@ -172,7 +253,7 @@ pub fn end_frame(frame: u64) {
     }
     let per = |a: &AtomicU64| a.swap(0, Relaxed) as f64 / 1024.0;
     tracing::info!(
-        "[d3d] per frame to {frame}, direct draws: DrawVertices {:.1}, DrawIndexedVertices {:.1}, BeginVertices {:.1}, BeginIndexedVertices {:.1} ({:.0} dwords, shaders {:.0} loaded {:.0} inline, {:.1} kicks, ring started over early {:.2}); through PM4: recording {:.1}, tiled state {:.1}; clears {:.1} (PM4 {:.1}), resolves {:.1} (PM4 {:.1})",
+        "[d3d] per frame to {frame}, direct draws: DrawVertices {:.1}, DrawIndexedVertices {:.1}, BeginVertices {:.1}, BeginIndexedVertices {:.1} ({:.0} dwords, shaders {:.0} loaded {:.0} inline, {:.1} kicks, ring started over early {:.2}); through PM4: recording {:.1}, tiled state {:.1}; clears {:.1} (PM4 {:.1}), resolves {:.1} (PM4 {:.1}), clips {:.1} (PM4 {:.1})",
         per(&DIRECT[0]),
         per(&DIRECT[1]),
         per(&DIRECT[2]),
@@ -188,6 +269,8 @@ pub fn end_frame(frame: u64) {
         per(&RECTANGLES[1]),
         per(&RECTANGLES[2]),
         per(&RECTANGLES[3]),
+        per(&RECTANGLES[4]),
+        per(&RECTANGLES[5]),
     );
     if mode() == Mode::Check {
         tracing::info!("[d3d] flushes checked: {}, device differs after {}; a shader patched in place only by D3D's later flush {}", CHECKED.load(Relaxed), MISMATCHED.load(Relaxed), LATER.load(Relaxed));
@@ -316,8 +399,14 @@ pub(super) struct Writer {
     /// Dwords of vertices at fetch constant 0 (the header's `vertices`).
     pub vertices: u32,
 }
+impl Drop for Writer {
+    fn drop(&mut self) {
+        WRITING.store(false, Relaxed);
+    }
+}
 impl Writer {
     fn new(pos: u32) -> Writer {
+        WRITING.store(true, Relaxed);
         Writer { p: records().words[pos as usize % WORDS].get(), n: HEADER, vertices: 0 }
     }
     /// Registers from `reg`.
@@ -693,7 +782,7 @@ unsafe fn publish(args: &Args, pos: u32, mut w: Writer, memory: [u32; 2], draws:
 }
 
 /// `OPCODE` and one dword after ring position `p`; returns the new position.
-unsafe fn marker(p: u32, opcode: u32, v: u32) -> u32 {
+pub(super) unsafe fn marker(p: u32, opcode: u32, v: u32) -> u32 {
     unsafe {
         st32(p + 4, TYPE3 | opcode << 8);
         st32(p + 8, v);
@@ -729,13 +818,28 @@ unsafe fn kick(ctx: &mut PpcContext, d: u32) {
                 WRAPS.fetch_add(1, Relaxed);
             }
         }
-        let full = || write.wrapping_sub(r.read.load(Acquire)) as usize + 2 * MAX_RECORD > WORDS;
+        // The write position as it is now: the kick-offs above added fences.
+        let full = || full(r.write.load(Relaxed), r.read.load(Acquire));
         if full() {
             call(ctx, KICK_OFF, &[d]);
+            let t0 = std::time::Instant::now();
+            let mut told = false;
             while full() {
                 std::thread::yield_now();
+                if !told && t0.elapsed().as_secs() >= 2 {
+                    told = true;
+                    tracing::error!("[d3d] no room for a record in 2 s: written to {:#x}, handed over to {:#x}, read to {:#x}", r.write.load(Relaxed), handed(), r.read.load(Acquire));
+                }
             }
         }
+    }
+}
+
+/// Nothing reads D3D's own commands when `On`: what isn't covered is lost.
+pub(super) fn lost(what: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if mode() == Mode::On {
+        ONCE.call_once(|| tracing::error!("[d3d] {what} while recording, or in a pass of several tiles, isn't drawn (ITC_D3D_NATIVE_DRAW=1)"));
     }
 }
 
@@ -748,6 +852,7 @@ pub unsafe fn draw(ctx: &mut PpcContext, which: Call, orig: Orig) {
     let args = unsafe { Args::read(ctx, which) };
     if let Err(s) = unsafe { covered(args.d) } {
         SKIPPED[s as usize].fetch_add(1, Relaxed);
+        lost("a draw");
         return unsafe { orig(ctx) };
     }
     DIRECT[which as usize].fetch_add(1, Relaxed);
@@ -854,7 +959,9 @@ pub(super) unsafe fn rectangle(ctx: &mut PpcContext, d: u32, texture: u32, orig:
             st32(d + dev::RING_PTR, marker(ld32(d + dev::RING_PTR), OPCODE_BEGIN, 1));
         }
         (ctx.r, ctx.lr, ctx.f[1]) = (regs, lr, f1);
+        CHECKING.store(true, Relaxed);
         orig(ctx);
+        CHECKING.store(false, Relaxed);
         if some {
             w.publish(pos);
             st32(d + dev::RING_PTR, marker(ld32(d + dev::RING_PTR), OPCODE, pos));
@@ -945,6 +1052,17 @@ unsafe fn check(ctx: &mut PpcContext, args: &Args, orig: Orig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_only_when_the_reader_is_far_behind() {
+        let room = (WORDS - 2 * MAX_RECORD) as u32;
+        assert!(!full(100, 100));
+        assert!(!full(room, 0));
+        assert!(full(room + 1, 0));
+        // Across the positions' wrap.
+        assert!(!full(50, 50u32.wrapping_sub(room)));
+        assert!(full(51, 50u32.wrapping_sub(room)));
+    }
 
     #[test]
     fn masks_and_addresses() {

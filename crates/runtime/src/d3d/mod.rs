@@ -4,6 +4,7 @@
 //! progress: docs/plans/d3d-mirror.md.
 
 mod clear;
+pub mod submit;
 pub mod direct;
 pub mod guest;
 mod hooks;

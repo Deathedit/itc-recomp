@@ -78,6 +78,15 @@ fn frames_ahead(ctx: &mut PpcContext) {
 }
 
 hooks! {
+    orig_sub_8229E3F0 => fn sub_8229E3F0(ctx) {
+        super::submit::submit(ctx, orig_sub_8229E3F0);
+    }
+    orig_sub_8229E5D0 => fn sub_8229E5D0(ctx) {
+        super::submit::cache_flush(ctx, orig_sub_8229E5D0);
+    }
+    orig_sub_8229E768 => fn sub_8229E768(ctx) {
+        super::submit::set_fence(ctx, orig_sub_8229E768);
+    }
     orig_sub_8229E908 => fn sub_8229E908(ctx) {
         // CDevice::BlockOnFence(this, fence, type, resource)
         frames_ahead(ctx);
@@ -89,6 +98,9 @@ hooks! {
             return;
         }
         orig_sub_8229E908(ctx);
+    }
+    orig_sub_8229E9D0 => fn sub_8229E9D0(ctx) {
+        super::submit::callback(ctx, orig_sub_8229E9D0);
     }
     orig_sub_8229F1B0 => fn sub_8229F1B0(ctx) {
         // D3DDevice_BlockUntilIdle(device)
@@ -139,7 +151,7 @@ hooks! {
         if trace::on() {
             trace::line(format_args!("SynchronizeToPresentationInterval, {}", caller(ctx)));
         }
-        orig_sub_822A0718(ctx);
+        super::submit::synchronize(ctx, orig_sub_822A0718);
     }
     orig_sub_822A08A0 => fn sub_822A08A0(ctx) {
         // D3DDevice_Swap(device, front buffer, scaler)
@@ -152,6 +164,10 @@ hooks! {
         if crate::loader::frame_clock() {
             crate::loader::tick_frame_clock(trace::frame());
         }
+    }
+    orig_sub_822A0F80 => fn sub_822A0F80(ctx) {
+        // SetSurfaceClip(device, left, top, right, bottom)
+        super::clear::clip(ctx, orig_sub_822A0F80);
     }
     orig_sub_822A3D30 => fn sub_822A3D30(ctx) {
         // D3DDevice_SetRenderTarget(device, index, surface)
@@ -200,6 +216,10 @@ hooks! {
     orig_sub_822A6210 => fn sub_822A6210(ctx) {
         // DestroyResource(resource)
         orig_sub_822A6210(ctx);
+    }
+    orig_sub_822A8A60 => fn sub_822A8A60(ctx) {
+        // D3DDevice_SetShaderGPRAllocation(device, flags, vertex, pixel)
+        super::clear::gpr_allocation(ctx, orig_sub_822A8A60);
     }
     orig_sub_822ADE30 => fn sub_822ADE30(ctx) {
         // SetPending_RenderStates(device, mask, register, shadow)

@@ -160,6 +160,13 @@ pub fn write_swap_packet(buffer: u32, fetch: [u32; 6], width: u32, height: u32) 
     packet.extend(words);
     packet.extend([cp::type3(op::XE_SWAP, 4), 0x5357_4150 /* 'SWAP' */, front, width, height]);
     packet.resize(64, cp::TYPE2);
+    if crate::d3d::submit::swap(buffer, words, front, width, height) {
+        // The record's marker is there; filler after it.
+        for o in 2..64 {
+            unsafe { st32(buffer + o * 4, cp::TYPE2) };
+        }
+        return front;
+    }
     for (o, v) in packet.into_iter().enumerate() {
         unsafe { st32(buffer + o as u32 * 4, v) };
     }

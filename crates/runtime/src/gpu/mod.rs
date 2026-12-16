@@ -19,6 +19,7 @@ use crate::kernel::thread;
 use crate::memory::{self, GPU_MMIO_BASE};
 use abi::PpcContext;
 use cp::{Cp, Frame, Host, Presented, reg};
+use crate::d3d::direct;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -150,6 +151,9 @@ pub fn take_presented(seen: u64) -> Option<(u64, Presented)> {
 /// (the ring position is this modulo the ring size).
 static CONSUMED: AtomicU64 = AtomicU64::new(0);
 
+/// How far D3D's records (`d3d::direct`) were executed and submitted.
+static RECORDS_DONE: AtomicU32 = AtomicU32::new(0);
+
 /// What the command processor thread is doing (for the log).
 static CP_STATE: AtomicU32 = AtomicU32::new(0);
 
@@ -172,7 +176,10 @@ pub fn wait_consumed(limit: Duration) -> bool {
     let target = consumed_at(CONSUMED.load(Ordering::Acquire), mmio_read(reg::CP_RB_WPTR) % dwords, dwords);
     let start = Instant::now();
     let mut spins = 0u32;
-    while CONSUMED.load(Ordering::Acquire) < target {
+    let native = direct::mode() == direct::Mode::On;
+    let handed = direct::handed();
+    let behind = || if native { (handed.wrapping_sub(RECORDS_DONE.load(Ordering::Acquire)) as i32) > 0 } else { CONSUMED.load(Ordering::Acquire) < target };
+    while behind() {
         spins += 1;
         if spins < 2000 {
             std::hint::spin_loop();
@@ -240,6 +247,7 @@ fn command_processor(ctx: &mut PpcContext) {
             Err(e) => tracing::warn!("[gpu] no renderer, draws are skipped: {e:#}"),
         }
     }
+    let native = direct::mode() == direct::Mode::On;
     let mut read = 0u32;
     let mut last = Instant::now();
     let (mut last_frames, mut last_draws) = (0u64, 0u64);
@@ -252,7 +260,24 @@ fn command_processor(ctx: &mut PpcContext) {
         let ring = RING.load(Ordering::Acquire);
         let dwords = RING_DWORDS.load(Ordering::Acquire);
         let write = if dwords != 0 { mmio_read(reg::CP_RB_WPTR) % dwords } else { 0 };
-        if dwords == 0 || write == read {
+        if native {
+            // Nothing in D3D's ring is read: the setup it writes there has no
+            // meaning for the renderer.
+            let handed = direct::handed();
+            if handed == RECORDS_DONE.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_micros(100));
+            } else {
+                let mut host = GuestHost { ctx: &mut *ctx };
+                CP_STATE.store(2, Ordering::Relaxed);
+                cp.execute_records(&mut host);
+                CP_STATE.store(3, Ordering::Relaxed);
+                cp.kick();
+                RECORDS_DONE.store(direct::read_to(), Ordering::Release);
+                CP_STATE.store(0, Ordering::Relaxed);
+                DRAWS.store(cp.draws, Ordering::Relaxed);
+                PACKETS.store(cp.packets, Ordering::Relaxed);
+            }
+        } else if dwords == 0 || write == read {
             std::thread::sleep(Duration::from_micros(100));
         } else {
             let mut host = GuestHost { ctx: &mut *ctx };

@@ -184,11 +184,10 @@ pushes and type-3 headers; XGRAPHICS only reads command buffers).
 | story, 240 (`menu_limit` 30) | 4.2 M | 87,232 | 0 |
 | story, 4x, MSAA, 240 | 4.2 M | 87,256 | 0 |
 | free roam (loaded save), 240 | 2.1 M | 40,979 | 0 |
-- **Pictures** (story, 1x, 30 frames/s, frame clock): some direct runs are exactly one frame ahead from
-  the first warning screen on (frames 460-500 byte-identical to the next frame of a normal run); the
-  others are byte-identical in place. 4 of 10 direct runs and none of 9 normal ones did it; in the 4
-  direct and 4 normal runs among them that dumped every frame, none. It also came up before clears and
-  resolves were direct. Taken to be loading finishing a frame sooner; the cause wasn't traced.
+- **Pictures** (story, 1x, 30 frames/s, frame clock): byte-identical, in place or exactly one frame
+  ahead from the first warning screen on. The second comes from the logos: a frame there can miss its
+  slot by 17 ms while the shader pack builds in the background, and the logos end at a fixed time. Both
+  routes do it, rarely (0 of 24 boots, 12 each; 1 normal run later).
 - **Time** (as step 1: attract, 240 limit, 120 s, three interleaved runs each, race frames):
 
   | | PM4 | direct |
@@ -200,6 +199,41 @@ pushes and type-3 headers; XGRAPHICS only reads command buffers).
 - `ITC_VK_VALIDATION=1` logged nothing through the story and the first race (2x, MSAA).
 - **Not known:** which of Resolve's less common paths (volumes, mip levels, format remaps) these runs
   reach; they weren't counted one by one.
-- **Still PM4, for step 3:** swaps, fences, waits and segment kick-offs; scissor and window offset
-  writes (2080); and D3D's Swap setting the shader register split twice (822A8A60), which draws 24
-  rectangles each time (8229F680) with zeroed corners, no colour mask and no depth: nothing visible.
+
+### Step 3: fences, callbacks, waits and swaps (`d3d/submit.rs`, same switch)
+With `ITC_D3D_NATIVE_DRAW=1` the command processor only reads our records: no PM4 is decoded. D3D still
+writes some into its ring; nothing looks at it. Check mode and the default still use the decoder.
+- **Fences** (SetFence, 8229E768), the presentation interval (822A0718) and callbacks (8229E9D0) are
+  records: values stored once the GPU is done, waits on memory, interrupts. VdSwap is a record too.
+- **Submits** (8229E3F0) hand over the records so far, in place of the ring and its write pointer.
+- **Scissor and window offset** (SetSurfaceClip, 822A0F80) go into a record.
+- **D3DDevice_SetShaderGPRAllocation** (822A8A60) only keeps its note of the setting. The game calls it
+  at the start and end of each frame (8258D958, 8258DC58), and D3D drew 24 rectangles each time
+  (8229F680) with zeroed corners, no colour mask and no depth: 48 draws a frame that showed nothing.
+- **What isn't read any more:** cache flushes, tile selection (all passes are one tile), display and
+  gamma setup, chip setup. Every register compared between a normal and a direct run at 40 points in the
+  story: of 2000-23FF only 2104, 2180 and 2208 differ, left by those rectangles and set again before the
+  next draw; below that only registers the renderer doesn't use; above, addresses that vary by run.
+- **Limit:** draws while D3D records a command buffer, or in a pass of several tiles
+  (`ITC_D3D_TILING=1`), aren't drawn, with an error in the log. Not seen in any run.
+- **A hang fixed on the way:** `kick` compared the reader with a write position from before its own
+  kick-offs, which now add a fence record. With the reader past it the record buffer looked full for
+  good (2 of 7 runs, early in a race). Widening the window froze the old check at frame 215 and not the
+  new one; waiting over 2 s for room now logs an error.
+- **Checked:** check mode at 240: 4.2 M draws, 79,776 clears, resolves and clips, 524,288 fences, 0
+  differ (before the hang's fix, which check mode's comparison doesn't touch). Direct, with the fix:
+  free roam at 240 (5 runs), story at 4x MSAA 240 (3), at 2x 240 (2) and at 1x 30, attract races at 240,
+  and validation at 2x MSAA: none stalled, nothing logged. Pictures of the 1x story: all 251
+  byte-identical to one of four earlier runs (245 to one of the two normal ones; the other 6 are a menu
+  entry's pulse a step apart).
+- **Time** (as step 1, before the hang's fix):
+
+  | | PM4 | direct |
+  |---|---|---|
+  | CP ms per 1,000 draws | 0.712 / 0.726 / 0.695 | 0.625 / 0.636 / 0.634 |
+  | render thread CPU, ms a frame (mean) | 2.85 | 2.57 |
+
+### Step 4, left
+- Make direct the default, then delete the decoder, the EDRAM overlap code, `ITC_D3D_MIRROR=0` and check
+  mode. Check mode is the last thing that compares against D3D's own commands, so it goes last.
+- Give the renderer its own state in place of the Xenos register file.
