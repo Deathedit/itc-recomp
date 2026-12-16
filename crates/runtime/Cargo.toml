@@ -14,6 +14,11 @@ path = "src/main.rs"
 name = "itc_runtime"
 path = "src/lib.rs"
 
+[features]
+# SDL3 compiled in from source instead of the system's libSDL3: for builds
+# that have to run on other machines (scripts/steamrt/build.sh).
+bundled-sdl = ["sdl3/build-from-source-static"]
+
 [dependencies]
 abi.workspace = true
 xex.workspace = true

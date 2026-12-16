@@ -1629,3 +1629,22 @@ before this.
   at ~0.3 s. That shifts the menus by a frame, so compare second runs.
 - **A picture that only shifted in time:** hold the loading thread in a throwaway build until the load takes
   as many frames as in the reference run. The race then matches byte for byte, or the change is real.
+
+## Portable Linux build (2026-12-17)
+The `nix-shell` build runs on NixOS only: its loader path is in `/nix/store` and it needs glibc 2.44.
+`scripts/steamrt/build.sh` compiles in the SDK container of the Steam Linux Runtime 3.0 ("sniper", Debian 11,
+glibc 2.31), pinned by digest. Runtime 4.0 would work too, but is Debian 13, so older distros would be out.
+- **Result:** `build/steamrt/dist/itc` needs glibc 2.30 and nothing but the C library and libgcc. Same
+  toolchain version and flags as the normal build; lld is the one Rust ships (the SDK has none).
+- **SDL3 is compiled in** (cargo feature `bundled-sdl`, off by default). The SDK's own `libSDL3.so` is
+  linked to 15 desktop libraries (X11, Wayland, libdecor, PulseAudio...), so shipping it would stop the game
+  from starting wherever one is missing. Built from source, SDL opens those it finds.
+  `SDL3_DYNAMIC_API=path` still swaps in another SDL3.
+- **`Cargo.lock` is part of the shader version** (`crates/xenos/build.rs`), so adding the feature makes the saved
+  translations in `user/cache` stale once; the game makes them again. `shaders.pack` stays valid.
+- **Checked:** menu frames 2380-3180 (every 20th) byte-identical to the `nix-shell` build on the RTX 5080, both in
+  Valve's runtime (`SteamLinuxRuntime_sniper/run`) and in a plain FHS environment (`steam-run`). In containers
+  with software Vulkan it opens a window and draws the title on Ubuntu 22.04 and 24.04, Fedora 45, Arch and openSUSE
+  Tumbleweed (X11), and on Ubuntu 24.04 with Wayland and PulseAudio. On Debian 11 only a start without a window.
+- **Not checked:** AMD and Intel drivers, gamepads, and a start from the Steam client itself.
+- `steam-run` has its own `/tmp`: keep files for it elsewhere.

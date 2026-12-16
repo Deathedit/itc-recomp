@@ -57,10 +57,9 @@ run on Windows. From the Linux side, though:
     faster on the 48 guest crates. `-fuse-ld=lld` is a clang-driver flag: Linux only.
 - **SDL3:** the `sdl3` crate (0.17.3, feature `ash`) links a library named `SDL3` from the library search
   path. Two ways:
-  - **Built from source, static** (no DLL to ship; needs CMake, which the Build Tools can install). In
-    `crates/runtime/Cargo.toml`, under `[target.'cfg(windows)'.dependencies]`:
-    `sdl3 = { version = "0.17", features = ["ash", "build-from-source-static"] }`. Cargo accepts this and
-    Linux keeps its system library; the build itself is untested. It adds about 10 packages to `Cargo.lock`.
+  - **Built from source, static** (no DLL to ship; needs CMake, which the Build Tools can install): build with
+    `cargo build --release -p itc-runtime --features bundled-sdl`. The portable Linux build uses the same
+    feature (`scripts/steamrt/build.sh`); on Windows it's untested.
   - **The official SDL3 VC dev zip:** put the folder with `SDL3.lib` (`lib\x64`) on the `LIB` environment
     variable, and `SDL3.dll` beside `itc.exe`. vcpkg is also found if it's set up. Don't use the `RUSTFLAGS`
     variable for the path: it replaces the flags in `.cargo/config.toml`, the required one included.
