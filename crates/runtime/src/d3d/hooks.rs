@@ -1,6 +1,7 @@
 //! The hooked Direct3D functions (`config/hooks.toml`). The generated code
 //! calls `sub_X` here; `orig_sub_X` is the guest's own function.
 
+use super::direct::Call;
 use super::guest::{Surface, bound_targets, texture_fetch, word};
 use super::trace;
 use crate::memory::ld32;
@@ -244,31 +245,28 @@ hooks! {
         if trace::on() {
             trace::draw(arg(ctx, 2));
         }
-        super::direct::other(0);
-        orig_sub_825BD8F0(ctx);
+        super::direct::draw(ctx, Call::Begin, orig_sub_825BD8F0);
     }
     orig_sub_825BDDC0 => fn sub_825BDDC0(ctx) {
         // D3DDevice_BeginIndexedVertices(device, primitive, base, vertices, indices, ...)
         if trace::on() {
             trace::draw(arg(ctx, 4));
         }
-        super::direct::other(1);
-        orig_sub_825BDDC0(ctx);
+        super::direct::draw(ctx, Call::BeginIndexed, orig_sub_825BDDC0);
     }
     orig_sub_825BE300 => fn sub_825BE300(ctx) {
         // D3DDevice_DrawVertices(device, primitive, start, count)
         if trace::on() {
             trace::draw(arg(ctx, 3));
         }
-        super::direct::other(2);
-        orig_sub_825BE300(ctx);
+        super::direct::draw(ctx, Call::Vertices, orig_sub_825BE300);
     }
     orig_sub_825BE708 => fn sub_825BE708(ctx) {
         // D3DDevice_DrawIndexedVertices(device, primitive, base, start, count)
         if trace::on() {
             trace::draw(arg(ctx, 4));
         }
-        super::direct::draw_indexed(ctx, orig_sub_825BE708, orig_sub_822AE1D0, orig_sub_822AED18);
+        super::direct::draw(ctx, Call::Indexed, orig_sub_825BE708);
     }
     orig_sub_825BEB80 => fn sub_825BEB80(ctx) {
         // D3DDevice_SetPredication(device, mask)

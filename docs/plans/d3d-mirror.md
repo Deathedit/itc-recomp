@@ -114,30 +114,49 @@ mirror-off run are byte-identical; the other mirror-off run matches up to frame 
   17-29). Memory: the hub's target grows from 256 to 720 rows (10 → 29 MB at 1x, ~250 → ~700 MB
   with depth at 4x).
 
-## Draws without PM4: an experiment (2026-12-16)
-`ITC_D3D_NATIVE_DRAW=1` (off by default, `d3d/direct.rs`): D3DDevice_DrawIndexedVertices no longer
-writes its state and draw packet into D3D's ring. The hook puts the changed registers and the draw in
-a record in host memory, and only a two-dword marker in the ring, which keeps the order with
-everything still going through PM4. The command processor applies the record and calls the renderer
-(`Cp::host_draw`). The renderer itself is unchanged and still reads the Xenos register file.
-- **Still D3D's:** the shader flush (822AED18 patches vertex shaders and tracks what the GPU uses),
-  with the constants before it when both are pending; and draws while recording, with predication or a
-  GPR allocation, over 65,535 indices, or where D3D kicks off a segment.
-- **Coverage, attract races:** ~2,050 indexed draws a frame go direct, ~25 through PM4. BeginVertices
-  (~90-150 a frame) isn't covered; DrawVertices and BeginIndexedVertices are hardly used there.
-- **The same draws:** `ITC_D3D_NATIVE_DRAW=check` draws through PM4 and compares registers 0-4FFF and
-  the draw packet with the record's at each direct draw: 4.2 M draws, 0 differ. Left out of the
-  comparison: 01C4, 0A2F-0A31 and 21F9, which a segment kick-off writes in between and the renderer
-  doesn't read. Not compared: the direct mode's own final images (race frames differ between any two
-  runs); dumped race frames look the same by eye. `ITC_VK_VALIDATION=1` logged nothing in 75 s.
-- **Time** (2x 21:9, 240 limit, MSAA off, 120 s, three interleaved runs each, race frames):
+## Draws without PM4 (2026-12-16, branch d3d-native-draw)
+The aim is one native route with the PM4 emulation deleted, in four steps: 1 all draws, 2 clears,
+resolves and the hub's tiled passes, 3 fences, callbacks and swaps, 4 delete the PM4 decoder, the
+EDRAM overlap code and `ITC_D3D_MIRROR=0`. Until then PM4 is the reference each step is checked
+against. Nothing outside D3D's own functions writes GPU commands (searched the generated code for ring
+pushes and type-3 headers; XGRAPHICS only reads command buffers).
+
+### Step 1: draws (`d3d/direct.rs`, off by default: `ITC_D3D_NATIVE_DRAW=1`)
+- The hooks on DrawVertices, DrawIndexedVertices, BeginVertices and BeginIndexedVertices do D3D's
+  flush themselves: the changed registers, the shaders to load and the draws go into a record in host
+  memory, with a two-dword marker in D3D's ring that keeps the order with what is still PM4. The
+  command processor applies the record and calls the renderer (`Cp::host_draw`), which still reads the
+  Xenos register file.
+- **The shader flush** (822AED18) is rewritten in Rust; D3D's own patch functions (822AE340 for the
+  vertex declaration, 822AEAA0 for the pixel shader's inputs) still run, on a copy or in place.
+- **Also covered:** clip planes, draws over 65,535 indices (split as D3D does), and segment kick-offs
+  (the hook kicks when D3D's ring asks for it or after 2,048 recorded dwords).
+- **Still PM4:** draws with per-tile state (~130-200 a frame in the garage and car shop) and any while
+  a command buffer is recorded. Step 2.
+- **Checking:** `ITC_D3D_NATIVE_DRAW=check` runs our flush, undoes it, lets D3D flush and draw, and
+  compares registers 0-4FFF, the shaders, every draw packet, and D3D's device and shader objects. Left
+  out: what kick-offs write (01C4, 0A2F-0A31, 21F9; the device's ring, segment and fence fields). D3D
+  patches a shader in place once the GPU is done with it; its flush runs after ours, so it sometimes
+  can where we made a copy (~1 in 10,000), counted apart. The microcode loaded is the same.
+
+| checked | draws | differ |
+|---|---|---|
+| attract races, 2x 21:9, 240 | 4.2 M | 0 |
+| story to the first race and back, 2x 21:9, MSAA, 30 | 1.0 M | 0 |
+| the same at 240 (`menu_limit` 30) | 4.2 M | 0 |
+| the same at 4x 21:9, MSAA, 240 | 4.2 M | 0 |
+| free roam (loaded save, Course In), 2x 21:9, 240 | 7.1 M | 0 |
+- **Pictures:** story at 1x, 30 frames/s, frame clock, every 20th frame 400-5400 (menus, garage, race,
+  garage): all 251 byte-identical to one of two PM4 runs. The other PM4 run differs from both in the
+  same 68 frames (the race's random variant).
+- **Time** (attract at 2x 21:9, 240 limit, MSAA off, 120 s, three interleaved runs each, race frames):
 
   | | PM4 | direct |
   |---|---|---|
-  | CP ms per 1,000 draws | 0.750 / 0.703 / 0.751 | 0.698 / 0.688 / 0.689 |
-  | render thread CPU, ms a frame (mean) | 2.90 | 2.89 |
-  | frames at the 240 limit | 99.6-100% | 99.6-99.9% |
+  | CP ms per 1,000 draws | 0.723 / 0.715 / 0.707 | 0.638 / 0.651 / 0.626 |
+  | render thread CPU, ms a frame (mean) | 2.92 | 2.76 |
 
-  About 6% off the CP, ~0.1 ms a race frame, and nothing on the render thread: the same values are
-  copied either way, and the CP's time is in the driver, draw setup and lookups, which don't change.
-- Only attract mode was run: not the story, the hub or free roam.
+  11% less CP time a draw (~0.17 ms a race frame) and 6% less on the render thread.
+- `ITC_VK_VALIDATION=1` logged nothing through the story and the first race (2x 21:9, MSAA).
+- **Not run by any test:** BeginIndexedVertices (the game hasn't called it in these runs) and draws
+  over 65,535 indices (unit test only).
