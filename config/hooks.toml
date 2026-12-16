@@ -23,6 +23,8 @@ hooks = [
     0x822AE1D0, # SetPending_AluConstants
     0x822AED18, # SetPending_Shaders
     0x822AFA58, # D3DDevice_Resolve
+    0x822B6AD8, # StartWorkerQueue
+    0x822B6BF8, # StopWorkerQueue
     0x825BD8F0, # D3DDevice_BeginVertices
     0x825BDDC0, # D3DDevice_BeginIndexedVertices
     0x825BE300, # D3DDevice_DrawVertices

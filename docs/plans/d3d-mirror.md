@@ -131,8 +131,8 @@ pushes and type-3 headers; XGRAPHICS only reads command buffers).
   vertex declaration, 822AEAA0 for the pixel shader's inputs) still run, on a copy or in place.
 - **Also covered:** clip planes, draws over 65,535 indices (split as D3D does), and segment kick-offs
   (the hook kicks when D3D's ring asks for it or after 2,048 recorded dwords).
-- **Still PM4:** draws with per-tile state (~130-200 a frame in the garage and car shop) and any while
-  a command buffer is recorded. Step 2.
+- **Still PM4 after step 1:** draws with per-tile state (~130-200 a frame in the garage and car shop)
+  and any while a command buffer is recorded. Step 2 took the first; the second hasn't come up.
 - **Checking:** `ITC_D3D_NATIVE_DRAW=check` runs our flush, undoes it, lets D3D flush and draw, and
   compares registers 0-4FFF, the shaders, every draw packet, and D3D's device and shader objects. Left
   out: what kick-offs write (01C4, 0A2F-0A31, 21F9; the device's ring, segment and fence fields). D3D
@@ -160,3 +160,46 @@ pushes and type-3 headers; XGRAPHICS only reads command buffers).
 - `ITC_VK_VALIDATION=1` logged nothing through the story and the first race (2x 21:9, MSAA).
 - **Not run by any test:** BeginIndexedVertices (the game hasn't called it in these runs) and draws
   over 65,535 indices (unit test only).
+
+### Step 2: clears, resolves and the hub (`d3d/clear.rs`, `d3d/tiling.rs`, same switch)
+- **The hub** (garage, car shop): D3D records a tiled pass and has a worker thread replay it once a
+  tile. `tiling::begin` already makes it one tile, so StartWorkerQueue (822B6AD8) and StopWorkerQueue
+  (822B6BF8) are hooked to keep the pass in the normal ring and select that tile. A pass of more than
+  one tile would still go through PM4; none came up.
+- **ClearF** (8229FC40) and **Resolve** (822AFA58) are rewritten: D3D's partial flush, its own small
+  shaders and the rectangle go into one record. Records are now parts in order, with draws as parts, so
+  a clear of several targets is one record. The cache and coherency packets a resolve ends with are
+  left out: the command processor did nothing with them.
+- **A hang, also possible in step 1 (1ef9b7d):** with few commands in D3D's ring, vertex allocations
+  that had wrapped to its start could catch up with the GPU's last reported position, and D3D waited
+  forever (seen twice, at story frame ~1430). `direct::kick` now starts the ring over early once the
+  wrapped data passes 128 KB (under 0.1 times a frame in the car shop, 0 elsewhere). Not seen since.
+- **Checking:** as step 1, and for clears and resolves also the registers at the draw itself and the
+  texture object; the rectangle's vertices are compared by content, as each route allocates its own.
+
+| checked (at least) | draws | of them clears and resolves | differ |
+|---|---|---|---|
+| attract races, 240 | 1.0 M | 20,342 | 0 |
+| story to the first race, 1x, 30 | 1.0 M | 38,231 | 0 |
+| story, 240 (`menu_limit` 30) | 4.2 M | 87,232 | 0 |
+| story, 4x, MSAA, 240 | 4.2 M | 87,256 | 0 |
+| free roam (loaded save), 240 | 2.1 M | 40,979 | 0 |
+- **Pictures** (story, 1x, 30 frames/s, frame clock): some direct runs are exactly one frame ahead from
+  the first warning screen on (frames 460-500 byte-identical to the next frame of a normal run); the
+  others are byte-identical in place. 4 of 10 direct runs and none of 9 normal ones did it; in the 4
+  direct and 4 normal runs among them that dumped every frame, none. It also came up before clears and
+  resolves were direct. Taken to be loading finishing a frame sooner; the cause wasn't traced.
+- **Time** (as step 1: attract, 240 limit, 120 s, three interleaved runs each, race frames):
+
+  | | PM4 | direct |
+  |---|---|---|
+  | CP ms per 1,000 draws | 0.782 / 0.773 / 0.778 | 0.704 / 0.694 / 0.706 |
+  | render thread CPU, ms a frame (mean) | 3.00 | 2.82 |
+
+  10% and 6% less, the same as step 1: clears and resolves are only ~30 of a race frame's draws.
+- `ITC_VK_VALIDATION=1` logged nothing through the story and the first race (2x, MSAA).
+- **Not known:** which of Resolve's less common paths (volumes, mip levels, format remaps) these runs
+  reach; they weren't counted one by one.
+- **Still PM4, for step 3:** swaps, fences, waits and segment kick-offs; scissor and window offset
+  writes (2080); and D3D's Swap setting the shader register split twice (822A8A60), which draws 24
+  rectangles each time (8229F680) with zeroed corners, no colour mask and no depth: nothing visible.

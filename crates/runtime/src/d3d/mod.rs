@@ -3,6 +3,7 @@
 //! (`hooks`), `guest` reads D3D's objects out of guest memory. Design and
 //! progress: docs/plans/d3d-mirror.md.
 
+mod clear;
 pub mod direct;
 pub mod guest;
 mod hooks;

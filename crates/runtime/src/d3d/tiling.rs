@@ -11,7 +11,9 @@
 //! `ITC_D3D_TILING=1` keeps the game's tiles.
 
 use super::guest::word;
-use crate::memory::st32;
+use super::direct::{self, Mode, dev};
+use super::state::Orig;
+use crate::memory::{ld8, ld32, st8, st32};
 use abi::PpcContext;
 use std::sync::OnceLock;
 
@@ -58,6 +60,52 @@ pub fn begin(ctx: &mut PpcContext) {
     }
     ctx.r[5] = 1;
     ctx.r[6] = buf as u64;
+}
+
+/// Where the worker queue's list of segments continues and ends.
+const LIST: u32 = 0x32E0;
+const LIST_END: u32 = 0x32E4;
+/// The tile a worker thread selects for a pass of one (SET_BIN_SELECT_LO).
+const SELECT_LO: u32 = 0xC000_6200;
+const ONE_TILE: u32 = 0x8000_0002;
+
+/// StartWorkerQueue(device), from BeginTiling: from here D3D keeps the
+/// segments of the pass, and a worker thread hands them to the GPU once per
+/// tile at EndTiling. With one tile they go to the GPU as they are drawn.
+pub unsafe fn start_queue(ctx: &mut PpcContext, orig: Orig) {
+    let d = ctx.r[3] as u32;
+    unsafe {
+        if direct::mode() != Mode::On || ld32(d + dev::TILES) != 1 {
+            return orig(ctx);
+        }
+        direct::kick_off(ctx, d);
+        // D3D's switch for the extents it has the GPU measure of every draw,
+        // which tell the worker the tiles to draw it in.
+        st8(d + dev::FLAGS, (ld8(d + dev::FLAGS) | 8) & !2);
+        // Begin- and EndTiling mark the list; nobody reads it.
+        static MARKS: OnceLock<u32> = OnceLock::new();
+        let marks = *MARKS.get_or_init(|| crate::heap::alloc(0x40));
+        st32(d + LIST, marks);
+        st32(d + LIST_END, marks + 0x40);
+        let p = ld32(d + dev::RING_PTR);
+        st32(p + 4, SELECT_LO);
+        st32(p + 8, ONE_TILE);
+        st32(d + dev::RING_PTR, p + 8);
+    }
+}
+
+/// StopWorkerQueue(device, tiles, flags), from EndTiling, which has kicked
+/// the last segment off. Returns whether D3D ran out of memory.
+pub unsafe fn stop_queue(ctx: &mut PpcContext, orig: Orig) {
+    let d = ctx.r[3] as u32;
+    unsafe {
+        if ld32(d + dev::QUEUE) != 0 {
+            return orig(ctx);
+        }
+        st32(d + LIST, 0);
+        st32(d + LIST_END, 0);
+        ctx.r[3] = 0;
+    }
 }
 
 #[cfg(test)]

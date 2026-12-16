@@ -125,7 +125,7 @@ hooks! {
         if trace::on() {
             trace::line(format_args!("ClearF flags {:X} rect {} z {} stencil {}", arg(ctx, 1), rect(arg(ctx, 2)), ctx.f[1], arg(ctx, 5)));
         }
-        orig_sub_8229FC40(ctx);
+        super::clear::clear(ctx, orig_sub_8229FC40);
     }
     orig_sub_822A04F8 => fn sub_822A04F8(ctx) {
         // D3DDevice_Clear(device, count, rects, flags, color, z, stencil, edram)
@@ -238,7 +238,15 @@ hooks! {
                 stack_arg(ctx, 10),
             ));
         }
-        orig_sub_822AFA58(ctx);
+        super::clear::resolve(ctx, orig_sub_822AFA58);
+    }
+    orig_sub_822B6AD8 => fn sub_822B6AD8(ctx) {
+        // StartWorkerQueue(device)
+        super::tiling::start_queue(ctx, orig_sub_822B6AD8);
+    }
+    orig_sub_822B6BF8 => fn sub_822B6BF8(ctx) {
+        // StopWorkerQueue(device, tiles, flags) -> out of memory
+        super::tiling::stop_queue(ctx, orig_sub_822B6BF8);
     }
     orig_sub_825BD8F0 => fn sub_825BD8F0(ctx) {
         // D3DDevice_BeginVertices(device, primitive, count, stride)
