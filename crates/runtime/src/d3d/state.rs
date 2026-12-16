@@ -43,7 +43,7 @@ fn check() -> bool {
 }
 
 /// Runs of set bits, MSB first: (first bit, length).
-fn runs(mut mask: u64) -> impl Iterator<Item = (u32, u32)> {
+pub fn runs(mut mask: u64) -> impl Iterator<Item = (u32, u32)> {
     let mut pos = 0;
     std::iter::from_fn(move || {
         if mask == 0 {

@@ -220,6 +220,10 @@ pub struct Cp {
     waited: Duration,
     /// The last frame's busy time (ms).
     pub last_busy_ms: f64,
+    /// `ITC_D3D_NATIVE_DRAW=check`: what the next draw should be.
+    check_draw: Option<Box<(Vec<u32>, DrawPacket)>>,
+    /// Draws compared, and those that differed.
+    checked: (u64, u64),
 }
 
 impl Default for Cp {
@@ -320,6 +324,8 @@ impl Cp {
             busy: Duration::ZERO,
             waited: Duration::ZERO,
             last_busy_ms: 0.0,
+            check_draw: None,
+            checked: (0, 0),
         }
     }
 
@@ -685,7 +691,16 @@ impl Cp {
                 };
                 self.write_register(host, regs::VGT_DRAW_INITIATOR, initiator);
                 let packet = draw::decode_packet(initiator, words);
+                if let Some(c) = self.check_draw.take() {
+                    self.check_host_draw(*c, &packet);
+                }
                 self.draw(packet);
+            }
+            // Only with the experiment on: otherwise an unknown opcode.
+            crate::d3d::direct::OPCODE if crate::d3d::direct::mode() != crate::d3d::direct::Mode::Off => {
+                let pos = r.read();
+                r.skip(count - 1);
+                self.host_draw(pos);
             }
             op::IM_LOAD => {
                 let (addr_type, start_size) = (r.read(), r.read());
@@ -782,6 +797,60 @@ impl Cp {
         for i in 0..n {
             let v = r.read();
             self.write_register(host, base + i, v);
+        }
+    }
+
+    /// A draw the D3D hook recorded (`d3d::direct`): its registers, then the
+    /// draw, without PM4.
+    fn host_draw(&mut self, pos: u32) {
+        use crate::d3d::direct;
+        let rec = direct::record(pos);
+        let (initiator, check) = (rec[1], rec[4] != 0);
+        let packet = draw::decode_packet(initiator, &rec[2..4]);
+        let mut regs = if check { self.regs.clone() } else { std::mem::take(&mut self.regs) };
+        let mut at = direct::HEADER;
+        while at < rec.len() {
+            let (n, base) = (rec[at] >> 16, rec[at] & 0xFFFF);
+            let words = &rec[at + 1..][..n as usize];
+            regs[base as usize..][..n as usize].copy_from_slice(words);
+            if !check {
+                self.bump_consts(base, base + n);
+            }
+            at += 1 + n as usize;
+        }
+        regs[regs::VGT_DRAW_INITIATOR as usize] = initiator;
+        direct::done(pos, rec.len());
+        if check {
+            self.check_draw = Some(Box::new((regs, packet)));
+            return;
+        }
+        self.regs = regs;
+        // The draw packet is predicated (tiled passes); the state isn't.
+        if self.bin_mask & self.bin_select != 0 {
+            self.draw(packet);
+        }
+    }
+
+    /// Check mode: the registers and packet D3D's own commands gave.
+    fn check_host_draw(&mut self, want: (Vec<u32>, DrawPacket), packet: &DrawPacket) {
+        self.checked.0 += 1;
+        // Not draw state: what D3D's segment kick-off between the marker and
+        // its draw writes (COHER_*, the event initiator, 01C4).
+        const OTHER: [usize; 5] = [0x1C4, 0xA2F, 0xA30, 0xA31, 0x21F9];
+        let diff: Vec<String> = (0..0x5000)
+            .filter(|&i| self.regs[i] != want.0[i] && !OTHER.contains(&i))
+            .take(8)
+            .map(|i| format!("{i:04X}: {:08X} vs {:08X}", want.0[i], self.regs[i]))
+            .collect();
+        let same = packet.indices == want.1.indices && packet.initiator == want.1.initiator;
+        if !diff.is_empty() || !same {
+            self.checked.1 += 1;
+            if self.checked.1 <= 20 {
+                tracing::warn!("[gpu] direct draw differs (frame {}): registers {}; draw {:?} vs {packet:?}", self.frames + 1, diff.join(", "), want.1);
+            }
+        }
+        if self.checked.0.is_power_of_two() && self.checked.0 >= 1024 {
+            tracing::info!("[gpu] direct draws checked: {}, {} differ", self.checked.0, self.checked.1);
         }
     }
 

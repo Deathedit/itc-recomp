@@ -147,6 +147,7 @@ hooks! {
         }
         orig_sub_822A08A0(ctx);
         trace::next_frame();
+        super::direct::end_frame(trace::frame());
         if crate::loader::frame_clock() {
             crate::loader::tick_frame_clock(trace::frame());
         }
@@ -243,6 +244,7 @@ hooks! {
         if trace::on() {
             trace::draw(arg(ctx, 2));
         }
+        super::direct::other(0);
         orig_sub_825BD8F0(ctx);
     }
     orig_sub_825BDDC0 => fn sub_825BDDC0(ctx) {
@@ -250,6 +252,7 @@ hooks! {
         if trace::on() {
             trace::draw(arg(ctx, 4));
         }
+        super::direct::other(1);
         orig_sub_825BDDC0(ctx);
     }
     orig_sub_825BE300 => fn sub_825BE300(ctx) {
@@ -257,6 +260,7 @@ hooks! {
         if trace::on() {
             trace::draw(arg(ctx, 3));
         }
+        super::direct::other(2);
         orig_sub_825BE300(ctx);
     }
     orig_sub_825BE708 => fn sub_825BE708(ctx) {
@@ -264,7 +268,7 @@ hooks! {
         if trace::on() {
             trace::draw(arg(ctx, 4));
         }
-        orig_sub_825BE708(ctx);
+        super::direct::draw_indexed(ctx, orig_sub_825BE708, orig_sub_822AE1D0, orig_sub_822AED18);
     }
     orig_sub_825BEB80 => fn sub_825BEB80(ctx) {
         // D3DDevice_SetPredication(device, mask)

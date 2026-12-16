@@ -114,3 +114,30 @@ mirror-off run are byte-identical; the other mirror-off run matches up to frame 
   17-29). Memory: the hub's target grows from 256 to 720 rows (10 → 29 MB at 1x, ~250 → ~700 MB
   with depth at 4x).
 
+## Draws without PM4: an experiment (2026-12-16)
+`ITC_D3D_NATIVE_DRAW=1` (off by default, `d3d/direct.rs`): D3DDevice_DrawIndexedVertices no longer
+writes its state and draw packet into D3D's ring. The hook puts the changed registers and the draw in
+a record in host memory, and only a two-dword marker in the ring, which keeps the order with
+everything still going through PM4. The command processor applies the record and calls the renderer
+(`Cp::host_draw`). The renderer itself is unchanged and still reads the Xenos register file.
+- **Still D3D's:** the shader flush (822AED18 patches vertex shaders and tracks what the GPU uses),
+  with the constants before it when both are pending; and draws while recording, with predication or a
+  GPR allocation, over 65,535 indices, or where D3D kicks off a segment.
+- **Coverage, attract races:** ~2,050 indexed draws a frame go direct, ~25 through PM4. BeginVertices
+  (~90-150 a frame) isn't covered; DrawVertices and BeginIndexedVertices are hardly used there.
+- **The same draws:** `ITC_D3D_NATIVE_DRAW=check` draws through PM4 and compares registers 0-4FFF and
+  the draw packet with the record's at each direct draw: 4.2 M draws, 0 differ. Left out of the
+  comparison: 01C4, 0A2F-0A31 and 21F9, which a segment kick-off writes in between and the renderer
+  doesn't read. Not compared: the direct mode's own final images (race frames differ between any two
+  runs); dumped race frames look the same by eye. `ITC_VK_VALIDATION=1` logged nothing in 75 s.
+- **Time** (2x 21:9, 240 limit, MSAA off, 120 s, three interleaved runs each, race frames):
+
+  | | PM4 | direct |
+  |---|---|---|
+  | CP ms per 1,000 draws | 0.750 / 0.703 / 0.751 | 0.698 / 0.688 / 0.689 |
+  | render thread CPU, ms a frame (mean) | 2.90 | 2.89 |
+  | frames at the 240 limit | 99.6-100% | 99.6-99.9% |
+
+  About 6% off the CP, ~0.1 ms a race frame, and nothing on the render thread: the same values are
+  copied either way, and the CP's time is in the driver, draw setup and lookups, which don't change.
+- Only attract mode was run: not the story, the hub or free roam.
