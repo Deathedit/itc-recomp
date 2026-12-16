@@ -24,9 +24,11 @@ if [[ ${1:-} != --inside ]]; then
         printf '{"default":[{"type":"insecureAcceptAnything"}]}' >"$out/policy.json"
         podman pull --signature-policy "$out/policy.json" "$image"
     fi
-    exec podman run --rm \
+    podman run --rm \
         -v "$root:/src:ro" -v "$out/home:/build-home" -v "$out/target:/target" -v "$out/dist:/dist" \
         "$image" bash /src/scripts/steamrt/build.sh --inside
+    echo "the game: $out/dist/itc"
+    exit
 fi
 
 # In the container. /src is the repository, so no path of this machine ends
@@ -50,4 +52,4 @@ install /target/release/itc /target/release/itc-shaderpack /dist/
 # Nothing but the C library, and no symbol newer than the runtime's 2.31.
 needed=$(readelf -d /dist/itc | sed -n 's/.*NEEDED.*\[\(.*\)\]/\1/p' | grep -vE '^(libc|libm|libdl|libpthread|librt|libgcc_s|ld-linux-x86-64)\.so' || true)
 [[ -z $needed ]] || { echo "unexpected libraries: $needed" >&2; exit 1; }
-echo "built /dist/itc, needs $(readelf -V /dist/itc | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)"
+echo "built, needs $(readelf -V /dist/itc | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)"
