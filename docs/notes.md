@@ -1592,3 +1592,29 @@ draws them every frame.
   attract race at 4x: the expected 5-6 targets dropped each time, no mixed-scale passes, and no
   validation errors from the switch (`ITC_VK_VALIDATION=1`). That run's only errors were the frame
   dump's host copy at 4x 21:9: see the Left list. Overlay and settings tests cover the new rows.
+
+## Flipbook textures above 30: the blinking intro signs (2026-12-16)
+- **The report:** in the story's first race intro (the EMPEROR shot), the red no-entry signs flashed
+  far too fast at 240 and looked right at 30.
+- **What it is:** the sign texture is a 16-frame flipbook (64x64, fmt 19, 0C990000 + 0xC000·i), one
+  frame per 30 fps frame. It is driven by the track's flipbook table (scene+0x424, 33 entries on this
+  track), and sub_82146AC0 steps each entry once per game frame: a tick +1, the next frame at its
+  start, a reset past the length. All in frames, so at 240 every flipbook on the track ran 8x fast.
+- **How it was found** (tools in docs/framerate.md):
+  - `ITC_TEX_TRACE` showed the sign draw's texture moving on one step every frame at 30 and at 240.
+  - `ITC_FETCH_TRACE` gave the D3D texture objects: an array of 0x34-byte objects. The only pointers
+    to them were in the per-frame draw-record ring.
+  - The ring watch (`ITC_FETCH_TRACE_RING`) caught the store in sub_82146BD0, which gets the texture
+    from a virtual call after a lookup in scene+0x1B4 (sub_82146B80): the flipbook entry's current frame.
+  - Matching every changing word against the known frame sequence (`ITC_PERIOD_SCAN` period 0) was
+    a dead end: the game frame counter and world clock fit too, by coincidence.
+- **The fix:** two `[[insn]]` sites:
+  - the length load (rule `flipbook`, (x+1)·k−1);
+  - the next start load (`mul`).
+  The first try scaled only the length and crashed at race start at 240. Entries start unstarted
+  (frame 255, tick 255), and the first step resets them only if 255 > length; a long entry (length
+  ≥ 32 at k = 8) then stayed at frame 255, and the draw setup's lookup returned null. The `flipbook`
+  rule makes that first tick 255·k as well.
+- **Checks:** the sign's frames hold for exactly 8 game frames at 240 (186 of them in the run) and 2 at
+  60. The 1-frame runs left (86 at both rates) are the intro's black cuts, which the limiter caps at
+  30. No crash at 240 or 60; nothing is patched at 30. The flipbook rule has a unit test.

@@ -102,6 +102,8 @@ issues).
       times the step is the frame, any k ≥ 1
     - `car`: r3 is a car; its step fields are rewritten for k (no rescale of the instruction)
     - `frame`: no rescale; marks the game's frame tick
+    - `flipbook`: (x+1)·k−1, a flipbook entry's length (a cycle is length + 1 frames); an unstarted
+      entry's tick 255 becomes 255·k first (see the race sites)
 
     Integers round to nearest, and a non-zero value stays non-zero.
 - At 30 nothing is patched and no hook is installed: the generated calls go to an empty default. The
@@ -135,6 +137,24 @@ issues).
     - floats with a constant delta;
     - millisecond clocks (+33/34).
   - With count 2, it lists every word that moved by such a step in that one frame.
+- **Finding what times a texture** (the flipbook below was found this way):
+  - `ITC_TEX_TRACE=base,...` (hex): per frame, which of those texture bases draws fetched (renderer
+    side). `ITC_TEX_MEMO=0` too, or a texture used earlier in the frame is skipped.
+  - `ITC_FETCH_TRACE=base,...`: when D3D flushes a fetch constant with one of those bases, the slot and
+    guest back chain; for the first 6 also the texture object on the slot (device + 0x3000 + 4·slot)
+    and the words pointing at it.
+  - `ITC_FETCH_TRACE_RING=lo-hi`: at the first hit, for 3 frames, the code that stores a pointer within
+    16 texture objects of it into that range (the draw-record ring is about 40100000-40700000). This is
+    the write watch's range mode (`watch_write::arm_range`): every store into the range faults, and
+    only stores leaving a word in the value range are recorded.
+- **`ITC_FIND=frame[-last/step]:value[/mask],...` or `lo-hi`:** at those game frames, every writable
+  word (scan ranges and physical allocations) with that value, then two levels of words pointing into
+  the 0x100 bytes before each hit. The heap layout differs run to run, so addresses only hold within
+  one run.
+- **`ITC_PERIOD_SCAN=from:count:period[:file]`:** over count frames, the words whose values repeat with
+  that period (and change); period 0 writes every changing word with its values, for offline matching
+  against a known per-frame sequence.
+- **`ITC_DUMP_NO_IMAGES=1`** (with `ITC_DUMP_RESOLVES`): the draw trace lines without the images.
 - **`ITC_FRAMERATE_SKIP=addr,...`:** leaves those `[[insn]]` sites alone (bisecting).
 - **`ITC_FRAMERATE_SWITCH=rate@frame,...`:** changes the rate once that many frames have been
   presented, as the overlay does (testing live changes).
@@ -201,6 +221,12 @@ the scripted first race); it times contacts.
 | 821631A4 `lfs 1/30` (826193A4) | sub_82163140: the finish time's sub-frame part (1 − remaining / m per frame) × 1/30 × 1000 ms | div |
 | 8261710C (.data 1/30) | ×1/30 in sub_82127200/82127300/82127480/821279E8/82127B90 (angle/vector rates → per-frame steps, under the race-level update), and the unused global 826C5D58 (initialiser 825D9888) | div (data) |
 | 82617730 (.data 1/30) | sub_82145CA8 (per car of the race manager 826D82F4): 1/30 × 1/3.6 / length × speed, the track fraction per frame | div (data) |
+
+### Race, flipbook textures
+| site | what | rule |
+|---|---|---|
+| 82146AC0 `lwz r11,0xC(r3)` | sub_82146AC0, one flipbook entry {count, frame +4, tick +8, length +0xC, starts +0x10+4i, then (?, texture id) pairs}: the tick goes up 1 a frame, the frame moves on at the next start, both reset once the tick is past the length. Called for every entry of the track's table (scene+0x424) by sub_82146B20, once a frame from sub_820F6068. Lookups: sub_82146B80 (scene+0x1B4) → texture id → sub_82597118, in the draw setup sub_82146BD0 and sub_82148658. The race intro's blinking no-entry signs are a 16-frame, 1-frame-each entry (8x too fast at 240 before). Entries start unstarted (frame 255, tick 255) and the first step resets them when 255 > length; with only the length scaled, a long entry stayed at frame 255 and the lookup returned null (a crash at race start at 240) | flipbook |
+| 82146AFC `lwzx r10,r10,r3` | the same: the next frame's start | mul |
 
 ### Menus, UI, input
 | site | what | rule |

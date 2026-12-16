@@ -32,10 +32,20 @@ mod imp {
     static CHAINS: [[AtomicU32; 4]; SLOTS] = [const { [const { AtomicU32::new(0) }; 4] }; SLOTS];
     static COUNTS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
     static OTHER: AtomicU64 = AtomicU64::new(0);
+    /// Range mode (`arm_range`): host pages [RLO, RHI) are watched as one,
+    /// and only stores leaving a big-endian word in [VLO, VHI] are recorded.
+    static RLO: AtomicUsize = AtomicUsize::new(0);
+    static RHI: AtomicUsize = AtomicUsize::new(0);
+    static VLO: AtomicU32 = AtomicU32::new(0);
+    static VHI: AtomicU32 = AtomicU32::new(0);
+    static RARMED: AtomicBool = AtomicBool::new(false);
+    static RSEEN: AtomicU64 = AtomicU64::new(0);
 
     thread_local! {
         /// The page this thread opened for one instruction (0: none).
         static STEPPING: Cell<usize> = const { Cell::new(0) };
+        /// Range mode: the faulting address, pc and chain, recorded after the step.
+        static RPEND: Cell<(usize, usize, [u32; 4])> = const { Cell::new((0, 0, [0; 4])) };
     }
 
     unsafe fn chain(idx: usize, sig: libc::c_int, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
@@ -83,8 +93,27 @@ mod imp {
     extern "C" fn on_segv(sig: libc::c_int, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
         unsafe {
             let addr = (*info).si_addr() as usize;
-            let n = NWATCH.load(Ordering::Acquire);
             let page = addr & !4095;
+            if !uctx.is_null() && RARMED.load(Ordering::Acquire) && addr >= RLO.load(Ordering::Relaxed) && addr < RHI.load(Ordering::Relaxed) {
+                while BUSY.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+                    core::hint::spin_loop();
+                }
+                let uc = uctx as *mut libc::ucontext_t;
+                let pc = (*uc).uc_mcontext.gregs[libc::REG_RIP as usize] as usize;
+                let ctx = crate::kernel::thread::current_ctx_if_any();
+                let mut chain = [0u32; 4];
+                if !ctx.is_null() {
+                    for (k, a) in crate::debug::back_chain((*ctx).lr as u32, (*ctx).r[1] as u32, 3).into_iter().take(4).enumerate() {
+                        chain[k] = a;
+                    }
+                }
+                RPEND.with(|c| c.set((addr, pc, chain)));
+                libc::mprotect(page as *mut _, 4096, libc::PROT_READ | libc::PROT_WRITE);
+                STEPPING.with(|s| s.set(page));
+                (*uc).uc_mcontext.gregs[libc::REG_EFL as usize] |= 0x100;
+                return;
+            }
+            let n = NWATCH.load(Ordering::Acquire);
             if uctx.is_null() || !(0..n).any(|w| PAGE[w].load(Ordering::Relaxed) == page) {
                 chain(0, sig, info, uctx);
                 return;
@@ -127,6 +156,19 @@ mod imp {
             STEPPING.with(|s| s.set(0));
             let uc = uctx as *mut libc::ucontext_t;
             (*uc).uc_mcontext.gregs[libc::REG_EFL as usize] &= !0x100;
+            let (addr, pc, chain) = RPEND.with(|c| c.replace((0, 0, [0; 4])));
+            if addr != 0 {
+                let w = u32::from_be(core::ptr::read_unaligned((addr & !3) as *const u32));
+                RSEEN.fetch_add(1, Ordering::Relaxed);
+                if w >= VLO.load(Ordering::Relaxed) && w <= VHI.load(Ordering::Relaxed) {
+                    record(WATCHES - 1, pc, chain);
+                }
+                if RARMED.load(Ordering::Acquire) {
+                    libc::mprotect(page as *mut _, 4096, libc::PROT_READ);
+                }
+                BUSY.store(false, Ordering::Release);
+                return;
+            }
             libc::mprotect(page as *mut _, 4096, libc::PROT_READ);
             BUSY.store(false, Ordering::Release);
         }
@@ -175,6 +217,45 @@ mod imp {
         tracing::info!("[watch-write] #{w}: watching {guest:08X} (+{len:X})");
     }
 
+    pub fn arm_range(guest_lo: u32, guest_hi: u32, vlo: u32, vhi: u32) {
+        let lo = crate::memory::host(guest_lo) as usize & !4095;
+        let hi = (crate::memory::host(guest_hi) as usize + 4095) & !4095;
+        RLO.store(lo, Ordering::Relaxed);
+        RHI.store(hi, Ordering::Relaxed);
+        VLO.store(vlo, Ordering::Relaxed);
+        VHI.store(vhi, Ordering::Relaxed);
+        GUEST[WATCHES - 1].store(guest_lo, Ordering::Relaxed);
+        unsafe {
+            if !INSTALLED.swap(true, Ordering::AcqRel) {
+                for (idx, (sig, h)) in [(libc::SIGSEGV, on_segv as *const () as usize), (libc::SIGTRAP, on_trap as *const () as usize)].into_iter().enumerate() {
+                    let mut sa: libc::sigaction = core::mem::zeroed();
+                    sa.sa_sigaction = h;
+                    sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_NODEFER;
+                    libc::sigemptyset(&mut sa.sa_mask);
+                    let old = (*core::ptr::addr_of_mut!(OLD))[idx].as_mut_ptr();
+                    libc::sigaction(sig, &sa, old);
+                }
+                spawn_reporter();
+            }
+            RARMED.store(true, Ordering::Release);
+            libc::mprotect(lo as *mut _, hi - lo, libc::PROT_READ);
+        }
+        tracing::info!("[watch-write] range {guest_lo:08X}-{guest_hi:08X}, values {vlo:08X}-{vhi:08X}");
+    }
+
+    pub fn disarm_range() {
+        if !RARMED.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        while BUSY.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+        let (lo, hi) = (RLO.load(Ordering::Relaxed), RHI.load(Ordering::Relaxed));
+        unsafe { libc::mprotect(lo as *mut _, hi - lo, libc::PROT_READ | libc::PROT_WRITE) };
+        BUSY.store(false, Ordering::Release);
+        tracing::info!("[watch-write] range off after {} stores", RSEEN.load(Ordering::Relaxed));
+    }
+
     fn spawn_reporter() {
         let bias = load_bias();
         let _ = std::thread::Builder::new().name("watch-write".into()).spawn(move || loop {
@@ -198,6 +279,20 @@ mod imp {
 }
 
 use std::sync::Mutex;
+
+/// Range mode (debug; Linux x86-64 only): records stores into guest
+/// `[lo, hi)` that leave a word in `[vlo, vhi]`, until `disarm_range`.
+pub fn arm_range(lo: u32, hi: u32, vlo: u32, vhi: u32) {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    imp::arm_range(lo, hi, vlo, vhi);
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = (lo, hi, vlo, vhi);
+}
+
+pub fn disarm_range() {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    imp::disarm_range();
+}
 
 static PENDING: Mutex<Vec<(Vec<u32>, u32, u64)>> = Mutex::new(Vec::new());
 

@@ -133,7 +133,8 @@ impl Renderer {
             r.control.color_clear,
             r.control.depth_clear
         );
-        if src.is_depth() {
+        // `ITC_DUMP_NO_IMAGES=1`: the trace lines only.
+        if src.is_depth() || std::env::var("ITC_DUMP_NO_IMAGES").is_ok_and(|v| v != "0") {
             return;
         }
         let (sx, sy) = (x0, y0);

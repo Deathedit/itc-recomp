@@ -106,6 +106,27 @@ rule = "mul"
 addr = 0x8211D4F4
 rule = "div"
 
+# ---- race: flipbook textures (the intro's blinking no-entry signs) ----
+
+# sub_82146AC0 (one flipbook entry, from sub_82146B20 for each entry of the
+# track's table at scene+0x424, once a frame from sub_820F6068): entry
+# {count, frame +4, tick +8, length +0xC, frame starts +0x10+4i}. The tick
+# goes up by 1 a frame; the frame moves on when the tick reaches the next
+# start, and both reset after the length. The textures come from
+# sub_82146B80 (scene+0x1B4) in the draw setup sub_82146BD0. Length and
+# starts are 30 fps frames: rescaled where they're loaded, the starts x k
+# and the length (x + 1) x k - 1 (a cycle is length + 1 frames: rule
+# "flipbook"). The track data starts an entry unstarted (frame 255, tick
+# 255), and the first step resets it when 255 > length; the flipbook rule
+# also makes that tick 255 x k, so the test is the same at any rate.
+[[insn]]
+addr = 0x82146AC0
+rule = "flipbook"
+
+[[insn]]
+addr = 0x82146AFC
+rule = "mul"
+
 # ---- screen fades (all menus, scene changes) ----
 
 # sub_8209D038(frames r3, colour r4.., layer r7): fade in over r3 frames

@@ -2601,6 +2601,7 @@ impl Renderer {
         let base = (regs::SHADER_CONSTANT_FETCH_00_0 + slot * 6) as usize;
         let words: [u32; 6] = regs[base..base + 6].try_into().unwrap();
         let t = TextureFetch::decode(&words);
+        tex_trace(self.frame, t.base);
         if t.kind != 2 {
             return Ok(None);
         }
@@ -4571,6 +4572,27 @@ fn push_textures(push: &ash::khr::push_descriptor::Device, cmd: vk::CommandBuffe
     }
     if n > 0 {
         unsafe { push.cmd_push_descriptor_set(cmd, vk::PipelineBindPoint::GRAPHICS, layout, xenos::binding::TEX_SET, &writes[..n]) };
+    }
+}
+
+/// `ITC_TEX_TRACE=base,...` (hex, debug): logs once per frame which of
+/// those texture bases draws fetched.
+fn tex_trace(frame: u64, base: u32) {
+    static BASES: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    static SEEN: std::sync::Mutex<(u64, Vec<u32>)> = std::sync::Mutex::new((0, Vec::new()));
+    let bases = BASES.get_or_init(|| std::env::var("ITC_TEX_TRACE").unwrap_or_default().split(',').filter_map(|v| u32::from_str_radix(v.trim(), 16).ok()).collect());
+    if bases.is_empty() {
+        return;
+    }
+    let mut g = SEEN.lock().unwrap();
+    if g.0 != frame {
+        if !g.1.is_empty() {
+            tracing::info!("[tex-trace] frame {}: {:08X?}", g.0, g.1);
+        }
+        *g = (frame, Vec::new());
+    }
+    if bases.contains(&base) && !g.1.contains(&base) {
+        g.1.push(base);
     }
 }
 

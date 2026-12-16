@@ -200,6 +200,12 @@ pub enum Rule {
     /// No rescale: the game's frame tick (scene manager, main thread), used
     /// by the frame probe.
     Frame,
+    /// A flipbook entry's length (sub_82146AC0, r3 the entry): (x + 1)·k - 1,
+    /// as the entry restarts once its tick is past the length (a cycle of
+    /// length + 1 frames). The track data starts each entry unstarted (frame
+    /// 255, tick 255): the first step resets it when 255 > length. That tick
+    /// is made 255·k first, so the test stays 255 > length at any rate.
+    Flipbook,
 }
 
 impl Rule {
@@ -216,6 +222,7 @@ impl Rule {
             "car" => Rule::Car,
             "step_mul" => Rule::StepMul,
             "frame" => Rule::Frame,
+            "flipbook" => Rule::Flipbook,
             _ => return None,
         })
     }
@@ -225,6 +232,7 @@ impl Rule {
             Rule::Div => x / k,
             Rule::Div2 => x / (k * k),
             Rule::Mul => x * k,
+            Rule::Flipbook => (x + 1.0) * k - 1.0,
             Rule::Pow => x.powf(1.0 / k),
             Rule::Lerp => 1.0 - (1.0 - x).powf(1.0 / k),
             Rule::Interval => {
@@ -734,6 +742,15 @@ unsafe extern "C-unwind" fn insn_hook(ctx: &mut PpcContext, addr: u32) {
     if site.rule == Rule::Car {
         return unsafe { set_car_step(ctx.r[3] as u32, k) };
     }
+    if site.rule == Rule::Flipbook {
+        let e = ctx.r[3] as u32;
+        unsafe {
+            use crate::memory::{ld32, st32};
+            if ld32(e + 4) == 255 && ld32(e + 8) == 255 {
+                st32(e + 8, Rule::Mul.apply_i(255, k) as u32);
+            }
+        }
+    }
     if let Some(r) = site.reg {
         let r = r as usize;
         if r < 32 {
@@ -905,6 +922,9 @@ mod tests {
         assert_eq!(Rule::Div.apply_i(1, 4.0), 1, "a non-zero count stays non-zero");
         assert_eq!(Rule::Interval.apply_i(2, 2.0), 1);
         assert_eq!(Rule::Interval.apply_i(2, 1.0), 2);
+        // A 16-frame flipbook (length 15): 16·k frames a cycle.
+        assert_eq!(Rule::Flipbook.apply_i(15, 1.0), 15);
+        assert_eq!(Rule::Flipbook.apply_i(15, 8.0), 127);
         let p = Rule::Pow.apply_f(0.81, 2.0);
         assert!((p - 0.9).abs() < 1e-12);
         let l = Rule::Lerp.apply_f(0.19, 2.0);
