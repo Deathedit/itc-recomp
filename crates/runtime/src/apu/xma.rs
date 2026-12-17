@@ -16,10 +16,10 @@
 //!
 //! The registers are plain memory to the guest and the HAL writes one bit
 //! per context, several in a row to the same register, so polling them
-//! would lose commands. On Linux the register page (0x7FEA1000) is closed:
-//! each guest access faults, the page opens for that one instruction
-//! (single-stepped with the trap flag) and the register writes are taken
-//! as commands; reads see the hardware's state. Elsewhere (or with
+//! would lose commands. On Linux and Windows the register page (0x7FEA1000)
+//! is closed: each guest access faults, the page opens for that one
+//! instruction (single-stepped with the trap flag) and the register writes
+//! are taken as commands; reads see the hardware's state. Elsewhere (or with
 //! ITC_XMA_POLL=1) the decoder thread polls the registers each millisecond.
 //!
 //! A context's layout and the frame walk follow MX vs ATV Alive's runtime
@@ -57,7 +57,7 @@ const RATES: [u32; 4] = [24000, 32000, 44100, 48000];
 /// Guest address of context 0 (in the physical heap).
 static ARRAY: AtomicU32 = AtomicU32::new(0);
 
-// The hardware's state, also touched from the signal handler (atomics only).
+// The hardware's state, also touched from the fault handler (atomics only).
 static ENABLED: [AtomicBool; CONTEXT_COUNT as usize] = [const { AtomicBool::new(false) }; CONTEXT_COUNT as usize];
 static CLEAR: [AtomicBool; CONTEXT_COUNT as usize] = [const { AtomicBool::new(false) }; CONTEXT_COUNT as usize];
 static KICKS: AtomicU64 = AtomicU64::new(0);
@@ -77,7 +77,7 @@ static WRITES: [AtomicU64; WRITE_LOG] = [const { AtomicU64::new(0) }; WRITE_LOG]
 static WRITES_N: AtomicU32 = AtomicU32::new(0);
 
 
-/// A register write from the guest (signal handler or poller): commands
+/// A register write from the guest (fault handler or poller): commands
 /// act at once.
 fn on_write(reg: u32, value: u32) {
     let n = WRITES_N.fetch_add(1, Ordering::Relaxed) as usize;
@@ -134,15 +134,18 @@ fn fill_page(page: *mut u32) {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "linux", target_os = "windows"), target_arch = "x86_64"))]
 mod trap {
     //! The register page closed; a fault on it runs the instruction once with
     //! the page open (trap flag), then takes what it wrote.
+    //!
+    //! The page is open to every thread meanwhile: two at the same register
+    //! at the same moment can lose a command. The HAL's accesses don't overlap
+    //! (the log's counts: 3 faults per kick, as many locks as kicks).
     use super::*;
+    use crate::platform::{Access, protect};
     use std::cell::Cell;
 
-    static OLD_SEGV: Mutex<Option<libc::sigaction>> = Mutex::new(None);
-    static mut OLD: [core::mem::MaybeUninit<libc::sigaction>; 2] = [core::mem::MaybeUninit::uninit(), core::mem::MaybeUninit::uninit()];
     static INSTALLED: AtomicBool = AtomicBool::new(false);
     /// One instruction at a time has the page open.
     static BUSY: AtomicBool = AtomicBool::new(false);
@@ -158,47 +161,38 @@ mod trap {
         memory::host(PAGE) as *mut u32
     }
 
-    unsafe fn chain(idx: usize, sig: libc::c_int, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
-        unsafe {
-            let old = (*core::ptr::addr_of!(OLD))[idx].assume_init_ref();
-            if old.sa_flags & libc::SA_SIGINFO != 0 && old.sa_sigaction > 1 {
-                let h: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) = core::mem::transmute(old.sa_sigaction);
-                h(sig, info, uctx);
-            } else if old.sa_sigaction > 1 {
-                let h: extern "C" fn(libc::c_int) = core::mem::transmute(old.sa_sigaction);
-                h(sig);
-            } else {
-                let mut dfl: libc::sigaction = core::mem::zeroed();
-                dfl.sa_sigaction = libc::SIG_DFL;
-                libc::sigaction(sig, &dfl, core::ptr::null_mut());
-                if sig == libc::SIGTRAP {
-                    libc::raise(sig);
-                }
-            }
+    /// A fault at host address `addr`. True: the page is open, run the
+    /// instruction again with the trap flag set. False: not our page.
+    fn on_fault(addr: usize) -> bool {
+        let page = page_host() as usize;
+        if addr < page || addr >= page + 4096 {
+            return false;
         }
-    }
-
-    extern "C" fn on_segv(sig: libc::c_int, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
+        while BUSY.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+        protect(PAGE, 4096, Access::ReadWrite);
         unsafe {
-            let addr = (*info).si_addr() as usize;
-            let page = page_host() as usize;
-            if addr < page || addr >= page + 4096 || uctx.is_null() {
-                chain(0, sig, info, uctx);
-                return;
-            }
-            while BUSY.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-                core::hint::spin_loop();
-            }
-            libc::mprotect(page as *mut _, 4096, libc::PROT_READ | libc::PROT_WRITE);
             // Writes that slipped in while another instruction had it open.
             take_writes();
             fill_page(page as *mut u32);
             core::ptr::copy_nonoverlapping(page as *const u32, core::ptr::addr_of_mut!(BEFORE) as *mut u32, 1024);
-            STEPPING.with(|s| s.set(true));
-            FAULTS.fetch_add(1, Ordering::Relaxed);
-            let uc = uctx as *mut libc::ucontext_t;
-            (*uc).uc_mcontext.gregs[libc::REG_EFL as usize] |= 0x100;
         }
+        STEPPING.with(|s| s.set(true));
+        FAULTS.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// The instruction ran (a trap): takes what it wrote, closes the page.
+    /// True: clear the trap flag and go on. False: not our trap.
+    fn on_step() -> bool {
+        if !STEPPING.with(|s| s.replace(false)) {
+            return false;
+        }
+        unsafe { take_writes() };
+        protect(PAGE, 4096, Access::None);
+        BUSY.store(false, Ordering::Release);
+        true
     }
 
     /// Register writes: dwords that changed from BEFORE.
@@ -220,39 +214,13 @@ mod trap {
         }
     }
 
-    extern "C" fn on_trap(sig: libc::c_int, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
-        unsafe {
-            if !STEPPING.with(|s| s.get()) || uctx.is_null() {
-                chain(1, sig, info, uctx);
-                return;
-            }
-            STEPPING.with(|s| s.set(false));
-            let uc = uctx as *mut libc::ucontext_t;
-            (*uc).uc_mcontext.gregs[libc::REG_EFL as usize] &= !0x100;
-            take_writes();
-            libc::mprotect(page_host() as *mut _, 4096, libc::PROT_NONE);
-            BUSY.store(false, Ordering::Release);
-        }
-    }
-
     pub fn install() -> bool {
         unsafe {
             fill_page(page_host());
             core::ptr::copy_nonoverlapping(page_host() as *const u32, core::ptr::addr_of_mut!(BEFORE) as *mut u32, 1024);
-            for (idx, (sig, h)) in [(libc::SIGSEGV, on_segv as *const () as usize), (libc::SIGTRAP, on_trap as *const () as usize)].into_iter().enumerate() {
-                let mut sa: libc::sigaction = core::mem::zeroed();
-                sa.sa_sigaction = h;
-                sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_NODEFER;
-                libc::sigemptyset(&mut sa.sa_mask);
-                let old = (*core::ptr::addr_of_mut!(OLD))[idx].as_mut_ptr();
-                if libc::sigaction(sig, &sa, old) != 0 {
-                    return false;
-                }
-            }
-            let _ = &OLD_SEGV;
-            if libc::mprotect(page_host() as *mut _, 4096, libc::PROT_NONE) != 0 {
-                return false;
-            }
+        }
+        if !sys::install() || !protect(PAGE, 4096, Access::None) {
+            return false;
         }
         INSTALLED.store(true, Ordering::Release);
         true
@@ -260,6 +228,103 @@ mod trap {
 
     pub fn installed() -> bool {
         INSTALLED.load(Ordering::Acquire)
+    }
+
+    #[cfg(target_os = "linux")]
+    mod sys {
+        use super::{on_fault, on_step};
+
+        static mut OLD: [core::mem::MaybeUninit<libc::sigaction>; 2] = [core::mem::MaybeUninit::uninit(), core::mem::MaybeUninit::uninit()];
+
+        unsafe fn chain(idx: usize, sig: libc::c_int, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
+            unsafe {
+                let old = (*core::ptr::addr_of!(OLD))[idx].assume_init_ref();
+                if old.sa_flags & libc::SA_SIGINFO != 0 && old.sa_sigaction > 1 {
+                    let h: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) = core::mem::transmute(old.sa_sigaction);
+                    h(sig, info, uctx);
+                } else if old.sa_sigaction > 1 {
+                    let h: extern "C" fn(libc::c_int) = core::mem::transmute(old.sa_sigaction);
+                    h(sig);
+                } else {
+                    let mut dfl: libc::sigaction = core::mem::zeroed();
+                    dfl.sa_sigaction = libc::SIG_DFL;
+                    libc::sigaction(sig, &dfl, core::ptr::null_mut());
+                    if sig == libc::SIGTRAP {
+                        libc::raise(sig);
+                    }
+                }
+            }
+        }
+
+        extern "C" fn on_segv(sig: libc::c_int, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
+            unsafe {
+                if uctx.is_null() || !on_fault((*info).si_addr() as usize) {
+                    chain(0, sig, info, uctx);
+                    return;
+                }
+                let uc = uctx as *mut libc::ucontext_t;
+                (*uc).uc_mcontext.gregs[libc::REG_EFL as usize] |= 0x100;
+            }
+        }
+
+        extern "C" fn on_trap(sig: libc::c_int, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
+            unsafe {
+                if uctx.is_null() || !on_step() {
+                    chain(1, sig, info, uctx);
+                    return;
+                }
+                let uc = uctx as *mut libc::ucontext_t;
+                (*uc).uc_mcontext.gregs[libc::REG_EFL as usize] &= !0x100;
+            }
+        }
+
+        pub fn install() -> bool {
+            for (idx, (sig, h)) in [(libc::SIGSEGV, on_segv as *const () as usize), (libc::SIGTRAP, on_trap as *const () as usize)].into_iter().enumerate() {
+                unsafe {
+                    let mut sa: libc::sigaction = core::mem::zeroed();
+                    sa.sa_sigaction = h;
+                    sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_NODEFER;
+                    libc::sigemptyset(&mut sa.sa_mask);
+                    let old = (*core::ptr::addr_of_mut!(OLD))[idx].as_mut_ptr();
+                    if libc::sigaction(sig, &sa, old) != 0 {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    mod sys {
+        use super::{on_fault, on_step};
+        use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_SINGLE_STEP};
+        use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
+
+        const CONTINUE_EXECUTION: i32 = -1;
+        const CONTINUE_SEARCH: i32 = 0;
+
+        /// Every exception of the process passes here: only faults on our
+        /// page and the steps after them are taken.
+        unsafe extern "system" fn on_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
+            let (rec, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+            match rec.ExceptionCode {
+                EXCEPTION_ACCESS_VIOLATION if rec.NumberParameters >= 2 && on_fault(rec.ExceptionInformation[1]) => {
+                    context.EFlags |= 0x100;
+                    CONTINUE_EXECUTION
+                }
+                EXCEPTION_SINGLE_STEP if on_step() => {
+                    context.EFlags &= !0x100;
+                    CONTINUE_EXECUTION
+                }
+                _ => CONTINUE_SEARCH,
+            }
+        }
+
+        /// In front of the handlers there are (the platform's fault reporter).
+        pub fn install() -> bool {
+            unsafe { !AddVectoredExceptionHandler(1, Some(on_exception)).is_null() }
+        }
     }
 }
 
@@ -280,7 +345,7 @@ fn poll_registers() {
 }
 
 fn trapped() -> bool {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "linux", target_os = "windows"), target_arch = "x86_64"))]
     return trap::installed();
     #[allow(unreachable_code)]
     false
@@ -298,7 +363,7 @@ pub fn init() {
     ARRAY.store(a, Ordering::Release);
     fill_page(memory::host(PAGE) as *mut u32);
     let poll = std::env::var("ITC_XMA_POLL").is_ok_and(|v| v != "0");
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "linux", target_os = "windows"), target_arch = "x86_64"))]
     if !poll && !trap::install() {
         tracing::warn!("[xma] can't trap the register page; polling it (commands may be lost)");
     }
@@ -860,9 +925,9 @@ fn decoder_thread() {
             let s = std::mem::take(&mut *STATS.lock().unwrap());
             let allocated = CONTEXTS.lock().unwrap().iter().filter(|c| c.allocated).count();
             let enabled = ENABLED.iter().filter(|e| e.load(Ordering::Relaxed)).count();
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(any(target_os = "linux", target_os = "windows"), target_arch = "x86_64"))]
             let faults = trap::FAULTS.swap(0, Ordering::Relaxed);
-            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            #[cfg(not(all(any(target_os = "linux", target_os = "windows"), target_arch = "x86_64")))]
             let faults = 0;
             if allocated != 0 || faults != 0 {
                 tracing::info!(
@@ -926,6 +991,55 @@ guest_import! {
 }
 
 guest_import! { pub fn XMAReleaseContext(c: u32) -> u32 { release_context(c); 0 } }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "windows"), target_arch = "x86_64"))]
+mod trap_tests {
+    use super::*;
+
+    /// Commands in a row to one register, which polling would lose, then
+    /// from several threads taking turns. Contexts 256-319: no other test's.
+    #[test]
+    fn every_register_write_is_taken() {
+        memory::init().unwrap();
+        static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        assert!(*ONCE.get_or_init(trap::install));
+        let reg = |r: u32| REGISTERS + r * 4;
+        // The HAL's stores are byte-reversed (stwbrx): host order in memory.
+        let write = |r: u32, v: u32| unsafe { (memory::host(reg(r)) as *mut u32).write_volatile(v.to_le()) };
+        let enabled = |g: u32| (0..32).map(|b| (ENABLED[(g * 32 + b) as usize].load(Ordering::SeqCst) as u32) << b).sum::<u32>();
+        for b in 0..32 {
+            write(REG_KICK + 8, 1 << b);
+        }
+        assert_eq!(enabled(8), u32::MAX);
+        for b in (0..32).step_by(2) {
+            write(REG_LOCK + 8, 1 << b);
+        }
+        assert_eq!(enabled(8), 0xAAAA_AAAA);
+        // A command register reads as 0, the context array as set up.
+        let read = |r: u32| u32::from_le(unsafe { (memory::host(reg(r)) as *const u32).read_volatile() });
+        assert_eq!(read(REG_KICK + 8), 0);
+        assert_eq!(read(REG_CONTEXT_ARRAY), memory::physical(ARRAY.load(Ordering::Relaxed)));
+        let turn = Mutex::new(());
+        std::thread::scope(|s| {
+            for t in 0..8u32 {
+                let turn = &turn;
+                s.spawn(move || {
+                    for b in 0..4 {
+                        for r in [REG_KICK, REG_LOCK, REG_KICK] {
+                            let _t = turn.lock().unwrap();
+                            write(r + 9, 1 << (t * 4 + b));
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(enabled(9), u32::MAX);
+        for g in [8, 9] {
+            write(REG_LOCK + g, u32::MAX);
+            assert_eq!(enabled(g), 0);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
