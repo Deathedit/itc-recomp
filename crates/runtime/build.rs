@@ -1,5 +1,9 @@
-// The run header's git hash: `git rev-parse --short HEAD` (+ "-dirty").
+// The run header's git hash: `git rev-parse --short HEAD` (+ "-dirty"), and
+// on Windows the game's icon on itc.exe (build_icon.rs).
 use std::process::Command;
+
+#[path = "build_icon.rs"]
+mod icon;
 
 fn git(args: &[&str]) -> Option<String> {
     let out = Command::new("git").args(args).output().ok()?;
@@ -16,4 +20,8 @@ fn main() {
         println!("cargo:rerun-if-changed={dir}/index");
     }
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build_icon.rs");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        icon::embed();
+    }
 }

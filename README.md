@@ -37,6 +37,10 @@ cargo build --release --features itc-runtime/bundled-sdl
 target\release\itc-shaderpack game
 target\release\itc game
 ```
-SDL3 is built in, so `itc.exe` needs no DLL beside it. The first cargo run warns that the `guest-NN` profiles match
+SDL3 is built in, so `itc.exe` needs no DLL beside it. It has the game's icon, taken from `game\default.xex` when
+it's built, and no console window: started from a terminal it prints there (PowerShell gives the prompt back at once;
+the log is in `itc.log`), and errors at startup show in a message box. Started without a game folder, as from
+Explorer, it runs from the nearest folder above it that has `game\default.xex`, so `target\release\itc.exe` finds
+the repository. The first cargo run warns that the `guest-NN` profiles match
 no packages; that goes away. Don't set `RUSTFLAGS`: it replaces the flags in `.cargo/config.toml`, and the game
 breaks without them. See `docs/plans/windows.md`.

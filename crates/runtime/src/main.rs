@@ -12,6 +12,12 @@
 //!   --autopress            press START / A on port 0 every 3 s (test runs past the title)
 //!   --record FILE          record port 0 (per presented frame) to FILE
 //!   --replay FILE          play FILE back on port 0
+//!
+//! On Windows a release build opens no console window; started from a
+//! terminal it prints there. The log is in `itc.log` (--log-dir).
+
+// Windows, release: a Windows program, not a console one (platform::attach_console).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use itc_runtime::kernel::thread;
 use itc_runtime::{debug, imports, loader, log, memory, platform, runtime};
@@ -21,6 +27,8 @@ use std::time::Duration;
 
 struct Args {
     game: PathBuf,
+    /// No GAME_DIR given (the default, `game`).
+    default_game: bool,
     headless: bool,
     seconds: Option<f64>,
     trace_imports: bool,
@@ -38,6 +46,7 @@ struct Args {
 fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         game: PathBuf::from("game"),
+        default_game: true,
         headless: false,
         seconds: None,
         trace_imports: false,
@@ -72,6 +81,7 @@ fn parse_args() -> Result<Args, String> {
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
             s if !positional => {
                 a.game = s.into();
+                a.default_game = false;
                 positional = true;
             }
             s => return Err(format!("unexpected argument {s}")),
@@ -80,20 +90,48 @@ fn parse_args() -> Result<Args, String> {
     Ok(a)
 }
 
+/// Without a GAME_DIR and no `game` here (itc.exe started from Explorer or a
+/// shortcut, in its own folder): runs from the nearest folder above the
+/// program that has `game/default.xex`, such as the repository for
+/// `target/release/itc`. The relative defaults (`user`, the logs) follow.
+fn find_game_dir() {
+    if std::path::Path::new("game/default.xex").exists() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    if let Some(dir) = exe.ancestors().skip(1).find(|d| d.join("game/default.xex").is_file()) {
+        let _ = std::env::set_current_dir(dir);
+    }
+}
+
+/// Ends the program for an error found before or while starting the game.
+fn fail(text: &str) -> ! {
+    platform::show_error(text);
+    log::flush();
+    std::process::exit(1);
+}
+
 fn main() {
+    platform::attach_console();
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
             if !e.is_empty() {
                 eprintln!("itc: {e}");
+                platform::show_error(&format!("itc: {e}"));
             }
             eprintln!("{}", include_str!("main.rs").lines().take_while(|l| l.starts_with("//!")).map(|l| l.trim_start_matches("//! ").trim_start_matches("//!")).collect::<Vec<_>>().join("\n"));
             std::process::exit(2);
         }
     };
+    if args.default_game {
+        find_game_dir();
+    }
     let _ = std::fs::create_dir_all(&args.log_dir);
     if let Err(e) = log::init(&args.log_dir, args.quiet) {
-        eprintln!("itc: can't open the logs in {}: {e:#}", args.log_dir.display());
+        let text = format!("itc: can't open the logs in {}: {e:#}", args.log_dir.display());
+        eprintln!("{text}");
+        platform::show_error(&text);
         std::process::exit(1);
     }
     tracing::info!(
@@ -105,8 +143,7 @@ fn main() {
 
     if let Err(e) = memory::init() {
         tracing::error!("[memory] {e:#}");
-        log::flush();
-        std::process::exit(1);
+        fail(&format!("Can't set up the game's memory: {e:#}"));
     }
     imports::TRACE_ALL.store(args.trace_imports, Ordering::Relaxed);
     imports::set_breaks(&args.breaks);
@@ -122,8 +159,8 @@ fn main() {
         Ok(l) => l,
         Err(e) => {
             tracing::error!("[loader] {e:#}");
-            log::flush();
-            std::process::exit(1);
+            let dir = std::env::current_dir().map(|d| d.join(&args.game)).unwrap_or_else(|_| args.game.clone());
+            fail(&format!("Can't load {}: {e:#}\n\nThe game's files go in {}.", xex.display(), dir.display()));
         }
     };
     if args.dump_imports {

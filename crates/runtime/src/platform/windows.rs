@@ -152,6 +152,39 @@ pub fn debugger_attached() -> bool {
     unsafe { IsDebuggerPresent() != 0 }
 }
 
+/// Nowhere for messages to go but a message box (`show_error`).
+static NO_CONSOLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Release builds are Windows programs, without a console of their own
+/// (main.rs). Started from a terminal, the log lines go to that terminal's
+/// console; started from Explorer there's none, and output that wasn't
+/// redirected goes nowhere: errors are shown in a message box then.
+pub fn attach_console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetConsoleWindow, GetStdHandle, STD_ERROR_HANDLE};
+    unsafe {
+        if !GetConsoleWindow().is_null() {
+            return; // a console program (debug builds), or attached already
+        }
+        let stderr = GetStdHandle(STD_ERROR_HANDLE);
+        let redirected = !stderr.is_null() && stderr != INVALID_HANDLE_VALUE;
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 && !redirected {
+            NO_CONSOLE.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// An error that ends the program, for someone who can't see the log: a
+/// message box when there's no console (`attach_console`).
+pub fn show_error(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    if !NO_CONSOLE.load(Ordering::Relaxed) {
+        return;
+    }
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (text, title) = (wide(text), wide("Import Tuner Challenge"));
+    unsafe { MessageBoxW(core::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+}
+
 pub fn breakpoint() {
     if debugger_attached() {
         unsafe { windows_sys::Win32::System::Diagnostics::Debug::DebugBreak() }

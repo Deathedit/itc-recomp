@@ -185,6 +185,12 @@ pub fn module_base(pc: usize) -> Option<usize> {
 }
 
 /// Ends the process now, without running destructors under live threads.
+/// Windows only (a release build has no console of its own).
+pub fn attach_console() {}
+
+/// Windows only: a message box when there's no console.
+pub fn show_error(_text: &str) {}
+
 pub fn exit_now(code: i32) -> ! {
     unsafe { libc::_exit(code) }
 }

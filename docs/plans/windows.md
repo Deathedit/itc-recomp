@@ -29,6 +29,10 @@ The game builds and runs natively on Windows: menus, races, sound, high resoluti
     `ITC_XMA_POLL=1`.
 - **Shared present (`gpu/vk/share.rs`):** an NT handle (`VK_KHR_external_memory_win32`) instead of an fd. An import
   doesn't own the handle, so it's closed afterwards. `ITC_SHARED_PRESENT=0` goes back to copies through host memory.
+- **The exe:** the game's icon, from the title image in the XEX's XDBF, built into a `.res` file by
+  `crates/runtime/build_icon.rs` (16-64 px; no icon if the XEX isn't there at build time). Release builds are Windows
+  programs (`windows_subsystem`): `platform::attach_console` prints to the terminal they were started from, and
+  `platform::show_error` shows startup errors in a message box when there is none. Debug builds keep their console.
 - **Linux only, compiled out:** `game/watch_write.rs` (ITC_WATCH_WRITE, ITC_FETCH_TRACE_RING range mode) and the
   `/proc` readers (`overlay/stats.rs` has Windows versions).
 

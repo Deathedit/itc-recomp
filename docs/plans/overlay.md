@@ -80,7 +80,9 @@ small marked hooks elsewhere (`// overlay hook`).
 | Music, Effects | `apu::set_category_volume` (XAudio's voice categories 1 and 0; the game reads them back via the change mask) |
 | Controller mapping, Keyboard bindings | SOON, as in the design |
 
-`ITC_VOLUME*` set in the environment override the stored volumes at startup.
+`ITC_VOLUME*` set in the environment override the stored volumes at startup. Checked 2026-12-17 from the mix: Music at 0
+silences the title music, Effects at 0 the intro's sounds, Master scales the output; the game polls the change mask
+every audio frame, so a change applies at once.
 
 ## Achievements
 
