@@ -192,8 +192,13 @@ pub fn set_achievements(list: Vec<Achievement>) {
 
 /// XUserWriteAchievements (XAM message 0xB0025) and the debug env.
 pub fn unlock_achievement(id: u16) {
+    unlock_achievement_from(id, true);
+}
+
+/// An unlock with a toast or without (one earned before, found in a save).
+pub fn unlock_achievement_from(id: u16, toast: bool) {
     let now = now_ms();
-    with(|o| o.achievements.unlock(id, now));
+    with(|o| o.achievements.unlock(id, now, toast));
 }
 
 /// A game swap (command processor thread).

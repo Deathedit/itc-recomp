@@ -533,11 +533,21 @@ Design → code map, settings wiring and stats sources: `docs/plans/overlay.md`.
   (Off / Compact / Full). Settings persist to `<user>/settings.toml`.
 - Achievements: XDBF resource `555307EE` in default.xex: **27 achievements, 1000 G** (ids 2-28; id 2
   "Bloodhound", defeat the rival). String tables are namespace 3 (not 5 as some docs say); names end in
-  `\n` (trimmed). Unlocks: XAPILIB XUserWriteAchievements = `XMsgStartIORequest(0xFB, 0xB0025,
-  {count, ptr})`, entries `{user u32, id u32}` (no XamUserWriteAchievements import). Stored per profile in
-  `<user>/achievements/<XUID>.toml`. The committed `save_after_first_race.txt` flow (wins the first
-  battle, saves) sends no 0xB0025: the first battle unlocks nothing; only 0xB0006 / 0x7001A appear.
-  `ITC_UNLOCK_ACHIEVEMENT=2,5@900` unlocks for testing (toast + list + file).
+  `\n` (trimmed). Unlocks: XAPILIB XUserWriteAchievements = `XMsgStartIORequest(0xFB, 0xB0008,
+  {count, ptr})` (sub_82294E58), entries `{user u32, id u32}` (no XamUserWriteAchievements import).
+  **Until 2026-12-17 `xam.rs` listened to 0xB0025, which is XSessionWriteStats** (sub_825766E0: session,
+  XUID, views; leaderboards), so no unlock from the game ever reached the overlay. Stored per profile in
+  `<user>/achievements/<XUID>.toml`. `ITC_UNLOCK_ACHIEVEMENT=2,5@900` unlocks for testing (toast + list + file).
+- **How the game awards them** (sub_82290788 judges, sub_82290A30 sends one XUserWriteAchievements per
+  earned id; table 82011FB8 = {mode, id} x 27): mode 0 the 15 rivals (ids 2-16), mode 1 the 8 time attacks
+  (17-24: the course just raced, *(826D82E8)+0x17BC, against the targets at 82012090), mode 2 the Xbox Live
+  wins (25-28: 1, 10, 50, 100). Callers: after a race (82164664, mode 1) and online (82264D2C, mode 2).
+  **Nothing calls it with mode 0 here**, so how the game itself awards a rival is still open.
+- **Rivals from the save** (`game/save_achievements.rs`): `TXR_DATA_1` is the game data block (*826C5B58)
+  byte for byte (58 of 58 words compared after a load), and a rival is beaten when the halfword at
+  `0x199FA + rival * 0xC` isn't 0 (sub_82290698). Each whole read or write of the save applies the game's
+  rival lists (id 9 needs nine rivals, 13 three, the rest one) and unlocks what it shows: quietly at a load,
+  with a toast at a save. The user's save (file dated 2024-09-04): ids 2-8, 120 G.
 - Rendering: the window blits the game frame, then one render pass draws the overlay's quads (one atlas,
   premultiplied, WGSL → naga; naga 30 spells push constants `var<immediate>`). Frame dumps use the CPU
   raster of the same list; `ITC_OVERLAY=stats[:compact|full],panel[=settings|achievements],toast` forces

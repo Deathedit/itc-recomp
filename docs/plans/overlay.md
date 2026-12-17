@@ -94,9 +94,11 @@ every audio frame, so a change applies at once.
   namespace 3 the string tables per locale (`XSTR`). **27 achievements, 1000 gamerscore**: 15 rivals
   (Bloodhound … King Speed, "???"; 8 of them secret), 8 time attacks, 4 Xbox Live wins.
 - Unlocks: the game has no XamUserWriteAchievements import; XAPILIB's XUserWriteAchievements sends
-  XGI message **0xB0025** through `XMsgStartIORequest(0xFB, …)` with `{count, XUSER_ACHIEVEMENT*}`
-  (`{user index, id}` each). The wrapper is sub_825766E0, called from game code at 821495D0,
-  8214EA8C, 8214EBE4 and 82292C70. `xam.rs` hands each id to `overlay::unlock_achievement`.
+  XGI message **0xB0008** through `XMsgStartIORequest(0xFB, …)` with `{count, XUSER_ACHIEVEMENT*}`
+  (`{user index, id}` each). The wrapper is sub_82294E58, called only from sub_82290A30. `xam.rs`
+  hands each id to `overlay::unlock_achievement`. (0xB0025, once taken for this, is XSessionWriteStats.)
+- Rival achievements are also read from the save whenever the game loads or writes it
+  (`game/save_achievements.rs`, notes.md "Rivals from the save"): earned before, they show without toasts.
 - Persisted in `<user>/achievements/<XUID:016X>.toml` (`[[unlocked]] id, name, time`).
 - The list shows the real 64x64 icon (resampled to the slot) once unlocked, a lock before, "?" for
   secret ones ("Hidden achievement / Keep racing to reveal this one."); descriptions are the

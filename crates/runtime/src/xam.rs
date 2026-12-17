@@ -829,9 +829,11 @@ guest_import! {
 
 guest_import! {
     pub fn XMsgStartIORequest(app: u32, msg: u32, ov: u32, buffer: u32, size: u32) -> u32 {
-        // XGI (app 0xFB) 0xB0025, XUserWriteAchievements: {count, XUSER_ACHIEVEMENT*}
-        // with {user index, achievement id} entries (the overlay records them).
-        if app == 0xFB && msg == 0xB_0025 && buffer >= 0x10000 && size >= 8 {
+        // XGI (app 0xFB) 0xB0008, XUserWriteAchievements (sub_82294E58): {count,
+        // XUSER_ACHIEVEMENT*} with {user index, achievement id} entries (the
+        // overlay records them). 0xB0025 is XSessionWriteStats (sub_825766E0:
+        // session, XUID, views), leaderboards: nothing to do offline.
+        if app == 0xFB && msg == 0xB_0008 && buffer >= 0x10000 && size >= 8 {
             let (count, list) = unsafe { (ld32(buffer), ld32(buffer + 4)) };
             for i in 0..count.min(64) {
                 let (user, id) = unsafe { (ld32(list + i * 8), ld32(list + i * 8 + 4)) };

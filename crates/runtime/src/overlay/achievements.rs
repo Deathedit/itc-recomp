@@ -165,7 +165,8 @@ impl Achievements {
 
     /// Unlocks an achievement: records it and queues a toast. False when
     /// unknown or already unlocked.
-    pub fn unlock(&mut self, id: u16, now_ms: u64) -> bool {
+    /// Unlocks `id` (once), with a toast if `toast`.
+    pub fn unlock(&mut self, id: u16, now_ms: u64, toast: bool) -> bool {
         let Some(a) = self.get(id) else {
             tracing::warn!("[overlay] unlock of unknown achievement {id}");
             return false;
@@ -174,11 +175,13 @@ impl Achievements {
             return false;
         }
         let (name, points) = (a.name.clone(), a.gamerscore);
-        tracing::info!("[overlay] achievement unlocked: {id} \"{name}\" ({points} G)");
+        tracing::info!("[overlay] achievement unlocked: {id} \"{name}\" ({points} G){}", if toast { "" } else { ", from the save, no toast" });
         let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         self.unlocked.insert(id, time);
         self.save();
-        self.toasts.push(Toast { id, name, points }, now_ms);
+        if toast {
+            self.toasts.push(Toast { id, name, points }, now_ms);
+        }
         true
     }
 

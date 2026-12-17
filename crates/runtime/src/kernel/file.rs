@@ -363,6 +363,10 @@ fn io(handle: u32, event: u32, apc: u32, apc_ctx: u32, iosb: u32, buf: u32, len:
     if !write && f.read_only {
         disc_time(n);
     }
+    // The game's save: the overlay's rival achievements.
+    if s == 0 && n as usize == crate::game::save_achievements::SAVE_LEN {
+        crate::game::save_achievements::on_file_io(&f.guest_path, unsafe { memory::slice(buf, n as usize) }, write);
+    }
     complete(iosb, s, n);
     signal_event(event);
     queue_completion(apc, apc_ctx, iosb);
