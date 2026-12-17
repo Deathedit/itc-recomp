@@ -1,13 +1,13 @@
 //! The title's XDBF (SPA) resource in the real default.xex: achievements,
-//! strings and icons. Game directory: env ITC_GAME, default
-//! /home/deathedit/Desktop/itc-recomp/game (skipped when absent).
+//! strings and icons. Game directory: env ITC_GAME, default the
+//! repository's `game` (skipped when absent).
 
 use std::path::PathBuf;
 use xex::Xex;
 use xex::xdbf::Xdbf;
 
 fn xex_path() -> Option<PathBuf> {
-    let dir = PathBuf::from(std::env::var("ITC_GAME").unwrap_or_else(|_| "/home/deathedit/Desktop/itc-recomp/game".into()));
+    let dir = std::env::var_os("ITC_GAME").map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../game"), PathBuf::from);
     let p = dir.join("default.xex");
     if p.is_file() {
         Some(p)

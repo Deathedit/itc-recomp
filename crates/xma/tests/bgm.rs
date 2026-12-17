@@ -1,7 +1,7 @@
 //! Decodes the game's XMA wave banks (when the game data is present) and
 //! checks the output looks like audio.
 //!
-//! Game directory: env ITC_GAME, default /home/deathedit/Desktop/itc-recomp/game.
+//! Game directory: env ITC_GAME, default the repository's `game`.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -9,10 +9,7 @@ use std::time::Instant;
 use xma::{Decoder, FRAME_SAMPLES, frames, xwb};
 
 fn game_dir() -> Option<PathBuf> {
-    let dir = PathBuf::from(
-        std::env::var("ITC_GAME")
-            .unwrap_or_else(|_| "/home/deathedit/Desktop/itc-recomp/game".into()),
-    );
+    let dir = std::env::var_os("ITC_GAME").map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../game"), PathBuf::from);
     if dir.join("DATA/AUDIO").is_dir() {
         Some(dir)
     } else {

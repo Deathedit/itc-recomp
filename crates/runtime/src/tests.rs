@@ -7,7 +7,11 @@ use crate::{heap, loader, runtime};
 use abi::guest_import;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-pub const GAME_XEX: &str = "/home/deathedit/Desktop/itc-recomp/game/default.xex";
+/// The game's default.xex: in env ITC_GAME, default the repository's `game`.
+pub fn game_xex() -> std::path::PathBuf {
+    let dir = std::env::var_os("ITC_GAME").map_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../game"), Into::into);
+    dir.join("default.xex")
+}
 
 static HITS: AtomicU32 = AtomicU32::new(0);
 static ARG: AtomicU32 = AtomicU32::new(0);
@@ -87,12 +91,13 @@ fn unmapped_call_is_reported() {
 
 #[test]
 fn loads_the_real_xex() {
-    if !std::path::Path::new(GAME_XEX).exists() {
-        eprintln!("skipped: no {GAME_XEX}");
+    let xex = game_xex();
+    if !xex.exists() {
+        eprintln!("skipped: no {}", xex.display());
         return;
     }
     runtime::test_init();
-    let l = loader::load(std::path::Path::new(GAME_XEX)).unwrap();
+    let l = loader::load(&xex).unwrap();
     assert_eq!(l.base, 0x8200_0000);
     assert_eq!(l.entry, 0x8229_6C80);
     assert_eq!(l.stack_size, 0x40000);

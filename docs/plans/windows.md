@@ -7,8 +7,6 @@ The game builds and runs natively on Windows: menus, races, sound, high resoluti
 - **240 at 3x and 21:9:** done headless with the vertex cache (see Speed), now on by default on both systems
   (checked on Linux: `windows-linux-check.md`, section 4). Still to try in a window.
 - **Not tried:** AMD and Intel drivers, gamepads, Windows 11, full screen, a long session.
-- The runtime tests that load the game's XEX skip themselves: `GAME_XEX` in `crates/runtime/src/tests.rs` is a fixed
-  Linux path.
 
 ## How it differs from Linux
 - **Compiler flags:** the `[target.x86_64-pc-windows-msvc]` section of `.cargo/config.toml` has the same LLVM flags.
@@ -38,7 +36,8 @@ The game builds and runs natively on Windows: menus, races, sound, high resoluti
 - **Clean clone:** the README's steps work from a Developer PowerShell in about 90 s. `generated\` and `shaders.pack`
   are byte-identical to the ones made on Linux.
 - **Tests:** `cargo test --release --features itc-runtime/bundled-sdl` passes, the trap's and the write tracking's
-  included.
+  included. The tests that read the game's files find them in the repository's `game` folder (or
+  `ITC_GAME`).
 - **Story script** (`scripts/autopress/throttle_first_race.txt`, 190 s): through the first race to the garage, no
   faults, no skipped draws. In PowerShell set each variable with `$env:NAME = "value"` first.
 - **Sound:** 187.5 frames/s through WASAPI, no underruns, as many XMA locks as kicks, no decode errors.
