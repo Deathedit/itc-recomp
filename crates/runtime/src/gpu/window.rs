@@ -6,6 +6,7 @@
 
 use super::cp::{Frame, Presented};
 use super::vk::present::{self as shared, GpuFrame};
+use super::vk::share;
 use crate::input::{self, Pad, buttons};
 use anyhow::{Context, Result, anyhow};
 use ash::vk;
@@ -43,9 +44,9 @@ pub struct Window {
     /// ITC_DUMP_WINDOW: copies of the presented image (overlay included).
     dump: Option<crate::overlay::vk::WindowDump>,
     family: u32,
-    /// VK_KHR_external_memory_fd and this device's UUIDs: the renderer's
+    /// Memory import (`vk::share`) and this device's UUIDs: the renderer's
     /// present images can be imported when they match its own.
-    memory_fd: bool,
+    share: bool,
     uuids: ([u8; 16], [u8; 16]),
     /// Imported present images by slot id, with the present count they were
     /// last used at.
@@ -143,10 +144,10 @@ impl Window {
         let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
         let exts = unsafe { instance.enumerate_device_extension_properties(physical)? };
         let has = |n: &CStr| exts.iter().any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) } == n);
-        let memory_fd = has(ash::khr::external_memory_fd::NAME) && std::env::var("ITC_SHARED_PRESENT").map_or(true, |v| v != "0");
+        let share = share::wanted(has);
         let mut dev_exts = vec![ash::khr::swapchain::NAME.as_ptr()];
-        if memory_fd {
-            dev_exts.push(ash::khr::external_memory_fd::NAME.as_ptr());
+        if share {
+            dev_exts.push(share::EXTENSION.as_ptr());
         }
         let uuids = shared::physical_uuids(&instance, physical);
         let device = unsafe {
@@ -194,7 +195,7 @@ impl Window {
             overlay: None,
             dump: crate::overlay::vk::WindowDump::from_env(),
             family,
-            memory_fd,
+            share,
             uuids,
             imports: Default::default(),
             import_failed: false,
@@ -380,7 +381,7 @@ impl Window {
     /// Imports `g`'s present image if needed. False: show it through host
     /// memory.
     fn import(&mut self, g: &GpuFrame) -> bool {
-        if self.import_failed || !self.memory_fd {
+        if self.import_failed || !self.share {
             return false;
         }
         if g.shared_uuids() != Some(self.uuids) {
@@ -414,20 +415,11 @@ impl Window {
         }
     }
 
-    /// No fds, so `memory_fd` is false and nothing gets here.
-    #[cfg(not(unix))]
-    fn import_image(&self, _g: &GpuFrame) -> Result<Imported> {
-        Err(anyhow!("present images are only shared through fds"))
-    }
-
-    #[cfg(unix)]
     fn import_image(&self, g: &GpuFrame) -> Result<Imported> {
         let e = g.export()?;
-        // The import owns the handle only if it succeeds.
-        let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(e.fd) };
         let d = &self.device;
         unsafe {
-            let mut ext = vk::ExternalMemoryImageCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+            let mut ext = vk::ExternalMemoryImageCreateInfo::default().handle_types(share::HANDLE_TYPE);
             let image = d.create_image(&shared::image_info(g.width, g.height).push_next(&mut ext), None)?;
             let req = d.get_image_memory_requirements(image);
             let ty = match memory_type(&self.instance, self.physical, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) {
@@ -437,16 +429,9 @@ impl Window {
                     return Err(err);
                 }
             };
-            let mut import = vk::ImportMemoryFdInfoKHR::default()
-                .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD)
-                .fd(std::os::fd::AsRawFd::as_raw_fd(&fd));
             let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-            match d.allocate_memory(
-                &vk::MemoryAllocateInfo::default().allocation_size(e.size).memory_type_index(ty).push_next(&mut import).push_next(&mut dedicated),
-                None,
-            ) {
+            match share::import(d, e.handle, vk::MemoryAllocateInfo::default().allocation_size(e.size).memory_type_index(ty).push_next(&mut dedicated)) {
                 Ok(memory) => {
-                    std::mem::forget(fd);
                     if let Err(err) = d.bind_image_memory(image, memory, 0) {
                         d.destroy_image(image, None);
                         d.free_memory(memory, None);
@@ -456,7 +441,7 @@ impl Window {
                 }
                 Err(err) => {
                     d.destroy_image(image, None);
-                    Err(err.into())
+                    Err(err)
                 }
             }
         }

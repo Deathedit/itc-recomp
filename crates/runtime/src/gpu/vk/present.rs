@@ -3,7 +3,7 @@
 //! command processor.
 //!
 //! A frame goes to a present slot. When the device can export memory
-//! (VK_KHR_external_memory_fd), the slot is a device-local image the window's
+//! (`vk::share`), the slot is a device-local image the window's
 //! own Vulkan device imports and blits from (same GPU: no copies through
 //! host memory). The host-visible copy is made only for whoever reads the
 //! frame on the CPU (tests, frame dumps, a window that can't import):
@@ -82,7 +82,7 @@ pub struct Export {
     /// The slot's id: the same image for every frame with this id.
     pub id: u64,
     /// An OPAQUE_FD handle to the image's memory (the import owns it).
-    pub fd: i32,
+    pub handle: super::share::Handle,
     pub size: u64,
 }
 
@@ -98,7 +98,7 @@ pub struct GpuFrame {
     host: bool,
     /// The image was written (and released to an external queue family).
     shared: bool,
-    memory_fd: Option<ash::khr::external_memory_fd::Device>,
+    share: Option<super::share::Device>,
     uuids: ([u8; 16], [u8; 16]),
 }
 
@@ -127,7 +127,7 @@ impl GpuFrame {
     /// The renderer's device and driver UUIDs, if this frame's image can be
     /// imported (another device may only if its UUIDs match).
     pub fn shared_uuids(&self) -> Option<([u8; 16], [u8; 16])> {
-        (self.shared && self.memory_fd.is_some()).then_some(self.uuids)
+        (self.shared && self.share.is_some()).then_some(self.uuids)
     }
 
     /// The slot's id (imports are cached by it).
@@ -137,11 +137,10 @@ impl GpuFrame {
 
     /// A new handle to the image's memory, for an import.
     pub fn export(&self) -> Result<Export> {
-        let (Some(fd_fn), Some(img)) = (self.memory_fd.as_ref(), self.slot.image.as_ref()) else {
+        let (Some(share), Some(img)) = (self.share.as_ref(), self.slot.image.as_ref()) else {
             return Err(anyhow!("no shared image"));
         };
-        let fd = unsafe { fd_fn.get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(img.memory).handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD))? };
-        Ok(Export { id: self.slot.id, fd, size: img.size })
+        Ok(Export { id: self.slot.id, handle: super::share::export(share, img.memory)?, size: img.size })
     }
 }
 
@@ -279,7 +278,7 @@ impl Renderer {
             value: self.submitted,
             host,
             shared,
-            memory_fd: self.gpu.memory_fd.clone(),
+            share: self.gpu.share.clone(),
             uuids: self.gpu.uuids,
         }))
     }
@@ -312,7 +311,7 @@ impl Renderer {
 
     fn new_slot(&mut self, width: u32, height: u32) -> Result<Slot> {
         let (buffer, memory, ptr) = self.gpu.host_buffer(width as u64 * height as u64 * 4, vk::BufferUsageFlags::TRANSFER_DST, true)?;
-        let image = if self.gpu.memory_fd.is_some() && self.resolve_cs.is_some() {
+        let image = if self.gpu.share.is_some() && self.resolve_cs.is_some() {
             match self.shared_image(width, height) {
                 Ok(i) => Some(i),
                 Err(e) => {
@@ -330,10 +329,10 @@ impl Renderer {
     fn shared_image(&self, width: u32, height: u32) -> Result<SharedImage> {
         let d = &self.gpu.device;
         unsafe {
-            let mut ext = vk::ExternalMemoryImageCreateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+            let mut ext = vk::ExternalMemoryImageCreateInfo::default().handle_types(super::share::HANDLE_TYPE);
             let image = d.create_image(&image_info(width, height).push_next(&mut ext), None)?;
             let req = d.get_image_memory_requirements(image);
-            let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+            let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(super::share::HANDLE_TYPE);
             let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
             let ty = self.gpu.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::empty())?;
             let memory = match d.allocate_memory(

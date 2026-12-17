@@ -24,6 +24,7 @@ pub mod index_cache;
 pub mod lazy;
 mod scaled;
 pub mod present;
+pub mod share;
 pub mod host_shaders;
 pub mod spirv;
 

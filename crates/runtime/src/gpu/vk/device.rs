@@ -60,8 +60,8 @@ pub struct Gpu {
     pub d24s8: vk::Format,
     memory: vk::PhysicalDeviceMemoryProperties,
     host_memory: Option<(ash::ext::external_memory_host::Device, u64)>,
-    /// VK_KHR_external_memory_fd: present images the window imports.
-    pub memory_fd: Option<ash::khr::external_memory_fd::Device>,
+    /// Memory export (`vk::share`): present images the window imports.
+    pub share: Option<super::share::Device>,
     /// The device and driver UUIDs: another device may import our memory
     /// only if both match.
     pub uuids: ([u8; 16], [u8; 16]),
@@ -121,9 +121,9 @@ impl Gpu {
             if host_ext {
                 dev_exts.push(ash::ext::external_memory_host::NAME.as_ptr());
             }
-            let fd_ext = has(ash::khr::external_memory_fd::NAME) && std::env::var("ITC_SHARED_PRESENT").map_or(true, |v| v != "0");
-            if fd_ext {
-                dev_exts.push(ash::khr::external_memory_fd::NAME.as_ptr());
+            let share_ext = super::share::wanted(has);
+            if share_ext {
+                dev_exts.push(super::share::EXTENSION.as_ptr());
             }
             let gpl_ext = has(ash::ext::graphics_pipeline_library::NAME) && has(ash::khr::pipeline_library::NAME);
             let pipeline_libraries = gpl_ext && std::env::var("ITC_PIPELINE_LIBRARIES").map_or(true, |v| v != "0") && {
@@ -189,7 +189,7 @@ impl Gpu {
                 vk::Format::D32_SFLOAT_S8_UINT
             };
             let uuids = physical_uuids(&instance, physical);
-            let memory_fd = fd_ext.then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
+            let share = share_ext.then(|| super::share::Device::new(&instance, &device));
             let push_descriptor = push_ext.then(|| ash::khr::push_descriptor::Device::new(&instance, &device));
             let host_memory = if host_ext {
                 let mut hp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
@@ -213,7 +213,7 @@ impl Gpu {
                 d24s8,
                 memory,
                 host_memory,
-                memory_fd,
+                share,
                 uuids,
                 pipeline_libraries,
                 partially_bound,
