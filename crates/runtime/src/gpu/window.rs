@@ -201,6 +201,9 @@ impl Window {
             import_failed: false,
             presents: 0,
         };
+        if crate::overlay::borderless() {
+            w.set_borderless(true);
+        }
         w.create_swapchain()?;
         // Overlay hook: its pipeline for the swapchain's format.
         match crate::overlay::vk::OverlayRenderer::new(&w.instance, w.physical, &w.device, w.format, vk::ImageLayout::PRESENT_SRC_KHR) {
@@ -652,6 +655,15 @@ impl Window {
         Ok(())
     }
 
+    /// Borderless full screen (SDL's desktop full screen: the display at the
+    /// desktop's resolution), or back to the window it was.
+    fn set_borderless(&mut self, on: bool) {
+        match self.window.set_fullscreen(on) {
+            Ok(()) => tracing::info!("[window] {}", if on { "borderless full screen" } else { "windowed" }),
+            Err(e) => tracing::warn!("[window] {} failed: {e}", if on { "full screen" } else { "leaving full screen" }),
+        }
+    }
+
     /// Window events and the keyboard pad; redraws after a resize.
     pub fn poll(&mut self) -> Poll {
         let mut resized = false;
@@ -661,8 +673,17 @@ impl Window {
                 Event::Quit { .. } => return Poll::Closed,
                 Event::Window { win_event: WindowEvent::PixelSizeChanged(..) | WindowEvent::Resized(..), .. } => resized = true,
                 // Overlay hooks: F1, the panel's keys and the mouse.
-                Event::KeyDown { scancode: Some(sc), repeat, .. } => {
+                // Alt+Enter and F11: Settings › Window.
+                Event::KeyDown { scancode: Some(sc), repeat: false, keymod, .. }
+                    if sc == Scancode::F11 || (matches!(sc, Scancode::Return | Scancode::KpEnter) && keymod.intersects(sdl3::keyboard::Mod::LALTMOD | sdl3::keyboard::Mod::RALTMOD)) =>
+                {
+                    crate::overlay::toggle_window();
+                }
+                Event::KeyDown { scancode: Some(sc), repeat, keymod, .. } => {
                     use crate::overlay::Key;
+                    if matches!(sc, Scancode::Return | Scancode::KpEnter | Scancode::F11) && keymod.intersects(sdl3::keyboard::Mod::LALTMOD | sdl3::keyboard::Mod::RALTMOD) {
+                        continue; // Alt+Enter held down
+                    }
                     let key = match sc {
                         Scancode::F1 => Some(Key::F1),
                         Scancode::Up => Some(Key::Up),
@@ -696,8 +717,14 @@ impl Window {
         if crate::overlay::take_vsync_change().is_some() {
             resized = true; // a new swapchain with the other present mode
         }
+        if let Some(on) = crate::overlay::take_window_change() {
+            self.set_borderless(on);
+            resized = true;
+        }
         let k = self.events.keyboard_state();
-        let on = |s| k.is_scancode_pressed(s);
+        // Alt+Enter isn't Start.
+        let alt = k.is_scancode_pressed(Scancode::LAlt) || k.is_scancode_pressed(Scancode::RAlt);
+        let on = |s| k.is_scancode_pressed(s) && !(alt && s == Scancode::Return);
         let mut pad = Pad::default();
         for (s, b) in [
             (Scancode::Up, buttons::DPAD_UP),

@@ -45,6 +45,10 @@ static SUPPRESS: AtomicU32 = AtomicU32::new(0);
 /// VSync changed: the window recreates its swapchain.
 static VSYNC_DIRTY: AtomicBool = AtomicBool::new(false);
 static VSYNC: AtomicBool = AtomicBool::new(true);
+/// Settings › Window: borderless full screen, and whether the window has
+/// to follow a change.
+static BORDERLESS: AtomicBool = AtomicBool::new(false);
+static WINDOW_DIRTY: AtomicBool = AtomicBool::new(false);
 
 fn now_ms() -> u64 {
     static ORIGIN: OnceLock<Instant> = OnceLock::new();
@@ -162,6 +166,7 @@ pub fn init(user: &Path) {
         o.settings.apply_msaa();
         o.settings.apply_resolution();
         VSYNC.store(o.settings.vsync, Ordering::Relaxed);
+        BORDERLESS.store(o.settings.window == settings::WindowMode::Borderless, Ordering::Relaxed);
         o.achievements.set_profile(user, crate::xam::XUID);
         o.user = Some(user.to_path_buf());
         if o.forced.stats.is_some() || o.forced.panel.is_some() || o.forced.toast {
@@ -210,6 +215,22 @@ pub fn take_vsync_change() -> Option<bool> {
 
 pub fn vsync() -> bool {
     VSYNC.load(Ordering::Relaxed)
+}
+
+/// The window should go borderless full screen (true) or back to a window:
+/// Some when Settings › Window changed.
+pub fn take_window_change() -> Option<bool> {
+    WINDOW_DIRTY.swap(false, Ordering::AcqRel).then(|| BORDERLESS.load(Ordering::Relaxed))
+}
+
+/// Whether the window is to be borderless full screen (at startup).
+pub fn borderless() -> bool {
+    BORDERLESS.load(Ordering::Relaxed)
+}
+
+/// Alt+Enter or F11: switches Settings › Window (and saves it).
+pub fn toggle_window() {
+    with(|o| o.toggle_window());
 }
 
 pub fn is_open() -> bool {
@@ -289,9 +310,20 @@ impl Overlay {
         if VSYNC.swap(self.settings.vsync, Ordering::Relaxed) != self.settings.vsync {
             VSYNC_DIRTY.store(true, Ordering::Release);
         }
+        let borderless = self.settings.window == settings::WindowMode::Borderless;
+        if BORDERLESS.swap(borderless, Ordering::Relaxed) != borderless {
+            WINDOW_DIRTY.store(true, Ordering::Release);
+        }
         if let Some(u) = &self.user {
             self.settings.save(u);
         }
+    }
+
+    fn toggle_window(&mut self) {
+        use settings::WindowMode;
+        self.settings.window = if self.settings.window == WindowMode::Borderless { WindowMode::Windowed } else { WindowMode::Borderless };
+        tracing::info!("[overlay] window: {:?}", self.settings.window);
+        self.settings_changed();
     }
 
     /// Left/right (dx) or activate (dx = 0) on the focused row.

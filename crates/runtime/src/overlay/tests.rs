@@ -70,43 +70,43 @@ fn panel_navigation_changes_settings() {
     assert!(is_open());
     assert!(o.build(1920, 1080));
     o.focus = [0, 0];
-    // Down to "Show stats" (row 9), right twice: Off -> Compact -> Full.
-    for _ in 0..9 {
+    // Down to "Show stats" (row 10), right twice: Off -> Compact -> Full.
+    for _ in 0..10 {
         o.move_focus(1);
     }
-    assert_eq!(o.focus[0], 9);
+    assert_eq!(o.focus[0], 10);
     o.change(1);
     assert_eq!(o.settings.show_stats, StatsMode::Compact);
     o.change(1);
     assert_eq!(o.settings.show_stats, StatsMode::Full);
     o.change(1);
     assert_eq!(o.settings.show_stats, StatsMode::Full);
-    // Master volume (row 11): left lowers by 5.
+    // Master volume (row 12): left lowers by 5.
     o.move_focus(2);
     o.change(-1);
     assert_eq!(o.settings.master_volume, 95);
     // A click on the "Compact" segment of Show stats.
     assert!(o.build(1920, 1080));
-    let (r, _) = *o.hits.iter().find(|(_, h)| *h == Hit::Seg(9, 1)).expect("Show stats segment drawn");
+    let (r, _) = *o.hits.iter().find(|(_, h)| *h == Hit::Seg(10, 1)).expect("Show stats segment drawn");
     o.click(r.x + 2.0, r.y + 2.0);
     assert_eq!(o.settings.show_stats, StatsMode::Compact);
-    // Frame limit (row 2): all four rates, and no further.
-    o.focus = [2, 0];
+    // Frame limit (row 3): all four rates, and no further.
+    o.focus = [3, 0];
     for want in [FrameLimit::F60, FrameLimit::F120, FrameLimit::F240, FrameLimit::F240] {
         o.change(1);
         assert_eq!(o.settings.frame_limit, want);
     }
     o.change(-1);
     assert_eq!(o.settings.frame_limit, FrameLimit::F120);
-    // Aspect ratio (row 5): 16:9 (default), 21:9.
-    o.focus = [5, 0];
+    // Aspect ratio (row 6): 16:9 (default), 21:9.
+    o.focus = [6, 0];
     assert_eq!(o.settings.aspect, super::settings::Aspect::Standard);
     o.change(1);
     assert_eq!(o.settings.aspect, super::settings::Aspect::Wide);
     o.change(-1);
     assert_eq!(o.settings.aspect, super::settings::Aspect::Standard);
-    // Shadows (row 6) and Reflections (row 7): High (default), Medium, Low.
-    for (row, get) in [(6, (|s: &Settings| s.shadows) as fn(&Settings) -> Detail), (7, |s: &Settings| s.reflections)] {
+    // Shadows (row 7) and Reflections (row 8): High (default), Medium, Low.
+    for (row, get) in [(7, (|s: &Settings| s.shadows) as fn(&Settings) -> Detail), (8, |s: &Settings| s.reflections)] {
         o.focus = [row, 0];
         assert_eq!(get(&o.settings), Detail::High);
         o.change(-1);
@@ -119,8 +119,18 @@ fn panel_navigation_changes_settings() {
         o.change(1);
         assert_eq!(get(&o.settings), Detail::High);
     }
-    // Menu limit (row 3): 30 (default), 60.
-    o.focus = [3, 0];
+    // Window (row 0): Windowed (default), Borderless, and the hotkey's toggle.
+    o.focus = [0, 0];
+    assert_eq!(o.settings.window, super::settings::WindowMode::Windowed);
+    o.change(1);
+    assert_eq!(o.settings.window, super::settings::WindowMode::Borderless);
+    assert_eq!(take_window_change(), Some(true));
+    assert_eq!(take_window_change(), None);
+    o.toggle_window();
+    assert_eq!(o.settings.window, super::settings::WindowMode::Windowed);
+    assert_eq!(take_window_change(), Some(false));
+    // Menu limit (row 4): 30 (default), 60.
+    o.focus = [4, 0];
     assert_eq!(o.settings.menu_limit, super::settings::MenuLimit::F30);
     o.change(1);
     assert_eq!(o.settings.menu_limit, super::settings::MenuLimit::F60);

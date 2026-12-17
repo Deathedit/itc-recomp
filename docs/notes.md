@@ -520,6 +520,7 @@ sign borders and walls, with no artefacts from the transfers.
 
 ## Overlay (crates/runtime/src/overlay, 2026-12-02)
 Design → code map, settings wiring and stats sources: `docs/plans/overlay.md`.
+- Alt+Enter or F11 switches between a window and borderless full screen (Settings › Window).
 - F1 toggles the panel (Settings / Achievements); Back+Start held 0.5 s on a pad. While it's open the game
   gets neutral pads (`overlay::filter_pad`) and the keys go to the panel. Stats: Settings › Show stats
   (Off / Compact / Full). Settings persist to `<user>/settings.toml`.

@@ -80,7 +80,8 @@ pub struct RowDef {
     pub soon: bool,
 }
 
-pub const ROWS: [RowDef; 16] = [
+pub const ROWS: [RowDef; 17] = [
+    RowDef { section: "DISPLAY", label: "Window", kind: Kind::Seg(&["Windowed", "Borderless"]), soon: false },
     RowDef { section: "DISPLAY", label: "Resolution", kind: Kind::Seg(&["1x", "2x", "3x", "4x"]), soon: false },
     RowDef { section: "DISPLAY", label: "VSync", kind: Kind::Toggle, soon: false },
     RowDef { section: "DISPLAY", label: "Frame limit", kind: Kind::Seg(&["30", "60", "120", "240"]), soon: false },
@@ -103,16 +104,17 @@ pub const ROWS: [RowDef; 16] = [
 pub fn seg_index(s: &Settings, row: usize) -> usize {
     use super::settings::*;
     match row {
-        0 => [Resolution::X1, Resolution::X2, Resolution::X3, Resolution::X4].iter().position(|v| *v == s.resolution).unwrap_or(0),
-        2 => [FrameLimit::F30, FrameLimit::F60, FrameLimit::F120, FrameLimit::F240].iter().position(|v| *v == s.frame_limit).unwrap_or(0),
-        3 => [MenuLimit::F30, MenuLimit::F60].iter().position(|v| *v == s.menu_limit).unwrap_or(0),
-        4 => [Msaa::Off, Msaa::Game].iter().position(|v| *v == s.msaa).unwrap_or(1),
-        5 => [Aspect::Standard, Aspect::Wide].iter().position(|v| *v == s.aspect).unwrap_or(0),
-        6 => [Detail::Low, Detail::Medium, Detail::High].iter().position(|v| *v == s.shadows).unwrap_or(2),
-        7 => [Detail::Low, Detail::Medium, Detail::High].iter().position(|v| *v == s.reflections).unwrap_or(2),
-        8 => [UiScale::Auto, UiScale::P75, UiScale::P100, UiScale::P125, UiScale::P150].iter().position(|v| *v == s.ui_scale).unwrap_or(0),
-        9 => [StatsMode::Off, StatsMode::Compact, StatsMode::Full].iter().position(|v| *v == s.show_stats).unwrap_or(0),
-        10 => [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight].iter().position(|v| *v == s.stats_corner).unwrap_or(0),
+        0 => [WindowMode::Windowed, WindowMode::Borderless].iter().position(|v| *v == s.window).unwrap_or(0),
+        1 => [Resolution::X1, Resolution::X2, Resolution::X3, Resolution::X4].iter().position(|v| *v == s.resolution).unwrap_or(0),
+        3 => [FrameLimit::F30, FrameLimit::F60, FrameLimit::F120, FrameLimit::F240].iter().position(|v| *v == s.frame_limit).unwrap_or(0),
+        4 => [MenuLimit::F30, MenuLimit::F60].iter().position(|v| *v == s.menu_limit).unwrap_or(0),
+        5 => [Msaa::Off, Msaa::Game].iter().position(|v| *v == s.msaa).unwrap_or(1),
+        6 => [Aspect::Standard, Aspect::Wide].iter().position(|v| *v == s.aspect).unwrap_or(0),
+        7 => [Detail::Low, Detail::Medium, Detail::High].iter().position(|v| *v == s.shadows).unwrap_or(2),
+        8 => [Detail::Low, Detail::Medium, Detail::High].iter().position(|v| *v == s.reflections).unwrap_or(2),
+        9 => [UiScale::Auto, UiScale::P75, UiScale::P100, UiScale::P125, UiScale::P150].iter().position(|v| *v == s.ui_scale).unwrap_or(0),
+        10 => [StatsMode::Off, StatsMode::Compact, StatsMode::Full].iter().position(|v| *v == s.show_stats).unwrap_or(0),
+        11 => [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight].iter().position(|v| *v == s.stats_corner).unwrap_or(0),
         _ => 0,
     }
 }
@@ -128,16 +130,17 @@ pub fn seg_count(row: usize) -> usize {
 pub fn set_seg(s: &mut Settings, row: usize, i: usize) {
     use super::settings::*;
     match row {
-        0 => s.resolution = [Resolution::X1, Resolution::X2, Resolution::X3, Resolution::X4][i.min(3)],
-        2 => s.frame_limit = [FrameLimit::F30, FrameLimit::F60, FrameLimit::F120, FrameLimit::F240][i.min(3)],
-        3 => s.menu_limit = [MenuLimit::F30, MenuLimit::F60][i.min(1)],
-        4 => s.msaa = [Msaa::Off, Msaa::Game][i.min(1)],
-        5 => s.aspect = [Aspect::Standard, Aspect::Wide][i.min(1)],
-        6 => s.shadows = [Detail::Low, Detail::Medium, Detail::High][i.min(2)],
-        7 => s.reflections = [Detail::Low, Detail::Medium, Detail::High][i.min(2)],
-        8 => s.ui_scale = [UiScale::Auto, UiScale::P75, UiScale::P100, UiScale::P125, UiScale::P150][i.min(4)],
-        9 => s.show_stats = [StatsMode::Off, StatsMode::Compact, StatsMode::Full][i.min(2)],
-        10 => s.stats_corner = [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight][i.min(3)],
+        0 => s.window = [WindowMode::Windowed, WindowMode::Borderless][i.min(1)],
+        1 => s.resolution = [Resolution::X1, Resolution::X2, Resolution::X3, Resolution::X4][i.min(3)],
+        3 => s.frame_limit = [FrameLimit::F30, FrameLimit::F60, FrameLimit::F120, FrameLimit::F240][i.min(3)],
+        4 => s.menu_limit = [MenuLimit::F30, MenuLimit::F60][i.min(1)],
+        5 => s.msaa = [Msaa::Off, Msaa::Game][i.min(1)],
+        6 => s.aspect = [Aspect::Standard, Aspect::Wide][i.min(1)],
+        7 => s.shadows = [Detail::Low, Detail::Medium, Detail::High][i.min(2)],
+        8 => s.reflections = [Detail::Low, Detail::Medium, Detail::High][i.min(2)],
+        9 => s.ui_scale = [UiScale::Auto, UiScale::P75, UiScale::P100, UiScale::P125, UiScale::P150][i.min(4)],
+        10 => s.show_stats = [StatsMode::Off, StatsMode::Compact, StatsMode::Full][i.min(2)],
+        11 => s.stats_corner = [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight][i.min(3)],
         _ => {}
     }
 }
@@ -145,17 +148,17 @@ pub fn set_seg(s: &mut Settings, row: usize, i: usize) {
 /// A slider row's value: (fraction of the track, label, value, min, max, step).
 pub fn slider(s: &Settings, row: usize) -> (f32, u32, u32, u32, u32) {
     match row {
-        11 => (s.master_volume as f32 / 100.0, s.master_volume, 0, 100, 5),
-        12 => (s.music_volume as f32 / 100.0, s.music_volume, 0, 100, 5),
+        12 => (s.master_volume as f32 / 100.0, s.master_volume, 0, 100, 5),
+        13 => (s.music_volume as f32 / 100.0, s.music_volume, 0, 100, 5),
         _ => (s.effects_volume as f32 / 100.0, s.effects_volume, 0, 100, 5),
     }
 }
 
 pub fn set_slider(s: &mut Settings, row: usize, v: u32) {
     match row {
-        11 => s.master_volume = v.min(100),
-        12 => s.music_volume = v.min(100),
-        13 => s.effects_volume = v.min(100),
+        12 => s.master_volume = v.min(100),
+        13 => s.music_volume = v.min(100),
+        14 => s.effects_volume = v.min(100),
         _ => {}
     }
 }

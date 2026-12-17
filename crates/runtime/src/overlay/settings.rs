@@ -5,8 +5,10 @@
 //! audio mixer's master gain and XAudio's two voice categories), Frame limit
 //! and Menu limit (game::framerate, live), Resolution (the renderer's scale,
 //! live), Aspect ratio (21:9 gameplay, the renderer, live), Shadows and
-//! Reflections (their render targets' resolution, the renderer, live). Shown as "SOON" and only stored: controller mapping, keyboard
-//! bindings.
+//! Reflections (their render targets' resolution, the renderer, live),
+//! Window (windowed or borderless full screen, the window, live; Alt+Enter
+//! and F11 switch it too). Shown as "SOON" and only stored: controller
+//! mapping, keyboard bindings.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -175,6 +177,17 @@ impl Detail {
     }
 }
 
+/// The game window: a window, or borderless full screen (the whole display
+/// at the desktop's resolution, no mode change). Applied live by the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowMode {
+    #[default]
+    Windowed,
+    #[serde(alias = "fullscreen")]
+    Borderless,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -186,6 +199,7 @@ pub struct Settings {
     pub aspect: Aspect,
     pub shadows: Detail,
     pub reflections: Detail,
+    pub window: WindowMode,
     pub ui_scale: UiScale,
     pub show_stats: StatsMode,
     pub stats_corner: Corner,
@@ -206,6 +220,7 @@ impl Default for Settings {
             aspect: Aspect::default(),
             shadows: Detail::default(),
             reflections: Detail::default(),
+            window: WindowMode::default(),
             ui_scale: UiScale::Auto,
             show_stats: StatsMode::Off,
             stats_corner: Corner::TopLeft,
@@ -316,6 +331,9 @@ mod tests {
         let s = Settings { msaa: Msaa::Off, ..Default::default() };
         s.save(&dir);
         assert!(std::fs::read_to_string(path(&dir)).unwrap().contains("msaa = \"off\""));
+        std::fs::write(path(&dir), "window = \"borderless\"\n").unwrap();
+        assert_eq!(Settings::load(&dir).window, WindowMode::Borderless);
+        assert_eq!(Settings::default().window, WindowMode::Windowed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
