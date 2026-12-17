@@ -542,6 +542,18 @@ const MAIN: &str = r#"
 const GUEST_MEM: u32 = 0x4000_0000;
 const GUEST_MEM_SIZE: usize = 0x10_0000;
 
+#[cfg(windows)]
+fn map_guest_memory() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(at: usize, size: usize, kind: u32, protect: u32) -> usize;
+    }
+    // MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE
+    let addr = abi::GUEST_BASE + GUEST_MEM as usize;
+    let ret = unsafe { VirtualAlloc(addr, GUEST_MEM_SIZE, 0x3000, 4) };
+    assert_eq!(ret, addr, "VirtualAlloc of guest memory failed");
+}
+#[cfg(not(windows))]
 fn map_guest_memory() {
     // mmap(GUEST_BASE + GUEST_MEM, size, RW, PRIVATE | ANONYMOUS | FIXED_NOREPLACE)
     let addr = abi::GUEST_BASE + GUEST_MEM as usize;
@@ -635,8 +647,8 @@ fn semantics() {
     std::fs::create_dir_all(tmp.join("src")).unwrap();
     let abi = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../abi").canonicalize().unwrap();
     let manifest = format!(
-        "[package]\nname = \"semtest\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\nabi = {{ path = \"{}\" }}\n\n[profile.dev]\nopt-level = 1\ndebug = false\npanic = \"unwind\"\n\n[workspace]\n",
-        abi.display()
+        "[package]\nname = \"semtest\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\nabi = {{ path = {:?} }}\n\n[profile.dev]\nopt-level = 1\ndebug = false\npanic = \"unwind\"\n\n[workspace]\n",
+        abi.display().to_string() // quoted: a Windows path has backslashes
     );
     itc_recomp::write_if_changed(&tmp.join("Cargo.toml"), manifest.as_bytes()).unwrap();
     itc_recomp::write_if_changed(&tmp.join("src/main.rs"), src.as_bytes()).unwrap();

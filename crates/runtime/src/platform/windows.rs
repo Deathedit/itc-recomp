@@ -1,6 +1,6 @@
 //! Windows: VirtualAlloc2 placeholders split at the physical windows, one
-//! pagefile section mapped into each, a vectored exception handler.
-//! (Compiled for parity; the Linux build is the one that runs today.)
+//! pagefile section mapped into each, a vectored exception handler that
+//! reports faults (`gpu::watch` and `apu::xma` put theirs in front of it).
 
 use super::{Access, NULL_GUARD, PHYSICAL_SIZE, PHYSICAL_WINDOWS};
 use anyhow::{Result, bail};
