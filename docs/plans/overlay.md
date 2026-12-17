@@ -67,7 +67,7 @@ small marked hooks elsewhere (`// overlay hook`).
 
 | row | wired to |
 |---|---|
-| Window | Windowed (default) / Borderless: SDL's desktop full screen (the display at the desktop's resolution, no mode change), live; Alt+Enter and F11 switch it too. `window = "borderless"` |
+| Window | Windowed (default) / Borderless: SDL's desktop full screen (the display at the desktop's resolution, no mode change), live; Alt+Enter and F11 switch it too. `window = "borderless"`. Checked on Linux (notes.md, Overlay) |
 | Resolution | 1x/2x/3x/4x: the renderer's internal scale, live (`ITC_RES_SCALE`) |
 | VSync | the window's present mode: FIFO, or mailbox / immediate when off (swapchain recreated) |
 | Frame limit | 30 / 60 / 120 / 240: races run up to that rate at normal speed (a limit: below it the step follows the frames, down to 30); docs/framerate.md. `ITC_FIXED_STEP=1` keeps the old fixed step; `ITC_VBLANK_HZ` is a debug fast-forward |

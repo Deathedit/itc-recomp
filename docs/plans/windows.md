@@ -6,7 +6,8 @@ The game builds and runs natively on Windows: menus, races, sound, high resoluti
 ## Left to do
 - **240 at 3x and 21:9:** done headless with the vertex cache (see Speed), now on by default on both systems
   (checked and played in a window on Linux: `windows-linux-check.md`, section 4). Still to try in a window here.
-- **Not tried:** AMD and Intel drivers, gamepads, Windows 11, full screen, a long session.
+- **Not tried:** AMD and Intel drivers, gamepads, Windows 11, full screen (works on Linux: notes.md, Overlay), a long
+  session.
 
 ## How it differs from Linux
 - **Compiler flags:** the `[target.x86_64-pc-windows-msvc]` section of `.cargo/config.toml` has the same LLVM flags.

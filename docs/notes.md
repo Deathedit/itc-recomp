@@ -524,7 +524,10 @@ sign borders and walls, with no artefacts from the transfers.
 
 ## Overlay (crates/runtime/src/overlay, 2026-12-02)
 Design → code map, settings wiring and stats sources: `docs/plans/overlay.md`.
-- Alt+Enter or F11 switches between a window and borderless full screen (Settings › Window).
+- Alt+Enter or F11 switches between a window and borderless full screen (Settings › Window). Checked on Linux
+  (2026-12-17): played on a 3440x1440 screen, switched live with F11, Alt+Enter and the F1 panel; started from
+  `window = "borderless"`, a 1280x720 window opens at the display's 3440x1440, races widen to it (2x: 2.6875x2),
+  menus keep 16:9 with side bars.
 - F1 toggles the panel (Settings / Achievements); Back+Start held 0.5 s on a pad. While it's open the game
   gets neutral pads (`overlay::filter_pad`) and the keys go to the panel. Stats: Settings › Show stats
   (Off / Compact / Full). Settings persist to `<user>/settings.toml`.
