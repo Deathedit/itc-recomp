@@ -140,8 +140,10 @@ mod trap {
     //! the page open (trap flag), then takes what it wrote.
     //!
     //! The page is open to every thread meanwhile: two at the same register
-    //! at the same moment can lose a command. The HAL's accesses don't overlap
-    //! (the log's counts: 3 faults per kick, as many locks as kicks).
+    //! at the same moment can lose a command. The HAL only locks per voice
+    //! (a spinlock at voice + 0x10C), and its two worker threads do overlap:
+    //! 75 stores in 18,569 faults landed while the page was open (story race).
+    //! No lost command was seen (docs/plans/windows-linux-check.md).
     use super::*;
     use crate::platform::{Access, protect};
     use std::cell::Cell;
