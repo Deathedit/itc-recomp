@@ -47,6 +47,9 @@ static VRAM_USED: AtomicU64 = AtomicU64::new(0);
 static VRAM_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// The renderer device's Vulkan version (major << 16 | minor), 0 unknown.
 static VK_VERSION: AtomicU32 = AtomicU32::new(0);
+/// The size of the last frame the renderer presented (width << 32 | height):
+/// the internal resolution, before the window scales it. 0 unknown.
+static RENDER_SIZE: AtomicU64 = AtomicU64::new(0);
 
 /// A game swap (CP thread).
 pub fn frame_presented() {
@@ -82,6 +85,11 @@ pub fn set_vram(used: u64, total: u64) {
     VRAM_TOTAL.store(total, Ordering::Relaxed);
 }
 
+/// A frame the renderer presented, at `width` x `height`.
+pub fn set_render_size(width: u32, height: u32) {
+    RENDER_SIZE.store((width as u64) << 32 | height as u64, Ordering::Relaxed);
+}
+
 pub fn set_vulkan_version(api: u32) {
     VK_VERSION.store(ash::vk::api_version_major(api) << 16 | ash::vk::api_version_minor(api), Ordering::Relaxed);
 }
@@ -101,6 +109,8 @@ pub struct View {
     pub pipelines: u64,
     pub textures: u64,
     pub vulkan: Option<(u32, u32)>,
+    /// The internal resolution (the presented frame's size), if known.
+    pub render_size: Option<(u32, u32)>,
     /// Game time over wall time (1.0: normal speed; below 30 frames/s less).
     pub speed: f32,
 }
@@ -167,6 +177,8 @@ impl Sampler {
         v.vram = (VRAM_USED.load(Ordering::Relaxed), VRAM_TOTAL.load(Ordering::Relaxed));
         let vk = VK_VERSION.load(Ordering::Relaxed);
         v.vulkan = (vk != 0).then_some((vk >> 16, vk & 0xFFFF));
+        let rs = RENDER_SIZE.load(Ordering::Relaxed);
+        v.render_size = (rs != 0).then_some(((rs >> 32) as u32, rs as u32));
         self.at = Some(now);
         self.frames = frames;
         self.cpu = cpu;

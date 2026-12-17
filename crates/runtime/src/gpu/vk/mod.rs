@@ -4128,10 +4128,15 @@ impl Backend for Renderer {
     }
 
     fn present(&mut self, f: &FrontBuffer) -> Option<present::GpuFrame> {
-        self.present_from_shadow(f).unwrap_or_else(|e| {
+        let frame = self.present_from_shadow(f).unwrap_or_else(|e| {
             self.log_once(format!("presenting on the GPU failed: {e:#}"));
             None
-        })
+        });
+        // The stats panel's internal resolution.
+        if let Some(g) = &frame {
+            crate::overlay::stats::set_render_size(g.width, g.height);
+        }
+        frame
     }
 
     fn serve_requests(&mut self) {

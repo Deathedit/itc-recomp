@@ -295,7 +295,11 @@ pub fn draw_stats(p: &mut Painter, l: &Layout, mode: StatsMode, corner: Corner, 
         p.text_box(cx, top + l.px(20.0), l.px(14.0), Font::Sans400, l.f(11.0), 0.0, TEXT2, key);
     }
     let vk = v.vulkan.map_or("Vulkan 1.3".to_string(), |(a, b)| format!("Vulkan {a}.{b}"));
-    let foot = format!("{vk} · {}×{} · render scale 100%", l.width, l.height);
+    // The internal resolution > the window's.
+    let foot = match v.render_size {
+        Some((w, h)) => format!("{vk} · {w}×{h} > {}×{}", l.width, l.height),
+        None => format!("{vk} · {}×{}", l.width, l.height),
+    };
     p.text_box(x0, y(284.0), l.px(13.0), Font::Sans400, l.f(11.0), 0.0, TEXT3, &foot);
 }
 
