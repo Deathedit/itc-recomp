@@ -379,17 +379,20 @@ unpack in resolves and the luminance adaptation inputs.
   1 LSB. All 19 XMA banks in DATA/AUDIO decode with 0 errors, and decoded length equals the XWB
   duration for every entry (tests in `crates/xma/tests/bgm.rs`). `cargo run -p xma --bin
   xma-wav` writes an entry as a WAV.
-- The game drives the XMA hardware through its own HAL (no XMA* imports besides
-  XMACreateContext/XMAReleaseContext): it writes one bit per context to the kick (0x650+),
-  lock (0x690+) and clear (0x6A0+) registers and polls 0x606 (the context being decoded). The
-  register page (0x7FEA1000) is kept PROT_NONE; each access faults, the SIGSEGV handler opens the
-  page and sets the trap flag, the instruction runs once, and the SIGTRAP handler turns the
-  written values into commands and closes the page again. Linux x86-64 only; elsewhere, or with
-  `ITC_XMA_POLL=1`, a thread polls the page instead (slower, can miss back-to-back writes).
+- The game drives the XMA decoder through XAudio's HAL (no XMA* imports besides
+  XMACreateContext/XMAReleaseContext). On the console it wrote one bit per context to the kick
+  (0x650+), lock (0x690+) and clear (0x6A0+) registers and polled 0x606 (the context being
+  decoded). Only six HAL functions touch the registers (8245C638, 8245D138, 8245D208, 8245D288,
+  8245D350, 8245D4D0). They are hooked and written in Rust (`apu/hal.rs`), calling `xma::kick`,
+  `lock`, `clear` and `current` directly: no guest code touches the register page. Until
+  2026-12-17 the page was closed and each access faulted, was single-stepped with the trap flag
+  and taken as a command (about 3 faults per kick, platform-specific handlers, and a window in
+  which a second thread's store could slip through).
 - A decoder thread runs each kicked context (input buffers 0/1, read offset, loops with subframe
   start/end/skip, the output ring of 256-byte blocks of big-endian s16), ported from MX vs ATV's
-  xma.cpp. Every 10 s: `[xma] 10 s: contexts, kicks, locks, clears, register faults; frames
-  (errors), buffers used, loops, ...`.
+  xma.cpp. Every 10 s: `[xma] 10 s: contexts, kicks, locks, clears, resets; frames
+  (errors), buffers used, loops, ...`. A reset is the HAL giving up on a lock after 125 ms; the
+  decoder only counts it.
 - Measured (`ITC_DUMP_AUDIO`, 90 s, `--autopress`): Ubisoft movie peak 0.91 rms 0.14 (0-8 s),
   title music and menu sounds from 15 s on, rms 0.02-0.04, peaks 0.25-0.52, no samples over 1.0,
   0 XMA errors, 0 audio underruns. Race (story race): rms 0.059.

@@ -17,6 +17,7 @@
 //!   categories as the game reads them (XAudioGetVoiceCategoryVolume): the
 //!   game scales its voices by them.
 
+pub mod hal;
 pub mod xma;
 
 use xma::{XMACreateContext, XMAReleaseContext};

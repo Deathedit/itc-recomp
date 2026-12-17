@@ -1,26 +1,15 @@
-//! The XMA decoder hardware: 320 contexts of 64 bytes in physical memory,
-//! the APU registers at 0x7FEA0000, and a host thread that runs the
-//! enabled contexts through `crates/xma`.
+//! The XMA decoder: 320 contexts of 64 bytes in physical memory, and a host
+//! thread that runs the kicked contexts through `crates/xma`.
 //!
-//! The game's XMA HAL (XAudio's, 0x8245C538-0x8245D610; the same library
-//! FMOD uses on later XDKs) drives the hardware through:
-//! - register 0x600: the context array's physical address (read once with
-//!   lwbrx, so host order);
-//! - XMACreateContext, then `1 << (i & 31)` to 0x6A0 + i / 32 (clear);
-//! - lock: the same bit to 0x690 + i / 32, then it polls register 0x606
-//!   until it doesn't hold `0x200 | i` for any of its contexts (the context
-//!   the hardware is on), copies the contexts into its records, changes
-//!   them, and on kick copies them back and writes 0x650 + i / 32;
-//! - after a second of the hardware "on" one of its contexts: a reset
-//!   (0 then 0x03000000 to 0x601).
-//!
-//! The registers are plain memory to the guest and the HAL writes one bit
-//! per context, several in a row to the same register, so polling them
-//! would lose commands. On Linux and Windows the register page (0x7FEA1000)
-//! is closed: each guest access faults, the page opens for that one
-//! instruction (single-stepped with the trap flag) and the register writes
-//! are taken as commands; reads see the hardware's state. Elsewhere (or with
-//! ITC_XMA_POLL=1) the decoder thread polls the registers each millisecond.
+//! On the console, XAudio's XMA HAL drove a decoder chip through its
+//! registers. Here the six HAL functions that did are Rust (`hal.rs`) and
+//! call the decoder directly:
+//! - `kick`: the decoder takes the context up (the HAL copied it in first);
+//! - `lock`: it stops taking it up. The HAL then waits until `current`
+//!   isn't the context, copies it out, changes it, copies it back and
+//!   kicks again;
+//! - `clear`: a new context starts from nothing;
+//! - `reset`: the HAL's way out when a lock waits too long (only counted).
 //!
 //! A context's layout and the frame walk follow MX vs ATV Alive's runtime
 //! (apu/xma.cpp): two input buffers of 2 KB packets with valid bits and a
@@ -35,16 +24,6 @@ use std::time::{Duration, Instant};
 
 pub const CONTEXT_COUNT: u32 = 320;
 pub const CONTEXT_SIZE: u32 = 64;
-pub const REGISTERS: u32 = 0x7FEA_0000;
-pub const REG_CONTEXT_ARRAY: u32 = 0x600;
-pub const REG_RESET: u32 = 0x601;
-pub const REG_CURRENT_CONTEXT: u32 = 0x606;
-pub const REG_KICK: u32 = 0x650;
-pub const REG_LOCK: u32 = 0x690;
-pub const REG_CLEAR: u32 = 0x6A0;
-const GROUPS: u32 = CONTEXT_COUNT / 32;
-/// The register page the HAL uses (registers 0x400-0x7FF).
-const PAGE: u32 = REGISTERS + 0x1000;
 
 const PACKET_BYTES: u32 = 2048;
 const PACKET_BITS: u32 = PACKET_BYTES * 8;
@@ -57,300 +36,92 @@ const RATES: [u32; 4] = [24000, 32000, 44100, 48000];
 /// Guest address of context 0 (in the physical heap).
 static ARRAY: AtomicU32 = AtomicU32::new(0);
 
-// The hardware's state, also touched from the fault handler (atomics only).
+// The decoder's state, set by the HAL's threads.
 static ENABLED: [AtomicBool; CONTEXT_COUNT as usize] = [const { AtomicBool::new(false) }; CONTEXT_COUNT as usize];
 static CLEAR: [AtomicBool; CONTEXT_COUNT as usize] = [const { AtomicBool::new(false) }; CONTEXT_COUNT as usize];
 static KICKS: AtomicU64 = AtomicU64::new(0);
 static LOCKS: AtomicU64 = AtomicU64::new(0);
 static CLEARS: AtomicU64 = AtomicU64::new(0);
-/// Register 0x606: `0x200 | i` while the decoder runs context i, else 0.
+static RESETS: AtomicU64 = AtomicU64::new(0);
+/// `0x200 | i` while the decoder runs context i, else 0 (the chip's
+/// register 0x606).
 static CURRENT: AtomicU32 = AtomicU32::new(0);
 /// Wakes the decoder thread (a futex word: bumped on each kick).
 static WAKE: AtomicU32 = AtomicU32::new(0);
-/// The last value written to registers other than the command ones.
-static OTHER_WRITES: AtomicU64 = AtomicU64::new(0);
 
-/// The first register writes, for the log: (register << 32 | value), drained
-/// by the decoder thread.
-const WRITE_LOG: usize = 256;
-static WRITES: [AtomicU64; WRITE_LOG] = [const { AtomicU64::new(0) }; WRITE_LOG];
-static WRITES_N: AtomicU32 = AtomicU32::new(0);
-
-
-/// A register write from the guest (fault handler or poller): commands
-/// act at once.
-fn on_write(reg: u32, value: u32) {
-    let n = WRITES_N.fetch_add(1, Ordering::Relaxed) as usize;
-    if n < WRITE_LOG {
-        WRITES[n].store((reg as u64) << 32 | value as u64, Ordering::Relaxed);
+/// A context number from the HAL, if it's one.
+fn index(i: u32) -> Option<usize> {
+    if i < CONTEXT_COUNT {
+        return Some(i as usize);
     }
-    let group = |base: u32| (base..base + GROUPS).contains(&reg).then(|| reg - base);
-    if let Some(g) = group(REG_KICK) {
-        for b in 0..32 {
-            if value & (1 << b) != 0 {
-                let i = (g * 32 + b) as usize;
-                ENABLED[i].store(true, Ordering::SeqCst);
-                KICKS.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        WAKE.fetch_add(1, Ordering::SeqCst);
-        crate::platform::wake_all(&WAKE);
-    } else if let Some(g) = group(REG_LOCK) {
-        for b in 0..32 {
-            if value & (1 << b) != 0 {
-                ENABLED[(g * 32 + b) as usize].store(false, Ordering::SeqCst);
-                LOCKS.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    } else if let Some(g) = group(REG_CLEAR) {
-        for b in 0..32 {
-            if value & (1 << b) != 0 {
-                let i = (g * 32 + b) as usize;
-                ENABLED[i].store(false, Ordering::SeqCst);
-                CLEAR[i].store(true, Ordering::SeqCst);
-                CLEARS.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    } else {
-        OTHER_WRITES.fetch_add(1, Ordering::Relaxed);
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!("[xma] the HAL named context {i}, there are {CONTEXT_COUNT}");
     }
+    None
 }
 
-fn is_command(reg: u32) -> bool {
-    (REG_KICK..REG_KICK + GROUPS).contains(&reg) || (REG_LOCK..REG_LOCK + GROUPS).contains(&reg) || (REG_CLEAR..REG_CLEAR + GROUPS).contains(&reg)
+/// Starts the decoder on context `i`.
+pub fn kick(i: u32) {
+    let Some(i) = index(i) else { return };
+    ENABLED[i].store(true, Ordering::SeqCst);
+    KICKS.fetch_add(1, Ordering::Relaxed);
+    WAKE.fetch_add(1, Ordering::SeqCst);
+    crate::platform::wake_all(&WAKE);
 }
 
-/// What the guest reads in the register page (host order: it uses lwbrx).
-fn fill_page(page: *mut u32) {
-    unsafe {
-        let r = |reg: u32| page.add((reg - 0x400) as usize);
-        r(REG_CONTEXT_ARRAY).write_volatile(memory::physical(ARRAY.load(Ordering::Relaxed)).to_le());
-        r(REG_CURRENT_CONTEXT).write_volatile(CURRENT.load(Ordering::SeqCst).to_le());
-        for g in 0..GROUPS {
-            for base in [REG_KICK, REG_LOCK, REG_CLEAR] {
-                r(base + g).write_volatile(0);
-            }
-        }
-    }
+/// Stops the decoder taking context `i` up (it finishes the run it's in:
+/// see `current`).
+pub fn lock(i: u32) {
+    let Some(i) = index(i) else { return };
+    ENABLED[i].store(false, Ordering::SeqCst);
+    LOCKS.fetch_add(1, Ordering::Relaxed);
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "windows"), target_arch = "x86_64"))]
-mod trap {
-    //! The register page closed; a fault on it runs the instruction once with
-    //! the page open (trap flag), then takes what it wrote.
-    //!
-    //! The page is open to every thread meanwhile: two at the same register
-    //! at the same moment can lose a command. The HAL only locks per voice
-    //! (a spinlock at voice + 0x10C), and its two worker threads do overlap:
-    //! 75 stores in 18,569 faults landed while the page was open (story race).
-    //! No lost command was seen (docs/plans/windows-linux-check.md).
-    use super::*;
-    use crate::platform::{Access, protect};
-    use std::cell::Cell;
-
-    static INSTALLED: AtomicBool = AtomicBool::new(false);
-    /// One instruction at a time has the page open.
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    /// The page as it was handed to the stepped instruction.
-    static mut BEFORE: [u32; 1024] = [0; 1024];
-    pub static FAULTS: AtomicU64 = AtomicU64::new(0);
-
-    thread_local! {
-        static STEPPING: Cell<bool> = const { Cell::new(false) };
-    }
-
-    fn page_host() -> *mut u32 {
-        memory::host(PAGE) as *mut u32
-    }
-
-    /// A fault at host address `addr`. True: the page is open, run the
-    /// instruction again with the trap flag set. False: not our page.
-    fn on_fault(addr: usize) -> bool {
-        let page = page_host() as usize;
-        if addr < page || addr >= page + 4096 {
-            return false;
-        }
-        while BUSY.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            core::hint::spin_loop();
-        }
-        protect(PAGE, 4096, Access::ReadWrite);
-        unsafe {
-            // Writes that slipped in while another instruction had it open.
-            take_writes();
-            fill_page(page as *mut u32);
-            core::ptr::copy_nonoverlapping(page as *const u32, core::ptr::addr_of_mut!(BEFORE) as *mut u32, 1024);
-        }
-        STEPPING.with(|s| s.set(true));
-        FAULTS.fetch_add(1, Ordering::Relaxed);
-        true
-    }
-
-    /// The instruction ran (a trap): takes what it wrote, closes the page.
-    /// True: clear the trap flag and go on. False: not our trap.
-    fn on_step() -> bool {
-        if !STEPPING.with(|s| s.replace(false)) {
-            return false;
-        }
-        unsafe { take_writes() };
-        protect(PAGE, 4096, Access::None);
-        BUSY.store(false, Ordering::Release);
-        true
-    }
-
-    /// Register writes: dwords that changed from BEFORE.
-    unsafe fn take_writes() {
-        unsafe {
-            let page = page_host();
-            let before = core::ptr::addr_of!(BEFORE) as *const u32;
-            for i in 0..1024usize {
-                let now = page.add(i).read_volatile();
-                if now != *before.add(i) {
-                    let reg = 0x400 + i as u32;
-                    on_write(reg, u32::from_le(now));
-                    if is_command(reg) {
-                        page.add(i).write_volatile(0);
-                    }
-                }
-            }
-            core::ptr::copy_nonoverlapping(page as *const u32, core::ptr::addr_of_mut!(BEFORE) as *mut u32, 1024);
-        }
-    }
-
-    pub fn install() -> bool {
-        unsafe {
-            fill_page(page_host());
-            core::ptr::copy_nonoverlapping(page_host() as *const u32, core::ptr::addr_of_mut!(BEFORE) as *mut u32, 1024);
-        }
-        if !sys::install() || !protect(PAGE, 4096, Access::None) {
-            return false;
-        }
-        INSTALLED.store(true, Ordering::Release);
-        true
-    }
-
-    pub fn installed() -> bool {
-        INSTALLED.load(Ordering::Acquire)
-    }
-
-    #[cfg(target_os = "linux")]
-    mod sys {
-        use super::{on_fault, on_step};
-
-        static mut OLD: [core::mem::MaybeUninit<libc::sigaction>; 2] = [core::mem::MaybeUninit::uninit(), core::mem::MaybeUninit::uninit()];
-
-        unsafe fn chain(idx: usize, sig: libc::c_int, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
-            unsafe {
-                let old = (*core::ptr::addr_of!(OLD))[idx].assume_init_ref();
-                if old.sa_flags & libc::SA_SIGINFO != 0 && old.sa_sigaction > 1 {
-                    let h: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) = core::mem::transmute(old.sa_sigaction);
-                    h(sig, info, uctx);
-                } else if old.sa_sigaction > 1 {
-                    let h: extern "C" fn(libc::c_int) = core::mem::transmute(old.sa_sigaction);
-                    h(sig);
-                } else {
-                    let mut dfl: libc::sigaction = core::mem::zeroed();
-                    dfl.sa_sigaction = libc::SIG_DFL;
-                    libc::sigaction(sig, &dfl, core::ptr::null_mut());
-                    if sig == libc::SIGTRAP {
-                        libc::raise(sig);
-                    }
-                }
-            }
-        }
-
-        extern "C" fn on_segv(sig: libc::c_int, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
-            unsafe {
-                if uctx.is_null() || !on_fault((*info).si_addr() as usize) {
-                    chain(0, sig, info, uctx);
-                    return;
-                }
-                let uc = uctx as *mut libc::ucontext_t;
-                (*uc).uc_mcontext.gregs[libc::REG_EFL as usize] |= 0x100;
-            }
-        }
-
-        extern "C" fn on_trap(sig: libc::c_int, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
-            unsafe {
-                if uctx.is_null() || !on_step() {
-                    chain(1, sig, info, uctx);
-                    return;
-                }
-                let uc = uctx as *mut libc::ucontext_t;
-                (*uc).uc_mcontext.gregs[libc::REG_EFL as usize] &= !0x100;
-            }
-        }
-
-        pub fn install() -> bool {
-            for (idx, (sig, h)) in [(libc::SIGSEGV, on_segv as *const () as usize), (libc::SIGTRAP, on_trap as *const () as usize)].into_iter().enumerate() {
-                unsafe {
-                    let mut sa: libc::sigaction = core::mem::zeroed();
-                    sa.sa_sigaction = h;
-                    sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_NODEFER;
-                    libc::sigemptyset(&mut sa.sa_mask);
-                    let old = (*core::ptr::addr_of_mut!(OLD))[idx].as_mut_ptr();
-                    if libc::sigaction(sig, &sa, old) != 0 {
-                        return false;
-                    }
-                }
-            }
-            true
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    mod sys {
-        use super::{on_fault, on_step};
-        use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_SINGLE_STEP};
-        use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
-
-        const CONTINUE_EXECUTION: i32 = -1;
-        const CONTINUE_SEARCH: i32 = 0;
-
-        /// Every exception of the process passes here: only faults on our
-        /// page and the steps after them are taken.
-        unsafe extern "system" fn on_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
-            let (rec, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
-            match rec.ExceptionCode {
-                EXCEPTION_ACCESS_VIOLATION if rec.NumberParameters >= 2 && on_fault(rec.ExceptionInformation[1]) => {
-                    context.EFlags |= 0x100;
-                    CONTINUE_EXECUTION
-                }
-                EXCEPTION_SINGLE_STEP if on_step() => {
-                    context.EFlags &= !0x100;
-                    CONTINUE_EXECUTION
-                }
-                _ => CONTINUE_SEARCH,
-            }
-        }
-
-        /// In front of the handlers there are (the platform's fault reporter).
-        pub fn install() -> bool {
-            unsafe { !AddVectoredExceptionHandler(1, Some(on_exception)).is_null() }
-        }
-    }
+/// Stops context `i` and drops what the decoder kept of it.
+pub fn clear(i: u32) {
+    let Some(i) = index(i) else { return };
+    ENABLED[i].store(false, Ordering::SeqCst);
+    CLEAR[i].store(true, Ordering::SeqCst);
+    CLEARS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// ITC_XMA_POLL / no trap: the registers polled (commands can be lost).
-fn poll_registers() {
-    let page = memory::host(PAGE) as *mut u32;
-    for g in 0..GROUPS {
-        for base in [REG_KICK, REG_LOCK, REG_CLEAR] {
-            let p = unsafe { page.add((base + g - 0x400) as usize) };
-            let v = unsafe { p.read_volatile() };
-            if v != 0 {
-                unsafe { p.write_volatile(0) };
-                on_write(base + g, u32::from_le(v));
-            }
-        }
-    }
-    unsafe { page.add((REG_CURRENT_CONTEXT - 0x400) as usize).write_volatile(CURRENT.load(Ordering::SeqCst).to_le()) };
+/// `0x200 | i` while the decoder runs context i, else 0.
+pub fn current() -> u32 {
+    CURRENT.load(Ordering::SeqCst)
 }
 
-fn trapped() -> bool {
-    #[cfg(all(any(target_os = "linux", target_os = "windows"), target_arch = "x86_64"))]
-    return trap::installed();
-    #[allow(unreachable_code)]
-    false
+/// The HAL's reset of the chip. A lock only waits on a context the decoder
+/// is running, which takes it well under the HAL's 125 ms: counted, and
+/// nothing else.
+pub fn reset() {
+    RESETS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Guest address of context 0.
+pub fn array() -> u32 {
+    ARRAY.load(Ordering::Acquire)
+}
+
+/// For tests: the context array at `a`, without the decoder thread.
+#[cfg(test)]
+pub(super) fn init_for_test(a: u32) {
+    let _ = ARRAY.compare_exchange(0, a, Ordering::AcqRel, Ordering::Acquire);
+}
+
+#[cfg(test)]
+pub(super) fn set_current(v: u32) {
+    CURRENT.store(v, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(super) fn enabled(i: u32) -> bool {
+    ENABLED[i as usize].load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(super) fn cleared(i: u32) -> bool {
+    CLEAR[i as usize].load(Ordering::SeqCst)
 }
 
 pub fn init() {
@@ -363,17 +134,7 @@ pub fn init() {
         a = b;
     }
     ARRAY.store(a, Ordering::Release);
-    fill_page(memory::host(PAGE) as *mut u32);
-    let poll = std::env::var("ITC_XMA_POLL").is_ok_and(|v| v != "0");
-    #[cfg(all(any(target_os = "linux", target_os = "windows"), target_arch = "x86_64"))]
-    if !poll && !trap::install() {
-        tracing::warn!("[xma] can't trap the register page; polling it (commands may be lost)");
-    }
-    tracing::info!(
-        "[xma] {CONTEXT_COUNT} contexts at {a:08X} (physical {:08X}); registers {}",
-        memory::physical(a),
-        if trapped() { "trapped" } else { "polled" }
-    );
+    tracing::info!("[xma] {CONTEXT_COUNT} contexts at {a:08X} (physical {:08X})", memory::physical(a));
     std::thread::Builder::new().name("xma".into()).spawn(decoder_thread).expect("can't start the XMA thread");
 }
 
@@ -879,14 +640,9 @@ fn run(i: u32, c: &mut Context, stats: &mut Stats, seen: &mut std::collections::
 
 fn decoder_thread() {
     let mut last_line = Instant::now();
-    let mut logged_writes = 0usize;
     let mut seen = std::collections::HashSet::new();
-    let polled = !trapped();
     loop {
         let wake = WAKE.load(Ordering::SeqCst);
-        if polled {
-            poll_registers();
-        }
         {
             let mut cs = CONTEXTS.lock().unwrap();
             if cs.is_empty() {
@@ -914,29 +670,16 @@ fn decoder_thread() {
                 CURRENT.store(0, Ordering::SeqCst);
             }
         }
-        // The first register writes, as the game made them.
-        let n = (WRITES_N.load(Ordering::Relaxed) as usize).min(WRITE_LOG);
-        while logged_writes < n {
-            let v = WRITES[logged_writes].load(Ordering::Relaxed);
-            if v != 0 || logged_writes < 4 {
-                tracing::debug!("[xma] register {:03X} <- {:08X}", v >> 32, v as u32);
-            }
-            logged_writes += 1;
-        }
         if last_line.elapsed() >= Duration::from_secs(10) {
             let s = std::mem::take(&mut *STATS.lock().unwrap());
             let allocated = CONTEXTS.lock().unwrap().iter().filter(|c| c.allocated).count();
             let enabled = ENABLED.iter().filter(|e| e.load(Ordering::Relaxed)).count();
-            #[cfg(all(any(target_os = "linux", target_os = "windows"), target_arch = "x86_64"))]
-            let faults = trap::FAULTS.swap(0, Ordering::Relaxed);
-            #[cfg(not(all(any(target_os = "linux", target_os = "windows"), target_arch = "x86_64")))]
-            let faults = 0;
-            if allocated != 0 || faults != 0 {
+            let resets = RESETS.swap(0, Ordering::Relaxed);
+            let (kicks, locks, clears) = (KICKS.swap(0, Ordering::Relaxed), LOCKS.swap(0, Ordering::Relaxed), CLEARS.swap(0, Ordering::Relaxed));
+            // Also when every context was released meanwhile: its frames count.
+            if allocated != 0 || kicks + locks + clears + resets + s.frames != 0 {
                 tracing::info!(
-                    "[xma] 10 s: {allocated} contexts ({enabled} enabled), {} kicks, {} locks, {} clears, {faults} register faults; {} frames ({} errors), {} buffers used, {} loops, {} split frames, {} empty rings, {} out of input",
-                    KICKS.swap(0, Ordering::Relaxed),
-                    LOCKS.swap(0, Ordering::Relaxed),
-                    CLEARS.swap(0, Ordering::Relaxed),
+                    "[xma] 10 s: {allocated} contexts ({enabled} enabled), {kicks} kicks, {locks} locks, {clears} clears, {resets} resets; {} frames ({} errors), {} buffers used, {} loops, {} split frames, {} empty rings, {} out of input",
                     s.frames,
                     s.errors,
                     s.swaps,
@@ -994,55 +737,6 @@ guest_import! {
 
 guest_import! { pub fn XMAReleaseContext(c: u32) -> u32 { release_context(c); 0 } }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "windows"), target_arch = "x86_64"))]
-mod trap_tests {
-    use super::*;
-
-    /// Commands in a row to one register, which polling would lose, then
-    /// from several threads taking turns. Contexts 256-319: no other test's.
-    #[test]
-    fn every_register_write_is_taken() {
-        memory::init().unwrap();
-        static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        assert!(*ONCE.get_or_init(trap::install));
-        let reg = |r: u32| REGISTERS + r * 4;
-        // The HAL's stores are byte-reversed (stwbrx): host order in memory.
-        let write = |r: u32, v: u32| unsafe { (memory::host(reg(r)) as *mut u32).write_volatile(v.to_le()) };
-        let enabled = |g: u32| (0..32).map(|b| (ENABLED[(g * 32 + b) as usize].load(Ordering::SeqCst) as u32) << b).sum::<u32>();
-        for b in 0..32 {
-            write(REG_KICK + 8, 1 << b);
-        }
-        assert_eq!(enabled(8), u32::MAX);
-        for b in (0..32).step_by(2) {
-            write(REG_LOCK + 8, 1 << b);
-        }
-        assert_eq!(enabled(8), 0xAAAA_AAAA);
-        // A command register reads as 0, the context array as set up.
-        let read = |r: u32| u32::from_le(unsafe { (memory::host(reg(r)) as *const u32).read_volatile() });
-        assert_eq!(read(REG_KICK + 8), 0);
-        assert_eq!(read(REG_CONTEXT_ARRAY), memory::physical(ARRAY.load(Ordering::Relaxed)));
-        let turn = Mutex::new(());
-        std::thread::scope(|s| {
-            for t in 0..8u32 {
-                let turn = &turn;
-                s.spawn(move || {
-                    for b in 0..4 {
-                        for r in [REG_KICK, REG_LOCK, REG_KICK] {
-                            let _t = turn.lock().unwrap();
-                            write(r + 9, 1 << (t * 4 + b));
-                        }
-                    }
-                });
-            }
-        });
-        assert_eq!(enabled(9), u32::MAX);
-        for g in [8, 9] {
-            write(REG_LOCK + g, u32::MAX);
-            assert_eq!(enabled(g), 0);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1073,11 +767,12 @@ mod tests {
 
     #[test]
     fn commands() {
-        on_write(REG_KICK + 1, 1 << 3);
+        kick(35);
         assert!(ENABLED[35].load(Ordering::SeqCst));
-        on_write(REG_LOCK + 1, 1 << 3);
+        lock(35);
         assert!(!ENABLED[35].load(Ordering::SeqCst));
-        on_write(REG_CLEAR, 1);
-        assert!(CLEAR[0].swap(false, Ordering::SeqCst));
+        clear(300);
+        assert!(CLEAR[300].swap(false, Ordering::SeqCst));
+        kick(CONTEXT_COUNT); // not a context: ignored
     }
 }

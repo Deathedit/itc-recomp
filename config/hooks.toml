@@ -40,4 +40,12 @@ hooks = [
     0x8258DAA8,
     # XAudio's thread rendezvous, a spin wait that yields (game/spin.rs).
     0x8245A940,
+    # XAudio's XMA HAL: the functions that used the decoder's registers
+    # (apu/hal.rs).
+    0x8245C638, # start: the context array's address
+    0x8245D138, # create and clear contexts
+    0x8245D208, # lock
+    0x8245D288, # wait for the lock, reset after 125 ms
+    0x8245D350, # copy the locked contexts out
+    0x8245D4D0, # copy them back and kick
 ]

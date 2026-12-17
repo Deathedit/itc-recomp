@@ -25,13 +25,11 @@ The game builds and runs natively on Windows: menus, races, sound, high resoluti
   the stacks of its early threads above 4 GiB, and about 1 start in 100 failed with "can't reserve the guest address
   space ... (error 487)". `itc.exe` is linked with `/HIGHENTROPYVA:NO` (`crates/runtime/build.rs`): 0 failures in
   1000 starts. The error now lists what is in the way.
-- **Faults:** vectored exception handlers instead of signals. Three are installed, each in front of the one before:
-  the fault reporter, the XMA trap, the texture write tracking. Each takes only its own pages and passes everything
-  else on: Rust panics come through them too.
+- **Faults:** vectored exception handlers instead of signals. Two are installed, the second in front of the first:
+  the fault reporter and the texture write tracking. Each takes only its own pages and passes everything else on:
+  Rust panics come through them too.
   - **Texture write tracking (`gpu/watch.rs`)** takes refused writes in the physical windows.
-  - **XMA register trap (`apu/xma.rs`)** takes accesses to the register page, sets the trap flag in the `CONTEXT`, and
-    closes the page again on `EXCEPTION_SINGLE_STEP`. A debugger that takes single steps itself gets in the way:
-    `ITC_XMA_POLL=1`.
+  - The XMA register trap is gone (2026-12-17): XAudio's six register functions are Rust now (`apu/hal.rs`).
 - **Shared present (`gpu/vk/share.rs`):** an NT handle (`VK_KHR_external_memory_win32`) instead of an fd. An import
   doesn't own the handle, so it's closed afterwards. `ITC_SHARED_PRESENT=0` goes back to copies through host memory.
 - **The exe:** the game's icon, from the title image in the XEX's XDBF, built into a `.res` file by
@@ -44,7 +42,7 @@ The game builds and runs natively on Windows: menus, races, sound, high resoluti
 ## Checked (2026-12-17)
 - **Clean clone:** the README's steps work from a Developer PowerShell in about 90 s. `generated\` and `shaders.pack`
   are byte-identical to the ones made on Linux.
-- **Tests:** `cargo test --release --features itc-runtime/bundled-sdl` passes, the trap's and the write tracking's
+- **Tests:** `cargo test --release --features itc-runtime/bundled-sdl` passes, the write tracking's
   included. The tests that read the game's files find them in the repository's `game` folder (or
   `ITC_GAME`).
 - **Story script** (`scripts/autopress/throttle_first_race.txt`, 190 s): through the first race to the garage, no

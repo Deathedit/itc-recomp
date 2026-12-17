@@ -36,9 +36,9 @@ Meant to behave exactly as before. `Cargo.lock` and the Linux section of `.cargo
 - **Story script** (`throttle_first_race.txt`, 190 s, headless, fresh `--user`), on main and on the branch: menu
   frames 2380-3180 byte-identical. Compare second runs.
 - **A race in a window with sound**, 2x or 3x at 21:9:
-  - `itc.log` has "registers trapped", "texture write tracking on" and "showing the renderer's present images
+  - `itc.log` has "texture write tracking on" and "showing the renderer's present images
     directly";
-  - the `[xma]` lines: as many locks as kicks, about 3 register faults per kick, 0 errors;
+  - the `[xma]` lines: as many locks as kicks, 0 resets, 0 errors;
   - the `[audio]` lines: 187.5 frames/s, 0 underruns;
   - frames/s as on main;
   - `/proc/<pid>/fd` doesn't grow when the resolution is switched a few times (the fd import).
@@ -210,6 +210,8 @@ voice's own (voice + 0x10C), and the voices are spread over two worker threads.
   rule out a rare loss: it takes the same register, or a store while the handler refills the page.
 - **A fix for both systems,** if wanted: let the recompiler emit a direct call for the register accesses of those six
   functions. No page to open, no faults, no window.
+- **Done another way (2026-12-17):** the six functions are hooked and written in Rust (`apu/hal.rs`), calling the
+  decoder directly. The page, the trap and `ITC_XMA_POLL` are gone, and with them the window.
 
 ### 2. GPU at 3x: Windows is slower where there are many vertices
 Same run, twice: 3.42/3.39, 3.28/3.25 and 3.73/3.36 ms busy a frame (frames 1501-2000, 2001-2500, 2501-3000), about
