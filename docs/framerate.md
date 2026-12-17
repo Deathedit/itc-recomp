@@ -308,6 +308,24 @@ The offsets are constant after the first seconds: B launches slightly slower (sp
   the wrong car and loops in the shop. `scripts/autopress/throttle_first_race_60.txt` holds Down for
   the whole step (`D!`): it buys another car than the RX-8, but reaches the first race and finishes it.
 
+**Headroom: the race at 480** (2026-12-17, a test only). 480 isn't a setting. A scratch build had 480 added to
+`RATES` (`game/framerate.rs`) and ran with `ITC_FRAMERATE=480`. The game at 480 wasn't checked (physics, timers,
+animations): these numbers are about speed alone. Demo race, 21:9, MSAA off, medium shadows and reflections,
+headless; RTX 5080 (driver 620.85.02), Ryzen 7 9800X3D. The race's frames from 300 after its start to its end,
+about 1,700 a run: the demo race lasts about 2,000 frames at any rate (8.6 s at 240, 4.9 s at 480). One run each.
+
+| resolution | vertex cache | frames/s | frames over 3.1 ms | GPU ms a frame (median) | CP ms a frame (median) | PCIe received, highest |
+|---|---|---|---|---|---|---|
+| 1x | off | 432 | 11.9% | 2.00 | 1.30 | 19.8 GB/s |
+| 1x | on | 473 | 1.5% | 1.40 | 1.70 | 1.2 GB/s |
+| 2x | off | 356 | 29.4% | 2.90 | 1.30 | 16.5 GB/s |
+| 2x | on | 470 | 1.8% | 1.70 | 1.50 | 1.2 GB/s |
+| 3x | off | 294 | 71.8% | 3.30 | 1.20 | 13.5 GB/s |
+| 3x | on | 391 | 18.4% | 2.40 | 1.50 | 1.1 GB/s |
+
+- 480 leaves 2.08 ms a frame. With the vertex cache, 1x and 2x come close to it. At 3x the GPU needs 2.4 ms.
+- The CP thread (the D3D records to Vulkan) stays under 2.08 ms in every run.
+
 ## Known issues (60)
 - **Battle races end early above 30:** the first story race (an SP battle) lasts 23 s at 30,
   18.6 s at 60 and 10.3 s at 120, with or without the menu limit: the battle gauge (or something
