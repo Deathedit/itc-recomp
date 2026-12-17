@@ -106,6 +106,11 @@ pub fn written_since(start: u32, end: u32, since: u32) -> bool {
     pages(start, end).any(|p| WRITTEN[p].load(Ordering::Acquire) >= since)
 }
 
+/// The generation of the last write to physical page `page` (0: none seen).
+pub fn last_written(page: u32) -> u32 {
+    WRITTEN[page as usize].load(Ordering::Acquire)
+}
+
 /// The same for CPU writes only.
 pub fn cpu_written_since(start: u32, end: u32, since: u32) -> bool {
     if LAST_WRITE.load(Ordering::SeqCst) < since {

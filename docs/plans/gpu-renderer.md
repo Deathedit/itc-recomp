@@ -210,6 +210,9 @@ draws are counted and skipped and resolves fill their destination with the last 
   (clamped). Each dump waits for the GPU.
 - `ITC_TEXTURE_WATCH=0`: no write protection; every texture is rehashed once per frame (the old path).
 - `ITC_INDEX_CACHE=0`: indices are rebuilt and uploaded every draw (no index cache).
+- `ITC_VERTEX_CACHE=1`: vertex data in video memory (`vk/vertex_cache.rs`, off by default for now);
+  `ITC_VERTEX_CACHE_CHECK=1` compares the copies with guest memory at every use and logs draws that read past
+  their vertex buffer (slow).
 - `ITC_STATE_SKIP=0`: every draw binds and sets all its state, even what the previous draw set.
 - `ITC_RENDER_TIMERS=1`: the `[vk]` frame line's draw and texture times, with draw time split into
   sync, indices, constants, set 1 and recording (off by default, those read 0: the clock reads per

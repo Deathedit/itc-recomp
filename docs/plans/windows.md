@@ -4,14 +4,9 @@ The game builds and runs natively on Windows: menus, races, sound, high resoluti
 2026-12-17 on Windows 10 (19045) with an RTX 5080 (driver 32.0.16.1742). The build steps are in the README.
 
 ## Left to do
-- **240 at 3x and 21:9.** Races average 183-224 frames/s there, with the GPU at 96-98% (see Speed). Why a frame
-  takes more GPU time than on Linux isn't known.
-- **Byte-compare with Linux:** menu frames 2380-3180 against Linux frame dumps (`ITC_DUMP_FRAMES=dir:20:400-5400`).
-  Needs the dumps from the Linux machine. Only on the same GPU model, and the driver may still round differently: a
-  few pixels off by 1 isn't a bug. Compare second runs, and menus only.
-- **The Linux build after these changes** was only type-checked on Windows. The fault handlers (`gpu/watch.rs`,
-  `apu/xma.rs`) and the image sharing (`gpu/vk/share.rs`) were reorganised, so run it there once: what to check, and
-  the GPU profile to compare, is in `windows-linux-check.md`.
+- **240 at 3x and 21:9:** done headless with the vertex cache (`ITC_VERTEX_CACHE=1`, see Speed), still off by
+  default until Linux has checked it (`windows-linux-check.md`, section 4). Then try it in a window.
+- **The vertex cache on Linux:** `windows-linux-check.md`, section 4.
 - **Not tried:** AMD and Intel drivers, gamepads, Windows 11, full screen, a long session.
 - The runtime tests that load the game's XEX skip themselves: `GAME_XEX` in `crates/runtime/src/tests.rs` is a fixed
   Linux path.
@@ -49,6 +44,11 @@ The game builds and runs natively on Windows: menus, races, sound, high resoluti
   faults, no skipped draws. In PowerShell set each variable with `$env:NAME = "value"` first.
 - **Sound:** 187.5 frames/s through WASAPI, no underruns, as many XMA locks as kicks, no decode errors.
 - **Vulkan validation** (`ITC_VK_VALIDATION=1`) over an attract race in a window: no messages.
+- **Same frames as Linux:** menu frames 2380-3180 of the story script, 40 of 41 byte-identical to Linux's dumps, in
+  two runs. Frame 3180 is a race frame: the race started at game frame 3164 there and differs by load timing.
+- **The Linux build** of this branch: built, tested and run on Linux (`windows-linux-check.md`, results).
+- **PCIe:** 4.0 x16 under load. Power plan, ASPM, HAGS and VBS made no difference; neither did importing the section
+  uncached.
 
 ## Speed
 Races at 21:9 with the 240 limit, MSAA off, medium shadows and reflections, RTX 5080. GPU time is `gpu` in the log's
@@ -62,6 +62,11 @@ frame lines; 240 needs 4.17 ms.
 | 3x, window, frames copied through host memory | 125-141 | 7.1-8.0 |
 | 3x, window, shared present | 183-224 | 4.4-5.4 |
 | 3x, Linux, window (a log of 2026-12-16) | 240 | 3.3 |
+| 3x, headless, demo race, vertex cache off | 197-199 | 5.0 |
+| 3x, headless, demo race, `ITC_VERTEX_CACHE=1` | 240 | 2.5 |
 
 - The Linux race was longer (44 s against 5-15 s) and drew slightly more (5160 pixels wide, not 5040).
+- **Why Windows was slower:** passes with many vertices took 1.7-1.9 times as long as on Linux (resolves the same),
+  with 12-16 GB/s coming over PCIe. Windows reads the imported section more slowly; the vertex cache takes that
+  traffic away (15 -> 1 GB/s).
 - Frame pacing is fine: at 1x and 2x 99% of the frames come within about 5 ms, so `thread::sleep` is precise enough.

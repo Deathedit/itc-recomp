@@ -27,6 +27,7 @@ pub mod present;
 pub mod share;
 pub mod host_shaders;
 pub mod spirv;
+mod vertex_cache;
 
 use super::cp::{Backend, Frame, FrontBuffer};
 use super::draw::{self, Topology};
@@ -641,6 +642,8 @@ struct ResolveCompute {
 struct Batch {
     value: u64,
     cmd: vk::CommandBuffer,
+    /// The vertex copies that ran in front of it (`vertex_cache`).
+    uploads: Option<vk::CommandBuffer>,
     pools: Vec<vk::DescriptorPool>,
     ring_end: u64,
 }
@@ -815,6 +818,8 @@ pub struct Renderer {
     present: present::PresentRing,
     /// Index lists kept on the GPU (None: ITC_INDEX_CACHE=0 or no memory).
     index_cache: Option<index_cache::IndexCache>,
+    /// Vertex data in video memory (None: off, or no shadow).
+    vertex_cache: Option<vertex_cache::VertexCache>,
     /// Resolve destinations at the resolution scale, by 1x base (`scaled.rs`).
     scaled: HashMap<u32, scaled::ScaledSurface>,
     /// Freed surfaces waiting for the GPU: (timeline value, buffer, memory).
@@ -1282,29 +1287,35 @@ impl Renderer {
             let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(if push_range { &push } else { &[] }), None)?;
 
             let static_sizes = [
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 },
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, descriptor_count: 4 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 2 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, descriptor_count: 8 },
             ];
-            let static_pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&static_sizes), None)?;
-            let set0 = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(static_pool).set_layouts(&[set0_layout]))?[0];
-            let phys_info = [vk::DescriptorBufferInfo { buffer: physical, offset: 0, range: vk::WHOLE_SIZE }];
+            let static_pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&static_sizes), None)?;
+            // Set 0 over a buffer of physical memory (guest memory, or the
+            // shadow: `vertex_cache`).
             let ubo = |range: u64| [vk::DescriptorBufferInfo { buffer: ring.buffer, offset: 0, range }];
             let (u1, u2, u3, u4) = (ubo(8192), ubo(160), ubo(768), ubo(std::mem::size_of::<xenos::SystemConstants>() as u64));
-            let mut writes = vec![vk::WriteDescriptorSet::default()
-                .dst_set(set0)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&phys_info)];
-            for (b, info) in [(1, &u1), (2, &u2), (3, &u3), (4, &u4)] {
-                writes.push(
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set0)
-                        .dst_binding(b)
-                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
-                        .buffer_info(info),
-                );
-            }
-            d.update_descriptor_sets(&writes, &[]);
+            let static_set = |memory: vk::Buffer| -> Result<vk::DescriptorSet> {
+                let set = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(static_pool).set_layouts(&[set0_layout]))?[0];
+                let phys_info = [vk::DescriptorBufferInfo { buffer: memory, offset: 0, range: vk::WHOLE_SIZE }];
+                let mut writes = vec![vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&phys_info)];
+                for (b, info) in [(1, &u1), (2, &u2), (3, &u3), (4, &u4)] {
+                    writes.push(
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(set)
+                            .dst_binding(b)
+                            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+                            .buffer_info(info),
+                    );
+                }
+                d.update_descriptor_sets(&writes, &[]);
+                Ok(set)
+            };
+            let set0 = static_set(physical)?;
 
             let gs = gpu.shader_module(&spirv::rect_list_geometry_shader())?;
             let test_modules = if std::env::var("ITC_TEST_SHADERS").is_ok_and(|v| v != "0") {
@@ -1498,8 +1509,13 @@ impl Renderer {
                 },
                 if libraries.is_some() { "linked from libraries" } else { "created whole" }
             );
+            let vertex_cache = match &resolve_cs {
+                Some(c) if vertex_cache::enabled() => Some(vertex_cache::VertexCache::new(static_set(c.shadow)?)),
+                _ => None,
+            };
             Ok(Renderer {
                 resolve_cs,
+                vertex_cache,
                 pending: Vec::new(),
                 physical,
                 physical_memory,
@@ -1679,6 +1695,7 @@ impl Renderer {
         while self.in_flight.front().is_some_and(|b| b.value <= done) {
             let b = self.in_flight.pop_front().unwrap();
             self.free_cmds.push(b.cmd);
+            self.free_cmds.extend(b.uploads);
             for p in b.pools {
                 unsafe { self.gpu.device.reset_descriptor_pool(p, vk::DescriptorPoolResetFlags::empty()).ok() };
                 self.free_pools.push(p);
@@ -1772,24 +1789,28 @@ impl Renderer {
         self.last_set1 = None;
     }
 
+    /// A command buffer, begun.
+    fn take_cmd(&mut self) -> Result<vk::CommandBuffer> {
+        let d = &self.gpu.device;
+        let cmd = match self.free_cmds.pop() {
+            Some(c) => c,
+            None => unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.cmd_pool).command_buffer_count(1))?[0] },
+        };
+        unsafe {
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+        }
+        Ok(cmd)
+    }
+
     fn begin(&mut self) -> Result<()> {
         if self.recording {
             return Ok(());
         }
         self.reclaim();
-        self.cmd = match self.free_cmds.pop() {
-            Some(c) => c,
-            None => unsafe {
-                self.gpu
-                    .device
-                    .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.cmd_pool).command_buffer_count(1))?[0]
-            },
-        };
-        unsafe {
-            self.gpu.device.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
-            self.gpu
-                .device
-                .begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+        self.cmd = self.take_cmd()?;
+        if let Some(c) = self.vertex_cache.as_mut() {
+            c.begin_batch();
         }
         if let Some(t) = self.overlay_timer.as_mut() {
             t.begin(&self.gpu.device, self.cmd, self.submitted + 1); // overlay hook
@@ -1959,18 +1980,20 @@ impl Renderer {
         if let Some(t) = self.pass_timer.as_mut() {
             t.end(&self.gpu.device, self.cmd);
         }
+        let uploads = self.vertex_uploads()?;
         unsafe {
             let d = &self.gpu.device;
             d.end_command_buffer(self.cmd)?;
-            let cmds = [self.cmd];
+            let cmds = [uploads.unwrap_or_default(), self.cmd];
+            let cmds = if uploads.is_some() { &cmds[..] } else { &cmds[1..] };
             let sems = [self.timeline];
             let values = [value];
             let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
-            let info = vk::SubmitInfo::default().command_buffers(&cmds).signal_semaphores(&sems).push_next(&mut timeline_info);
+            let info = vk::SubmitInfo::default().command_buffers(cmds).signal_semaphores(&sems).push_next(&mut timeline_info);
             d.queue_submit(self.gpu.queue, &[info], vk::Fence::null())?;
         }
         self.submitted = value;
-        self.in_flight.push_back(Batch { value, cmd: self.cmd, pools: std::mem::take(&mut self.batch_pools), ring_end: self.ring.head });
+        self.in_flight.push_back(Batch { value, cmd: self.cmd, uploads, pools: std::mem::take(&mut self.batch_pools), ring_end: self.ring.head });
         self.recording = false;
         if !set1_keep() {
             self.retire_set1_cache();
@@ -3458,7 +3481,20 @@ impl Renderer {
         self.begin()?;
         // Set 1 after the last possible submit (its pool belongs to the batch).
         // With push descriptors there is none: the textures are pushed when
-        // the draw is recorded.
+        // the draw is recorded. Set 0 here too: the copies it may queue go
+        // with this batch.
+        let set0 = match &ps_info {
+            Some((v, p)) if p.info.vertex_fetch_constants.is_empty() => {
+                if vertex_cache::checking() && self.vertex_cache.is_some() && let Some(vs) = &shaders.vs {
+                    self.vertex_bounds_check(st, vs, packet);
+                }
+                self.vertex_set(v.info.vertex_fetch_constants.iter().map(|&i| {
+                    let (a, _, s) = st.constants.vertex(i as usize);
+                    (a, s)
+                }))
+            }
+            _ => self.set0,
+        };
         let t1 = tc.map(|_| std::time::Instant::now());
         let set1 = if self.gpu.push_descriptor.is_some() { Ok(vk::DescriptorSet::null()) } else { self.set1(&tex_bindings) };
         self.scratch_bindings = tex_bindings;
@@ -3621,7 +3657,7 @@ impl Renderer {
         let bias_slope = bias_scale / 16.0 * sc_.y as f32;
         let state = DrawState {
             pipeline,
-            sets: [self.set0, set1],
+            sets: [set0, set1],
             offsets,
             index_buffer,
             viewport: [svw, svh],
@@ -4135,6 +4171,11 @@ impl Backend for Renderer {
             }
         }
         self.save_pipeline_cache(false);
+        if frame % 600 == 0
+            && let Some(c) = &self.vertex_cache
+        {
+            tracing::info!("[vk] {}", c.line());
+        }
         if frame % 600 == 0
             && let Some(c) = &self.index_cache
         {

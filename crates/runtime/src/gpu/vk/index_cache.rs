@@ -14,7 +14,7 @@ use super::*;
 const SIZE: u64 = 64 << 20;
 /// D3D's own 1 MB ring (allocated at 0x1A000 by CreateDevice): what it holds
 /// changes every frame.
-const RING_END: u32 = 0x11_A000;
+pub(super) const RING_END: u32 = 0x11_A000;
 /// A list whose guest range was written is left uncached for this many frames.
 const COOL_DOWN: u64 = 300;
 

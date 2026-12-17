@@ -1,5 +1,7 @@
 # For the Linux side: check the `windows-build` branch
 
+**Now to do: section 4, the vertex cache.** Sections 1-3 are done (results at the end).
+
 The Windows session (2026-12-17) got the game running natively. On the way it changed code that Linux runs too, but
 could only type-check it for Linux (`cargo check --target x86_64-unknown-linux-gnu`, tests included, no errors).
 **Nothing on this branch has been linked or run on Linux.** State of the Windows build: `docs/plans/windows.md`.
@@ -106,6 +108,74 @@ ITC_FRAME_CLOCK=1 ITC_NO_AUDIO=1 ITC_AUTOPRESS_SEQ=@scripts/autopress/throttle_f
 with a fresh `build/u-dump` and `resolution = "1x"`, `aspect = "16:9"`, `msaa = "off"`, `frame_limit = "30"`,
 `menu_limit = "30"` in its `settings.toml`. That's 41 frames, about 113 MB. Please pack `build/frames-linux` for the
 user to copy over; they don't go in git.
+
+## 4. To do: check the vertex cache, then turn it on
+Your suggestion from the results below (vertex ranges in video memory) is built: `gpu/vk/vertex_cache.rs`, shared code,
+**off by default on both systems**. On Windows it is fast and correct (table below). The user wants it on by default
+for both if it does as well on Linux. It was only type-checked for Linux; nothing of it has run there.
+
+**If the checks pass:** set `DEFAULT` to `true` in `vertex_cache.rs` (one line, with its comment), change "off by
+default" in `docs/notes.md` and `docs/plans/gpu-renderer.md`, and write the results at the end of this file. If one
+fails, leave it off and write down what you saw.
+
+### How it works
+- Pages that draws fetch vertices from are copied to the device-local shadow of guest memory, the buffer resolves write
+  (same offsets, so no extra video memory and no shader changes). A draw whose ranges are all current there binds
+  descriptor set 0 over the shadow (`Renderer::vertex_set`); any other draw reads guest memory as before.
+- The copies go into a second command buffer, submitted in front of the batch's own (`vertex_uploads`).
+- Copied pages are write-protected with `gpu/watch.rs`. A written page is stale, and stays uncached for 300 frames.
+- **Never copied:** D3D's ring, pages of lazy or this frame's resolves, and pages the GPU writes earlier in the same
+  batch (`batch_generation`, `pending`).
+
+### What could be wrong
+| where | what |
+|---|---|
+| `vertex_pages` | a write to guest memory that neither faults nor calls `mark_written`: stale models. The check mode below looks for this |
+| `vertex_pages` against `lazy.rs` | the shadow now has two owners. A vertex copy over a page a resolve owns would show up as a broken texture |
+| `watch.rs` | more pages are protected than before: more SIGSEGVs when a level loads over old vertex data |
+| `Renderer::submit` | two command buffers in one submit; the GPU timers (`ITC_GPU_PASSES`, `gpu` in the frame lines) don't count the first |
+
+### The checks
+Compare `ITC_VERTEX_CACHE=1` with `ITC_VERTEX_CACHE=0`, both from this branch.
+1. **Build and tests:** no warnings, 182 tests (one new: `vertex_cache::tests`).
+2. **Speed:** the demo race with section 2's command and settings, with and without the cache, and
+   `nvidia-smi dmon -s t` during the race (about 41-49 s). At the 240 limit the frame rate can't rise on Linux, so look
+   at the GPU time (about 3.3 ms before) and the PCIe traffic (8-11 GB/s before). Raise the limit if you want to see
+   frames/s.
+3. **Same picture, menus:** section 3's command, with and without: 41 of 41 byte-identical.
+4. **Same picture, race:** the demo race, with and without, twice each:
+   ```
+   ITC_FRAME_CLOCK=1 ITC_NO_AUDIO=1 ITC_DUMP_FRAMES=build/race-on:10:1180-1800 ITC_VERTEX_CACHE=1 \
+     target/release/itc game --headless --seconds 66 --quiet --user build/u-race --log-dir build/l-race
+   ```
+   with section 3's `settings.toml` (the 30 limit matters: at 60 the race isn't the same from run to run).
+   Then `ITC_VERTEX_CACHE=0` into `build/race-off`. 63 frames each; all four runs should be byte-identical.
+5. **Self-check:** the story script and the demo race with `ITC_VERTEX_CACHE=1 ITC_VERTEX_CACHE_CHECK=1` (slow). The
+   `vertex cache:` line in `itc.log` (every 600 frames) must end with "0 pages differ, 0 draws read past their buffer".
+   The check mode was tested on Windows by breaking the cache on purpose (writes ignored; buffers taken as a quarter
+   of their size): it reported both. Without the break it reports nothing.
+6. **Validation:** `ITC_VK_VALIDATION=1` over the demo race: no messages.
+7. **Play it** in a window, the story into a second race if you can: models flickering, exploding or missing would be a
+   missed write; broken textures, a clash with a resolve. `ITC_VERTEX_CACHE=0` tells whether it's the cache.
+
+### On Windows (2026-12-17, RTX 5080, driver 617.42)
+Demo race, 3x 21:9, the 240 limit, headless, two runs each:
+
+| | frames/s | GPU ms a frame | PCIe received |
+|---|---|---|---|
+| `ITC_VERTEX_CACHE=0` | 198.7, 197.3 | 4.97, 5.01 | 15.3-15.6 GB/s |
+| `ITC_VERTEX_CACHE=1` | 240.0, 240.0 | 2.50, 2.51 | 1.0-1.05 GB/s |
+
+- **All the race's vertex data is 23 MB**, copied once. Before, it came over PCIe every pass (about 75 MB a frame).
+- **Draws:** 92% read video memory. Almost all the others are D3D's ring; a few hundred pages are written during the
+  race and stay uncached for 300 frames.
+- **Same picture:** menu frames 2380-3180, two runs with against one without: 41 of 41 byte-identical; demo race at 30 frames/s,
+  every 10th frame 1180-1800: 63 of 63 identical across two runs with and two without.
+- **Self-check:** demo race and story script: 0 pages differ, 0 draws read past their buffer.
+  The story script (190 s, through the first race to the garage): no skipped draws; 58,570 write faults in all
+  against 39,000-53,000 in earlier runs without the cache.
+- **Validation:** no messages over the demo race.
+- **Not checked:** a window (the user's own runs keep it off until it's on by default), the story past the first race.
 
 ## Results from Linux
 2026-12-17, branch at `49edc2a` against main's code. RTX 5080, driver 620.85.02, Ryzen 7 9800X3D.
