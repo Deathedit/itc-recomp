@@ -7,3 +7,9 @@ rustflags = ["-C", "target-cpu=x86-64-v3"]
 # of the `loop { match l }` dispatch; docs/notes.md, 2026-12-13).
 linker = "clang"
 rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "llvm-args=-enable-dfa-jump-thread", "-C", "llvm-args=-disable-early-taildup", "-C", "link-arg=-fuse-ld=lld"]
+
+[target.x86_64-pc-windows-msvc]
+# The same LLVM flags as on Linux (-disable-early-taildup is required there
+# and here), and the lld that comes with Rust: link.exe is slow on the guest.
+linker = "rust-lld"
+rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "llvm-args=-enable-dfa-jump-thread", "-C", "llvm-args=-disable-early-taildup"]

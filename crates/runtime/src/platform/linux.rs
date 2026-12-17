@@ -177,6 +177,13 @@ pub fn breakpoint() {
     }
 }
 
+/// Where the module (the program or a library) holding `pc` is loaded.
+pub fn module_base(pc: usize) -> Option<usize> {
+    let mut info: libc::Dl_info = unsafe { core::mem::zeroed() };
+    let found = pc != 0 && unsafe { libc::dladdr(pc as *const libc::c_void, &mut info) } != 0 && !info.dli_fbase.is_null();
+    found.then_some(info.dli_fbase as usize)
+}
+
 /// Ends the process now, without running destructors under live threads.
 pub fn exit_now(code: i32) -> ! {
     unsafe { libc::_exit(code) }

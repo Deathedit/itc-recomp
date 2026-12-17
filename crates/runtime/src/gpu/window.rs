@@ -414,6 +414,13 @@ impl Window {
         }
     }
 
+    /// No fds, so `memory_fd` is false and nothing gets here.
+    #[cfg(not(unix))]
+    fn import_image(&self, _g: &GpuFrame) -> Result<Imported> {
+        Err(anyhow!("present images are only shared through fds"))
+    }
+
+    #[cfg(unix)]
     fn import_image(&self, g: &GpuFrame) -> Result<Imported> {
         let e = g.export()?;
         // The import owns the handle only if it succeeds.

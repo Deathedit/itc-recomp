@@ -110,11 +110,11 @@ pub fn init() {
         ENABLED.store(false, Ordering::Relaxed);
         tracing::info!("[audio] ITC_NO_AUDIO: no output device; frames are dropped in real time");
     } else {
-        use sdl3::sys::{hints, init as sdl_init};
+        use sdl3::sys::init as sdl_init;
         unsafe {
             // PulseAudio first (PipeWire serves it too); SDL_AUDIO_DRIVER overrides.
             #[cfg(target_os = "linux")]
-            hints::SDL_SetHintWithPriority(hints::SDL_HINT_AUDIO_DRIVER, c"pulseaudio,pipewire,alsa".as_ptr(), hints::SDL_HINT_DEFAULT);
+            sdl3::sys::hints::SDL_SetHintWithPriority(sdl3::sys::hints::SDL_HINT_AUDIO_DRIVER, c"pulseaudio,pipewire,alsa".as_ptr(), sdl3::sys::hints::SDL_HINT_DEFAULT);
             if !sdl_init::SDL_InitSubSystem(sdl_init::SDL_INIT_AUDIO) {
                 tracing::warn!("[audio] SDL audio: {}; no output", sdl_error());
                 ENABLED.store(false, Ordering::Relaxed);

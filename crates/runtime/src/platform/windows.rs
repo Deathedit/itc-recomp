@@ -158,6 +158,17 @@ pub fn breakpoint() {
     }
 }
 
+/// Where the module (the program or a library) holding `pc` is loaded.
+pub fn module_base(pc: usize) -> Option<usize> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
+    };
+    let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    let mut module = core::ptr::null_mut();
+    let found = pc != 0 && unsafe { GetModuleHandleExW(flags, pc as *const u16, &mut module) } != 0 && !module.is_null();
+    found.then_some(module as usize)
+}
+
 pub fn exit_now(code: i32) -> ! {
     unsafe { windows_sys::Win32::System::Threading::ExitProcess(code as u32) }
 }
