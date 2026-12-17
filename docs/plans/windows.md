@@ -4,9 +4,8 @@ The game builds and runs natively on Windows: menus, races, sound, high resoluti
 2026-12-17 on Windows 10 (19045) with an RTX 5080 (driver 32.0.16.1742). The build steps are in the README.
 
 ## Left to do
-- **240 at 3x and 21:9:** done headless with the vertex cache (`ITC_VERTEX_CACHE=1`, see Speed), still off by
-  default until Linux has checked it (`windows-linux-check.md`, section 4). Then try it in a window.
-- **The vertex cache on Linux:** `windows-linux-check.md`, section 4.
+- **240 at 3x and 21:9:** done headless with the vertex cache (see Speed), now on by default on both systems
+  (checked on Linux: `windows-linux-check.md`, section 4). Still to try in a window.
 - **Not tried:** AMD and Intel drivers, gamepads, Windows 11, full screen, a long session.
 - The runtime tests that load the game's XEX skip themselves: `GAME_XEX` in `crates/runtime/src/tests.rs` is a fixed
   Linux path.

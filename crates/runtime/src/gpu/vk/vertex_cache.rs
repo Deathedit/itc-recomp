@@ -18,7 +18,7 @@
 //! The GPU makes the copies (`vertex_uploads`, a command buffer in front of
 //! the batch's own): no render pass is broken up and the CPU doesn't wait.
 //!
-//! `ITC_VERTEX_CACHE=1` turns it on, `=0` off (`DEFAULT` otherwise).
+//! On by default; `ITC_VERTEX_CACHE=0` turns it off.
 //! `ITC_VERTEX_CACHE_CHECK=1` (diagnostic, slow) compares guest memory with
 //! what was copied at every use, and logs draws that read past the end of
 //! their vertex buffer.
@@ -30,9 +30,9 @@ const COOL_DOWN: u64 = 300;
 const PAGE: u32 = watch::PAGE;
 const PAGES: usize = device::PHYSICAL_SIZE as usize / PAGE as usize;
 
-/// Without `ITC_VERTEX_CACHE`. Only checked on Windows so far: `true` once
-/// Linux has been too (docs/plans/windows-linux-check.md).
-const DEFAULT: bool = false;
+/// Without `ITC_VERTEX_CACHE`: on, checked on Windows and Linux
+/// (docs/plans/windows-linux-check.md, section 4).
+const DEFAULT: bool = true;
 
 pub(super) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

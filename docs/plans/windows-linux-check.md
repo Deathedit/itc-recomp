@@ -1,6 +1,6 @@
 # For the Linux side: check the `windows-build` branch
 
-**Now to do: section 4, the vertex cache.** Sections 1-3 are done (results at the end).
+**All four sections are done** (results at the end). The vertex cache is on by default.
 
 The Windows session (2026-12-17) got the game running natively. On the way it changed code that Linux runs too, but
 could only type-check it for Linux (`cargo check --target x86_64-unknown-linux-gnu`, tests included, no errors).
@@ -109,7 +109,7 @@ with a fresh `build/u-dump` and `resolution = "1x"`, `aspect = "16:9"`, `msaa = 
 `menu_limit = "30"` in its `settings.toml`. That's 41 frames, about 113 MB. Please pack `build/frames-linux` for the
 user to copy over; they don't go in git.
 
-## 4. To do: check the vertex cache, then turn it on
+## 4. Check the vertex cache, then turn it on (done, results at the end)
 Your suggestion from the results below (vertex ranges in video memory) is built: `gpu/vk/vertex_cache.rs`, shared code,
 **off by default on both systems**. On Windows it is fast and correct (table below). The user wants it on by default
 for both if it does as well on Linux. It was only type-checked for Linux; nothing of it has run there.
@@ -241,3 +241,37 @@ Same run, twice: 3.42/3.39, 3.28/3.25 and 3.73/3.36 ms busy a frame (frames 1501
 ### 3. Frame dumps
 `private/frames-linux.tar` on the Linux machine (109 MB, 41 frames of 1280x720, not in git): the branch's second run.
 SHA-256 `4e9acabc030674a78dbcb4d939c2c2a2222797934f29148b543cc8310bba3460`. They are byte-identical to main's.
+
+### 4. The vertex cache on Linux: checks 1-6 pass, on by default now
+2026-12-17, branch at `34120cd`, same machine and driver as above. All runs headless; "on" and "off" are
+`ITC_VERTEX_CACHE=1` and `=0` of the same build.
+
+| check | result |
+|---|---|
+| 1. build, tests | no warnings in the build (the tests' old unused `mut` in `overlay/tests.rs` is still there); 182 of 182, twice |
+| 2. speed | see below |
+| 3. menu frames 2380-3180 | 41 of 41 byte-identical, on against off |
+| 4. race frames 1180-1800, every 10th | 63 of 63 byte-identical, on against off, in both pairs whose race started on the same frame (see below) |
+| 5. self-check | story script and demo race: "0 pages differ, 0 draws read past their buffer" |
+| 6. validation | no messages over the demo race |
+| 7. play it in a window | not done here (the user's to do) |
+
+**Speed,** demo race at 3x 21:9 with the 240 limit, two runs each, alternating:
+
+| | frames/s | GPU ms busy a frame (frames 1501-2000, 2001-2500, 2501-3000) | PCIe received, highest seconds |
+|---|---|---|---|
+| off | 237.0, 240.0 | 4.02 3.64 3.71; 3.45 3.28 3.40 | 7.7-11.7 GB/s |
+| on | 239.8, 239.6 | 2.68 2.35 2.41; 2.69 2.33 2.41 | 0.4-0.7 GB/s (one second at 1.1) |
+
+- 22.7 MB copied in all; 92% of the draws read video memory, the rest is D3D's ring (316,000) and pages written lately
+  (27,000). The same split as on Windows.
+- The GPU times leave out the copies' command buffer (as noted under "What could be wrong").
+
+**Race frames vary from run to run on Linux,** with the cache off as much as on. Here, the race started at frame 1184
+or 1185 depending on the load. Within a start frame, runs on and off are byte-identical: `off-1` and `on-2` (1185),
+`off-2` and the self-check run (1184). Two other runs (`on-1` 1184, validation 1185) match neither, so something
+else in the timing varies too. It isn't the cache: two runs without it differ as much.
+
+**Changed:** `DEFAULT = true` in `vertex_cache.rs`, and "off by default" in `docs/notes.md`, `docs/plans/gpu-renderer.md`
+and `docs/plans/windows.md`.
+

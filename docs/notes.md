@@ -790,15 +790,15 @@ Single 10 s runs vary: the same "before" setup measured 95.7 to 118 frames/s at 
   range was written stays uncached for 300 frames; a full cache is dropped after the GPU is done with
   it. Attract run at 60: 2.17 M hits, 1214 lists built. The index buffer is bound once per command
   buffer and each draw passes its first index. `ITC_INDEX_CACHE=0` turns it off.
-- **Vertex cache (`vk/vertex_cache.rs`, 2026-12-17, off by default).** Shaders fetch vertices from guest memory
+- **Vertex cache (`vk/vertex_cache.rs`, 2026-12-17, on by default).** Shaders fetch vertices from guest memory
   in RAM, over PCIe: at 3x a race frame read about 75 MB on Windows, and the passes with many vertices took 1.7-1.9x
   as long as on Linux. The pages draws read are copied once to the resolve shadow (device-local, same offsets), and
   a draw whose ranges are all current there gets set 0 over the shadow. Write-protected (`watch`); a written page
   stays uncached for 300 frames; D3D's ring, resolved ranges and pages the GPU writes in the same batch are never
   copied. The copies run in a command buffer in front of the batch's. Windows, 3x 21:9 demo race: 198 -> 240
-  frames/s, GPU 5.0 -> 2.5 ms, PCIe 15 -> 1 GB/s, 23 MB copied in all; frames byte-identical. `ITC_VERTEX_CACHE=1`
-  turns it on; `ITC_VERTEX_CACHE_CHECK=1` compares the copies with guest memory at every use. To be turned on by
-  default once Linux is checked (docs/plans/windows-linux-check.md, section 4).
+  frames/s, GPU 5.0 -> 2.5 ms, PCIe 15 -> 1 GB/s, 23 MB copied in all; frames byte-identical. Linux, the
+  same race: GPU 3.3-4.0 -> 2.3-2.7 ms, PCIe 8-11 -> under 0.7 GB/s (docs/plans/windows-linux-check.md, section
+  4). `ITC_VERTEX_CACHE=0` turns it off; `ITC_VERTEX_CACHE_CHECK=1` compares the copies with guest memory at every use.
 - **State skipping.** A draw binds and sets only what differs from the previous draw in the same
   command buffer (`DrawState`); forgotten at a new command buffer and after the EDRAM load pass (the
   only other graphics recording in those buffers). `ITC_STATE_SKIP=0` sets everything every draw.
