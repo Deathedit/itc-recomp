@@ -164,6 +164,17 @@ fn open_device() {
     OUT.lock().unwrap().stream = Some(Stream(stream));
 }
 
+/// Closes the output device before SDL quits (the window's drop). The audio
+/// thread goes on with real-time pacing and drops its frames: the stream is
+/// only used under OUT, so it never sees a destroyed one.
+pub fn shutdown() {
+    let mut out = OUT.lock().unwrap();
+    ENABLED.store(false, Ordering::Relaxed);
+    if let Some(s) = out.stream.take() {
+        unsafe { sdl3::sys::audio::SDL_DestroyAudioStream(s.0) };
+    }
+}
+
 /// Frames the device has yet to play; without one, what a real-time device
 /// would still hold.
 fn queued_frames(start: Instant) -> u64 {

@@ -64,7 +64,11 @@ pub fn main_loop(entry_done: &Receiver<u32>, deadline: Option<Instant>, headless
         }
     }
     if let Some(w) = window.as_mut() {
-        return window_loop(w, entry_done, deadline);
+        let outcome = window_loop(w, entry_done, deadline);
+        // Dropping the window quits SDL, audio included, while the audio
+        // thread may still be using its stream.
+        apu::shutdown();
+        return outcome;
     }
     // Nobody shows frames: the renderer skips their host copies.
     gpu::consumer::set(gpu::consumer::NONE);
