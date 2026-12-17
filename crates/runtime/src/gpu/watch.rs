@@ -8,7 +8,7 @@
 //!   returns, so the store runs again and lands. Any thread, guest or host.
 //! - **GPU writes** (resolves into guest memory, fences) don't fault (DMA):
 //!   the renderer marks their ranges when it records them (`mark_written`).
-//! - **Syscalls** can't write a closed page (EFAULT instead of a fault):
+//! - **Syscalls** can't write a closed page (an error instead of a fault):
 //!   file reads go through a host buffer (`kernel::file`).
 //!
 //! A texture remembers the generation it was checked at (`snapshot`, then
@@ -16,13 +16,16 @@
 //! newer write (`written_since`). Generations come from one counter, so a
 //! write after the snapshot always compares newer.
 //!
-//! Linux x86_64 only; elsewhere (or `ITC_TEXTURE_WATCH=0`) `enabled()` is
-//! false and the renderer hashes textures every frame as before.
+//! Linux (SIGSEGV) and Windows (a vectored exception handler), x86_64 only;
+//! elsewhere (or `ITC_TEXTURE_WATCH=0`) `enabled()` is false and the renderer
+//! hashes textures every frame as before.
 
+use crate::platform::{PHYSICAL_SIZE, PHYSICAL_WINDOWS};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 pub const PAGE: u32 = 4096;
-const PAGES: usize = (crate::platform::PHYSICAL_SIZE / PAGE as usize) as usize;
+const PAGES: usize = PHYSICAL_SIZE / PAGE as usize;
 
 /// Page closed by us (read-only in every window).
 static WATCHED: [AtomicU8; PAGES] = [const { AtomicU8::new(0) }; PAGES];
@@ -56,7 +59,7 @@ fn unlock() {
 /// The pages [first, last] a physical byte range touches.
 fn pages(start: u32, end: u32) -> std::ops::Range<usize> {
     let start = start & 0x1FFF_FFFF;
-    let end = (end.max(start)).min(crate::platform::PHYSICAL_SIZE as u32);
+    let end = (end.max(start)).min(PHYSICAL_SIZE as u32);
     (start / PAGE) as usize..end.div_ceil(PAGE) as usize
 }
 
@@ -174,6 +177,43 @@ fn recently_opened(p: usize) -> bool {
     w != 0 && GEN.load(Ordering::Acquire).wrapping_sub(w) < 256
 }
 
+thread_local! {
+    /// The last address that faulted outside our closed pages and how often
+    /// in a row (a fault we don't own repeats forever: pass it on then).
+    static RETRY: Cell<(usize, u32)> = const { Cell::new((0, 0)) };
+}
+
+/// The physical page of a host address in a physical window.
+fn page_of(addr: usize) -> Option<usize> {
+    for w in PHYSICAL_WINDOWS {
+        let base = crate::memory::host(w) as usize;
+        if addr >= base && addr < base + PHYSICAL_SIZE {
+            return Some((addr - base) / PAGE as usize);
+        }
+    }
+    None
+}
+
+/// The fault handlers' decision for a fault at host address `addr`. True:
+/// run the store again. False: the fault isn't ours.
+fn on_fault(addr: usize) -> bool {
+    let Some(p) = page_of(addr) else { return false };
+    if on_write_fault(p) {
+        RETRY.with(|r| r.set((0, 0)));
+        return true;
+    }
+    // Not closed by us now. If we opened it moments ago (another thread's
+    // fault won the lock), retry the store; otherwise it's someone else's
+    // fault (ITC_WATCH_WRITE, a real bug).
+    let n = RETRY.with(|r| {
+        let (a, n) = r.get();
+        let n = if a == addr { n + 1 } else { 1 };
+        r.set((addr, n));
+        n
+    });
+    recently_opened(p) && n < 1000
+}
+
 /// Opens the closed pages of [start, end) (tests).
 #[cfg(test)]
 pub fn unprotect(start: u32, end: u32) {
@@ -190,16 +230,8 @@ pub fn unprotect(start: u32, end: u32) {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod sys {
     use super::*;
-    use crate::platform::{PHYSICAL_SIZE, PHYSICAL_WINDOWS};
-    use std::cell::Cell;
 
     static mut OLD: core::mem::MaybeUninit<libc::sigaction> = core::mem::MaybeUninit::uninit();
-
-    thread_local! {
-        /// The last address that faulted outside our closed pages and how
-        /// often in a row (a fault we don't own repeats forever: chain then).
-        static RETRY: Cell<(usize, u32)> = const { Cell::new((0, 0)) };
-    }
 
     /// Pages [p, p + n) in every window: read-only, or read-write.
     pub fn set(p: usize, n: usize, write: bool) {
@@ -208,17 +240,6 @@ mod sys {
             let host = crate::memory::host(w + (p as u32) * PAGE);
             unsafe { libc::mprotect(host as *mut libc::c_void, n * PAGE as usize, prot) };
         }
-    }
-
-    /// The physical page of a host address in a physical window.
-    fn page_of(addr: usize) -> Option<usize> {
-        for w in PHYSICAL_WINDOWS {
-            let base = crate::memory::host(w) as usize;
-            if addr >= base && addr < base + PHYSICAL_SIZE {
-                return Some((addr - base) / PAGE as usize);
-            }
-        }
-        None
     }
 
     unsafe fn chain(sig: libc::c_int, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
@@ -240,24 +261,8 @@ mod sys {
 
     extern "C" fn on_segv(sig: libc::c_int, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
         unsafe {
-            let addr = (*info).si_addr() as usize;
-            if let Some(p) = page_of(addr) {
-                if on_write_fault(p) {
-                    RETRY.with(|r| r.set((0, 0)));
-                    return;
-                }
-                // Not closed by us now. If we opened it moments ago (another
-                // thread's fault won the lock), retry the store; otherwise
-                // it's someone else's fault (ITC_WATCH_WRITE, a real bug).
-                let n = RETRY.with(|r| {
-                    let (a, n) = r.get();
-                    let n = if a == addr { n + 1 } else { 1 };
-                    r.set((addr, n));
-                    n
-                });
-                if recently_opened(p) && n < 1000 {
-                    return;
-                }
+            if on_fault((*info).si_addr() as usize) {
+                return;
             }
             chain(sig, info, uctx);
         }
@@ -274,7 +279,41 @@ mod sys {
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+mod sys {
+    use super::*;
+    use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+    use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+
+    const CONTINUE_EXECUTION: i32 = -1;
+    const CONTINUE_SEARCH: i32 = 0;
+
+    /// Pages [p, p + n) in every window: read-only, or read-write.
+    pub fn set(p: usize, n: usize, write: bool) {
+        let prot = if write { PAGE_READWRITE } else { PAGE_READONLY };
+        for w in PHYSICAL_WINDOWS {
+            let host = crate::memory::host(w + (p as u32) * PAGE);
+            let mut old = 0;
+            unsafe { VirtualProtect(host as *const _, n * PAGE as usize, prot, &mut old) };
+        }
+    }
+
+    unsafe extern "system" fn on_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
+        // Every exception of the process passes here (Rust panics too): only
+        // writes ([0] is 1) that were refused can be ours.
+        let rec = unsafe { &*(*info).ExceptionRecord };
+        let write = rec.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec.NumberParameters >= 2 && rec.ExceptionInformation[0] == 1;
+        if write && on_fault(rec.ExceptionInformation[1]) { CONTINUE_EXECUTION } else { CONTINUE_SEARCH }
+    }
+
+    /// In front of the handlers there are (the platform's fault reporter).
+    pub fn install() -> bool {
+        unsafe { !AddVectoredExceptionHandler(1, Some(on_exception)).is_null() }
+    }
+}
+
+#[cfg(not(all(any(target_os = "linux", target_os = "windows"), target_arch = "x86_64")))]
 mod sys {
     pub fn set(_p: usize, _n: usize, _write: bool) {}
     pub fn install() -> bool {
@@ -282,7 +321,7 @@ mod sys {
     }
 }
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "windows"), target_arch = "x86_64"))]
 mod tests {
     use super::*;
     use crate::memory::{self, physical, st8, st32};

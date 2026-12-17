@@ -215,6 +215,17 @@ pub(crate) fn fixture() -> &'static (PathBuf, PathBuf) {
 mod tests {
     use super::*;
 
+    /// Where the host ignores case (Windows) a writable path may keep the
+    /// guest's spelling: it opens the same file.
+    fn assert_same_file(a: &Path, b: &Path) {
+        if cfg!(windows) {
+            let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+            assert_eq!(lower(a), lower(b));
+        } else {
+            assert_eq!(a, b);
+        }
+    }
+
     #[test]
     fn devices_links_and_case() {
         let (game, user) = fixture().clone();
@@ -226,9 +237,9 @@ mod tests {
         assert_eq!(resolve("\\??\\game:\\data\\..\\data\\cars\\car1.bin").unwrap().host, r.host);
         assert!(resolve("game:\\..\\etc").is_none());
         let w = resolve("cache:\\saves\\new.dat").unwrap();
-        assert_eq!(w.host, user.join("Saves/new.dat"));
+        assert_same_file(&w.host, &user.join("Saves/new.dat"));
         assert!(!w.read_only);
-        assert_eq!(resolve("\\Device\\Harddisk0\\Partition1\\SAVES").unwrap().host, user.join("Saves"));
+        assert_same_file(&resolve("\\Device\\Harddisk0\\Partition1\\SAVES").unwrap().host, &user.join("Saves"));
         create_link("\\??\\z:", "\\Device\\Cdrom0");
         assert_eq!(resolve("z:\\data\\cars\\CAR1.bin").unwrap().host, r.host);
         delete_link("\\??\\z:");
