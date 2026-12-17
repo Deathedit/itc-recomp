@@ -368,6 +368,10 @@ unpack in resolves and the luminance adaptation inputs.
   the mix as a 6-channel float WAV. `ITC_VOLUME` (master, applied on output),
   `ITC_VOLUME_EFFECTS` / `ITC_VOLUME_MUSIC`: the two XAudio voice categories the game reads.
 - Every 10 s `itc.log` has `[audio] N frames/s, U underruns; mix peak, rms`.
+- **At exit** (`apu::shutdown`, from `main_loop` before the window drops): the stream is destroyed under OUT first.
+  Dropping the window quits SDL, audio included, and the XAudio thread asking its stream how much is queued
+  (`queued_frames`) crashed about one exit in five to twenty (SIGSEGV or SIGABRT in `SDL_GetAudioStreamQueued`;
+  the second or two closing sometimes hung was most likely the core dump being written). Fixed 2026-12-17 (`d881434`).
 
 ### XMA (`crates/xma`, `crates/runtime/src/apu/xma.rs`)
 - `crates/xma` is a Rust port of FFmpeg's wmaprodec.c XMA paths (Xenia's fork), LGPL-2.1-or-later,

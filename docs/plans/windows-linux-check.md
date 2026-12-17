@@ -198,7 +198,8 @@ speakers.
 
 **Found on the way, not from this branch:** main crashed once while closing ("pthread_mutex_lock ... assertion failed").
 The audio thread was in `SDL_GetAudioStreamQueued` (`queued_frames`, `apu/mod.rs`) after `main_loop` had returned and
-dropped the window, and SDL with it (read from the core dump and the code, not tested). The branch has the same code. One of four window runs; only at exit.
+dropped the window, and SDL with it. Only at exit, never while playing. **Fixed** on main (`d881434`): the stream is
+closed before the window quits SDL. Reproduced 1 in 21 window exits before (SDL's dummy audio), 0 in 23 after.
 
 **The XMA question: no, there is no common lock.** Only six functions touch the registers (8245C638, 8245D138,
 8245D208, 8245D288, 8245D350, 8245D4D0). Their callers (8246B0C8, 8246B1C8, 8246C320) hold a spinlock, but it is the
@@ -254,7 +255,7 @@ SHA-256 `4e9acabc030674a78dbcb4d939c2c2a2222797934f29148b543cc8310bba3460`. They
 | 4. race frames 1180-1800, every 10th | 63 of 63 byte-identical, on against off, in both pairs whose race started on the same frame (see below) |
 | 5. self-check | story script and demo race: "0 pages differ, 0 draws read past their buffer" |
 | 6. validation | no messages over the demo race |
-| 7. play it in a window | not done here (the user's to do) |
+| 7. play it in a window | done by the user, 3x 21:9 at 240 in a 3440x1440 window, with sound: nothing wrong seen (below) |
 
 **Speed,** demo race at 3x 21:9 with the 240 limit, two runs each, alternating:
 
@@ -271,6 +272,19 @@ SHA-256 `4e9acabc030674a78dbcb4d939c2c2a2222797934f29148b543cc8310bba3460`. They
 or 1185 depending on the load. Within a start frame, runs on and off are byte-identical: `off-1` and `on-2` (1185),
 `off-2` and the self-check run (1184). Two other runs (`on-1` 1184, validation 1185) match neither, so something
 else in the timing varies too. It isn't the cache: two runs without it differ as much.
+
+**Check 7, played** (2026-12-17, the user, three sessions, demo race then a race of 77-97 s each):
+
+| race | frames/s | frames over 6 ms | worst frame | GPU ms a frame (median) |
+|---|---|---|---|---|
+| cache on, first | 236.3 | 1.1% | 21.7 ms | 2.60 |
+| cache off | 239.7 | 0.0% | 28.6 ms | 3.30 |
+| cache on, second | 240.0 | 0.0% | 6.2 ms | 2.60 |
+
+- The first race on had two patches of about 100 frames at 9-11 ms (19-20 s and 26-27 s in). The renderer was busy
+  2-3 ms in them, the GPU 2.9 ms, with no waits, uploads or write faults beyond the usual; the second race on had
+  none. A one-off, not the cache.
+- The cache-off session crashed on closing the window: the exit crash below, fixed since (`d881434`).
 
 **Changed:** `DEFAULT = true` in `vertex_cache.rs`, and "off by default" in `docs/notes.md`, `docs/plans/gpu-renderer.md`
 and `docs/plans/windows.md`.

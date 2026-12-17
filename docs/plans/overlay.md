@@ -3,7 +3,9 @@
 The approved design is the "Runtime Overlay Design" artifact (interactive preview, scaling page,
 implementation spec, the three components at 1080p). Decisions on top of it: **F1 only** opens the
 panel (no F2; stats are switched Off / Compact / Full in Settings › Show stats), **Back+Start held
-0.5 s** on a pad, header "RUNTIME 0.1-dev", footer shows the renderer device's real Vulkan version.
+0.5 s** on a pad, header "RUNTIME 0.1-dev", the stats footer shows the renderer device's real Vulkan version and the
+internal resolution > the window's (the size of the frame presented: "5160x2160 > 3440x1440" in a race at 3x
+21:9 in a 3440x1440 window; menus, intros and movies stay 16:9, so 3840x2160 there).
 
 Code: `crates/runtime/src/overlay/` (all of it new), the XDBF parser in `crates/xex/src/xdbf.rs`,
 small marked hooks elsewhere (`// overlay hook`).
