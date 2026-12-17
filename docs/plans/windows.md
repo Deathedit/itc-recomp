@@ -20,6 +20,10 @@ The game builds and runs natively on Windows: menus, races, sound, high resoluti
   playable (6 frames/s in a race on Linux). Then try, in this order:
   1. the handle type `HOST_MAPPED_FOREIGN_MEMORY_EXT`, if the driver reports it for the pointer;
   2. Vulkan allocates and exports the memory, and that handle is mapped into the windows.
+- **Guest memory at 0x1_0000_0000** needs that range free when `main` starts. With high-entropy ASLR, Windows put
+  the stacks of its early threads above 4 GiB, and about 1 start in 100 failed with "can't reserve the guest address
+  space ... (error 487)". `itc.exe` is linked with `/HIGHENTROPYVA:NO` (`crates/runtime/build.rs`): 0 failures in
+  1000 starts. The error now lists what is in the way.
 - **Faults:** vectored exception handlers instead of signals. Three are installed, each in front of the one before:
   the fault reporter, the XMA trap, the texture write tracking. Each takes only its own pages and passes everything
   else on: Rust panics come through them too.

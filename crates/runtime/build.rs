@@ -23,5 +23,11 @@ fn main() {
     println!("cargo:rerun-if-changed=build_icon.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         icon::embed();
+        // Guest memory has to be at 0x1_0000_0000 (abi::GUEST_BASE). With
+        // high-entropy ASLR, Windows puts the stacks of the threads it starts
+        // before main above 4 GiB, and about 1 start in 100 one was in that
+        // range (platform::reserve_address_space failed, error 487).
+        // Without it those stay below 4 GiB; DLLs are still randomised.
+        println!("cargo:rustc-link-arg-bin=itc=/HIGHENTROPYVA:NO");
     }
 }

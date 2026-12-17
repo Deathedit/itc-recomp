@@ -19,6 +19,30 @@ fn host(guest: u64) -> *mut core::ffi::c_void {
     (abi::GUEST_BASE as u64 + guest) as *mut core::ffi::c_void
 }
 
+/// What is already mapped in [start, start + size): each region's base,
+/// size, kind and allocation base (a failed reservation's report).
+fn in_the_way(start: usize, size: usize) -> String {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_FREE, VirtualQuery};
+    let mut out = Vec::new();
+    let mut at = start;
+    while at < start + size && out.len() < 16 {
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
+        if unsafe { VirtualQuery(at as *const _, &mut m, core::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 || m.RegionSize == 0 {
+            break;
+        }
+        if m.State != MEM_FREE {
+            let kind = match m.Type {
+                0x100_0000 => "image",
+                0x4_0000 => "mapped",
+                _ => "private",
+            };
+            out.push(format!("{:#x}+{:#x} {kind} (allocated at {:#x}, state {:#x})", m.BaseAddress as usize, m.RegionSize, m.AllocationBase as usize, m.State));
+        }
+        at = m.BaseAddress as usize + m.RegionSize;
+    }
+    if out.is_empty() { "nothing".into() } else { out.join(", ") }
+}
+
 pub fn reserve_address_space() -> Result<()> {
     let total = abi::FUNC_TABLE_BASE + abi::FUNC_TABLE_SIZE - abi::GUEST_BASE;
     unsafe {
@@ -32,7 +56,8 @@ pub fn reserve_address_space() -> Result<()> {
             0,
         );
         if base != host(0) {
-            bail!("can't reserve the guest address space at {:#x} (error {})", abi::GUEST_BASE, GetLastError());
+            let error = GetLastError();
+            bail!("can't reserve the guest address space at {:#x} (error {error}); in the way: {}", abi::GUEST_BASE, in_the_way(abi::GUEST_BASE, total));
         }
         // Split: [0, A0) [A0, C0) [C0, E0) [E0, 4G) [table].
         let mut ok = VirtualFree(host(0), PHYSICAL_WINDOWS[0] as usize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0;
